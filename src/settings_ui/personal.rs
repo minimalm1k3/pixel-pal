@@ -15,7 +15,7 @@ pub(super) struct Panel {
     confirm: bool,
     error: bool,
 }
-fn chip(ui: &mut egui::Ui, p: Palette, text: &str, selected: bool) -> egui::Response {
+pub(super) fn chip(ui: &mut egui::Ui, p: Palette, text: &str, selected: bool) -> egui::Response {
     let font = egui::FontId::proportional(14.);
     let width = (ui
         .painter()
@@ -50,7 +50,7 @@ fn chip(ui: &mut egui::Ui, p: Palette, text: &str, selected: bool) -> egui::Resp
     );
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
-fn controls(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn controls(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(6.);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = Vec2::new(8., 8.);

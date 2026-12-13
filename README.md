@@ -24,7 +24,7 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 
 ## Windows 2.2.1
 
-If another app uses **Alt + Shift + R**, Pixel Pal tries **Ctrl + Alt + Shift + R** and then other available shortcuts. Check the active combination in Settings → Reminders. Click it to record a shortcut or pick a preset. Esc cancels. Conflicts leave your working shortcut intact. Past Days and daily memory summaries are kept without a retention limit.
+If another app uses **Alt + Shift + R**, Pixel Pal tries **Ctrl + Alt + Shift + R** and then other available shortcuts. Check the active combination in Settings → Reminders. Click it to record a shortcut or pick a preset. Esc cancels. Conflicts leave your working shortcut intact. Activity history and daily memory summaries are kept indefinitely. Statistics defaults to the last 30 days. Select 7 days, a calendar month, quarter, year, custom range or all time. Totals include both dates.
 
 ## New in 2.2.0 — I remember you
 

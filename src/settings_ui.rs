@@ -246,6 +246,7 @@ pub fn capture_registered_shortcut(id: i32) -> bool {
 }
 
 mod personal;
+mod period;
 struct SettingsWindow {
     personal: personal::Panel,
     hwnd: HWND,
@@ -273,6 +274,7 @@ struct SettingsWindow {
     tab: SettingsTab,
     settings: AppSettings,
     achievements: AchievementsData,
+    period: period::Filter,
     daily_stats: DailyStatsData,
     skins: Vec<SkinRecord>,
     skin_thumbs: HashMap<String, TextureHandle>,
@@ -632,6 +634,7 @@ pub fn open_or_focus(
             tab: start_tab,
             settings,
             achievements,
+            period: Default::default(),
             daily_stats: if quick {
                 Default::default()
             } else {
@@ -3848,43 +3851,63 @@ impl SettingsWindow {
             },
         );
 
-        // Card 2: Past Days History
-        let days_badge = if history.is_empty() {
-            String::new()
-        } else {
-            match lang {
-                Lang::Ru => format!("{} дн.", history.len()),
-                Lang::En => format!("{} d", history.len()),
-            }
-        };
         tg_card(
-            ui,
-            pal,
-            i18n::tr(lang, "Прошлые дни", "Past Days"),
-            i18n::tr(
-                lang,
-                "Сохраняются все активные дни без ограничения срока.",
-                "All active days are kept indefinitely.",
-            ),
+            ui, pal, i18n::tr(lang, "История активности", "Activity history"), "",
+            |_| {},
             |ui| {
-                if !days_badge.is_empty() {
+                let Some((from,until)) = self.period.show(ui,pal,lang,chrono::Local::now().date_naive()) else {return};
+                let history: Vec<_> = std::iter::once(&today)
+                    .filter(|d| d.work_sec + d.rest_sec > 0 || d.breaks > 0)
+                    .chain(history.iter())
+                    .filter(|d| d.date >= from && d.date <= until)
+                    .collect();
+                ui.add_space(8.);
+                ui.label(RichText::new(match lang {
+                    Lang::Ru => format!("Активных дней за период: {}", history.len()),
+                    Lang::En => format!("Active days in range: {}", history.len()),
+                }).color(pal.ink_secondary));
+                let all_work: u64 = history.iter().map(|d| d.work_sec).sum::<u64>();
+                let all_rest: u64 = history.iter().map(|d| d.rest_sec).sum::<u64>();
+                let all_breaks: u32 = history.iter().map(|d| d.breaks).sum::<u32>();
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new(&days_badge)
-                            .size(12.5)
-                            .strong()
-                            .color(pal.ink_muted),
+                        RichText::new(match lang {
+                            Lang::Ru => format!("Работа: {}", format_duration(all_work, lang_code)),
+                            Lang::En => format!("Work: {}", format_duration(all_work, lang_code)),
+                        })
+                        .size(13.5)
+                        .strong()
+                        .color(pal.accent),
                     );
-                }
-            },
-            |ui| {
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::Ru => format!("Отдых: {}", format_duration(all_rest, lang_code)),
+                            Lang::En => format!("Rest: {}", format_duration(all_rest, lang_code)),
+                        })
+                        .size(13.5)
+                        .strong()
+                        .color(pal.success),
+                    );
+                    ui.add_space(16.0);
+                    ui.label(
+                        RichText::new(match lang {
+                            Lang::Ru => format!("Перерывов: {all_breaks}"),
+                            Lang::En => format!("Breaks: {all_breaks}"),
+                        })
+                        .size(13.5)
+                        .color(pal.ink_secondary),
+                    );
+                });
+                ui.add_space(10.);
                 if history.is_empty() {
                     ui.add_space(4.0);
                     ui.add(
                         egui::Label::new(
                             RichText::new(i18n::tr(
                                 lang,
-                                "Истории за прошлые дни пока нет — первый завершённый день появится здесь завтра.",
-                                "No past-day history yet — your first completed day will appear here tomorrow.",
+                                "За этот период нет активности.",
+                                "No activity in this range.",
                             ))
                             .size(13.0)
                             .color(pal.ink_muted),
@@ -3892,8 +3915,17 @@ impl SettingsWindow {
                         .wrap(),
                     );
                 } else {
-                    egui::ScrollArea::vertical()
-                        .id_salt("activity_history")
+                    let id = ui.make_persistent_id("stats_last_range");
+                    let range = (from,until);
+                    let reset_scroll = ui.data_mut(|data| {
+                        let last = data.get_temp::<(String,String)>(id);
+                        let changed = last.as_ref() != Some(&range);
+                        if changed { data.insert_temp(id,range); }
+                        changed
+                    });
+                    let mut area = egui::ScrollArea::vertical().id_salt("activity_history");
+                    if reset_scroll {area = area.vertical_scroll_offset(0.);}
+                    area
                         .max_height(380.0)
                         .auto_shrink([false, true])
                         .show_rows(ui, 58., history.len(), |ui, rows| {
@@ -4007,63 +4039,6 @@ impl SettingsWindow {
                             }
                         });
                 }
-            },
-        );
-
-        // Card 3: All-time summary + methodology hint
-        let all_work: u64 = today.work_sec + history.iter().map(|d| d.work_sec).sum::<u64>();
-        let all_rest: u64 = today.rest_sec + history.iter().map(|d| d.rest_sec).sum::<u64>();
-        let all_breaks: u32 = today.breaks + history.iter().map(|d| d.breaks).sum::<u32>();
-        let total_days = history.len() + usize::from(today.work_sec + today.rest_sec > 0);
-
-        tg_card(
-            ui,
-            pal,
-            i18n::tr(lang, "Всего за учтённые дни", "All Recorded Days"),
-            "",
-            |ui| {
-                if total_days > 0 {
-                    ui.label(
-                        RichText::new(match lang {
-                            Lang::Ru => format!("Дней: {total_days}"),
-                            Lang::En => format!("Days: {total_days}"),
-                        })
-                        .size(12.5)
-                        .color(pal.ink_muted),
-                    );
-                }
-            },
-            |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(
-                        RichText::new(match lang {
-                            Lang::Ru => format!("Работа: {}", format_duration(all_work, lang_code)),
-                            Lang::En => format!("Work: {}", format_duration(all_work, lang_code)),
-                        })
-                        .size(13.5)
-                        .strong()
-                        .color(pal.accent),
-                    );
-                    ui.add_space(16.0);
-                    ui.label(
-                        RichText::new(match lang {
-                            Lang::Ru => format!("Отдых: {}", format_duration(all_rest, lang_code)),
-                            Lang::En => format!("Rest: {}", format_duration(all_rest, lang_code)),
-                        })
-                        .size(13.5)
-                        .strong()
-                        .color(pal.success),
-                    );
-                    ui.add_space(16.0);
-                    ui.label(
-                        RichText::new(match lang {
-                            Lang::Ru => format!("Перерывов: {all_breaks}"),
-                            Lang::En => format!("Breaks: {all_breaks}"),
-                        })
-                        .size(13.5)
-                        .color(pal.ink_secondary),
-                    );
-                });
                 ui.add_space(10.0);
                 ui.add(
                     egui::Label::new(
@@ -4079,6 +4054,7 @@ impl SettingsWindow {
                 );
             },
         );
+
     }
 
     // ========================================================================
@@ -5632,6 +5608,7 @@ mod tests {
             tab: SettingsTab::Skins,
             settings,
             achievements,
+            period: Default::default(),
             daily_stats: DailyStatsData::default(),
             skins,
             skin_thumbs: HashMap::new(),
@@ -5763,6 +5740,7 @@ mod tests {
                     ("quick", SettingsTab::Quick, 492, 289),
                 ] {
                     if name=="history" {
+                        win.period.period = period::Period::All;
                         win.daily_stats.history=(1..=800).map(|ago|crate::daily_stats::DayStats{
                             date:(chrono::Local::now().date_naive()-chrono::Duration::days(ago)).to_string(),
                             work_sec:13220, rest_sec:3820,breaks:2,..Default::default()
@@ -5783,6 +5761,32 @@ mod tests {
                     win.render_frame();
                     win.render_frame();
                     save_png(&win, &format!("{name}_{theme}.png"));
+                    if name=="reminders" || name=="history" {
+                        let pos=if name=="history"{Pos2::new(700.,360.)}else{Pos2::new(460.,244.)};
+                        for pressed in [true,false]{
+                            win.pending_events.push(Event::PointerMoved(pos));
+                            win.pending_events.push(Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE});
+                            win.render_frame();
+                        }
+                        win.render_frame();
+                        save_png(&win,&format!("clicked_{name}_{theme}.png"));
+                        if name=="reminders" {
+                            assert!(win.recording_hotkey==RecordingHotkey::Reminder);
+                            if theme=="dark" {
+                                assert!(win.handle_hotkey_record(0x87));
+                                assert!(win.recording_hotkey==RecordingHotkey::None);
+                                let saved = storage::load_settings().reminder_hotkey;
+                                assert!(saved.ends_with("F24"));
+                                assert!(crate::screenshot::bind_shortcut(win.bus.main_hwnd(),crate::screenshot::REMINDER,""));
+                            }else{
+                                assert!(win.handle_hotkey_record(0x1b));
+                            }
+                        }else{
+                            assert!(win.period.period==period::Period::Custom);
+                            win.period.period=period::Period::All;
+                            win.render_frame();
+                        }
+                    }
                     if name=="history" {
                         win.pending_events.push(Event::PointerMoved(Pos2::new(420.,530.)));
                         win.pending_events.push(Event::MouseWheel {
