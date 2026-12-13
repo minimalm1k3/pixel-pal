@@ -351,11 +351,20 @@ pub struct AchievementsData {
 
 /// Exact same folder as v1.x (`%APPDATA%\com.vaban.pixel-pal`) so user settings,
 /// custom skins, achievements, and daily stats migrate seamlessly.
+/// Under `#[cfg(test)]`, always isolate into a temp folder so unit tests never
+/// overwrite the developer's real settings, stats, achievements, or registry keys.
 pub fn data_dir() -> Result<PathBuf, String> {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    let dir = base.join("com.vaban.pixel-pal");
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join("pixel-pal-unit-tests");
+
+    #[cfg(not(test))]
+    let dir = {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("com.vaban.pixel-pal")
+    };
+
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -387,9 +396,20 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
     let dir = data_dir()?;
     let path = dir.join("settings.json");
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())?;
-    let _ = crate::win_monitor::set_autostart(settings.autostart);
-    let _ = crate::win_monitor::set_windows_toasts_suppressed(settings.replace_windows_toasts);
+    let tmp = dir.join("settings.json.tmp");
+    if fs::write(&tmp, &json).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            fs::write(&path, &json).map_err(|e| e.to_string())?;
+        }
+    } else {
+        fs::write(&path, &json).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(test))]
+    {
+        let _ = crate::win_monitor::set_autostart(settings.autostart);
+        let _ = crate::win_monitor::set_windows_toasts_suppressed(settings.replace_windows_toasts);
+    }
     Ok(())
 }
 
@@ -474,4 +494,21 @@ pub fn save_daily_stats_raw(json: &str) -> Result<(), String> {
     let dir = data_dir()?;
     fs::write(dir.join("daily_stats.json"), json).map_err(|e| e.to_string())?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_data_dir_is_isolated_from_real_appdata() {
+        let dir = data_dir().expect("test data_dir");
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let real_dir = PathBuf::from(appdata).join("com.vaban.pixel-pal");
+            assert_ne!(
+                dir, real_dir,
+                "unit tests must never write to real %APPDATA%\\com.vaban.pixel-pal"
+            );
+        }
+    }
 }
