@@ -530,6 +530,7 @@ impl RemoteServerHandle {
         let kind_str = match kind {
             SoundKind::Click => "click",
             SoundKind::Notify => "notify",
+            SoundKind::Reminder => "reminder",
             SoundKind::BreakSoft => "break_soft",
             SoundKind::BreakEscalated => "break_escalated",
         };

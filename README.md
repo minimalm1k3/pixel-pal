@@ -22,6 +22,12 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 
 ---
 
+## New in 2.2.0 — I remember you
+
+- **Memory** is opt-in. Enable it in Settings to let your pal learn your schedule, routines, favorite apps and music. Open “What I know about you” to see the evidence, forget individual facts, exclude apps or clear all memories. The default limit is one personal comment per day.
+- **Reminders** open above your pal. Click the alarm in the pet menu, choose “Remind me” from the tray or press **Alt + Shift + R**. Try “in 20 minutes check the oven” or “tomorrow at 10 meeting”, or select a delay. Check the preview and press Enter. Manage upcoming and missed reminders in Settings. Games, calls, fullscreen apps and Do Not Disturb defer delivery. Mark a reminder done or snooze it for 5 or 15 minutes on Windows or the paired Android display.
+- **Find my cursor** by shaking the mouse. Your pal grabs a flashlight and a ring lights up around the pointer. Adjust sensitivity, duration, color and the optional shortcut in Display & System.
+
 ## What it can do
 
 ### It reacts to what you're doing
@@ -111,9 +117,11 @@ Works on Windows 10 and 11. Starting with v2.0.0, Pixel Pal is 100% pure native 
 
 ## Privacy
 
+- Memory collection starts only after opt-in. `memory.json` stores 90 days of summaries, lifetime totals, milestones and recent phrase IDs. `reminders.json` stores pending and missed reminders including their text. Both are local files in `%APPDATA%\com.vaban.pixel-pal`. The paired Android display shows current bubbles, including personal remarks and reminders.
+
 - Everything stays on your computer. The only time Pixel Pal goes online is to check GitHub for updates.
 - The Android External Display connects directly to your PC over your local Wi-Fi network with PIN/token pairing — nothing goes through external servers.
-- For typing it only notices *that* a key was pressed, never *which* one. Nothing you type is recorded.
+- For typing it only notices *that* a key was pressed, never *which* one. The typing monitor never records text.
 - Screenshots go only where you send them: your clipboard or a file you choose.
 
 ---

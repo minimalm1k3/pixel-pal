@@ -52,6 +52,7 @@ use crate::sys_monitor::{self, SysMetricsPayload};
 use crate::sys_monitor_fmt::{build_hud_rows, LevelClass};
 use crate::updater::{self, UpdateInfo};
 
+const QUICK_CLASS: windows::core::PCWSTR = w!("PixelPalQuickReminder");
 const SETTINGS_CLASS: windows::core::PCWSTR = w!("PixelPalNativeSettings");
 const SETTINGS_TIMER_ID: usize = 42;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -140,6 +141,9 @@ impl Palette {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
+    Memory,
+    Reminders,
+    Quick,
     Skins,
     Breaks,
     Notifications,
@@ -155,6 +159,9 @@ pub enum SettingsTab {
 impl SettingsTab {
     pub fn from_name(s: &str) -> Self {
         match s {
+            "memory" => Self::Memory,
+            "reminders" => Self::Reminders,
+            "quick" => Self::Quick,
             "breaks" => Self::Breaks,
             "notifications" => Self::Notifications,
             "screenshots" => Self::Screenshots,
@@ -171,6 +178,8 @@ impl SettingsTab {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecordingHotkey {
+    Finder,
+    Reminder,
     None,
     Region,
     Full,
@@ -200,7 +209,9 @@ enum NavIcon {
     Lang,
 }
 
+mod personal;
 struct SettingsWindow {
+    personal: personal::Panel,
     hwnd: HWND,
     bus: EventBus,
     shared_settings: Arc<Mutex<AppSettings>>,
@@ -257,6 +268,7 @@ struct UpdateUiStatus {
 }
 
 thread_local! {
+    static QUICK_WIN: RefCell<Option<Box<SettingsWindow>>> = const { RefCell::new(None) };
     static SETTINGS_WIN: RefCell<Option<Box<SettingsWindow>>> = const { RefCell::new(None) };
     static SETTINGS_CLASS_REG: RefCell<bool> = const { RefCell::new(false) };
 }
@@ -293,6 +305,17 @@ pub fn push_achievements(data: &AchievementsData) {
             win.dirty = true;
             unsafe {
                 let _ = InvalidateRect(win.hwnd, None, false);
+            }
+        }
+    });
+}
+
+pub fn invitation_shown() {
+    SETTINGS_WIN.with(|slot| {
+        if let Ok(mut guard) = slot.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                win.settings.memory.consent.get_or_insert(false);
+                win.dirty = true;
             }
         }
     });
@@ -378,15 +401,19 @@ pub fn open_or_focus(
     remote: RemoteServerHandle,
     achievements: AchievementsData,
     last_metrics: Option<SysMetricsPayload>,
+    pet: (i32, i32, i32),
     initial_tab: Option<&str>,
 ) {
     let tab = initial_tab.map(SettingsTab::from_name);
-    let existing = SETTINGS_WIN.with(|c| c.borrow().as_ref().map(|w| w.hwnd));
+    let quick = tab == Some(SettingsTab::Quick);
+    let slot = if quick { &QUICK_WIN } else { &SETTINGS_WIN };
+    let existing = slot.with(|c| c.borrow().as_ref().map(|w| w.hwnd));
     if let Some(hwnd) = existing {
-        SETTINGS_WIN.with(|c| {
+        slot.with(|c| {
             if let Some(win) = c.borrow_mut().as_mut() {
                 if let Some(t) = tab {
                     win.tab = t;
+                    win.personal.focus = true;
                     win.sync_preview_flag();
                 }
                 win.settings = shared_settings.lock().unwrap().clone();
@@ -430,23 +457,44 @@ pub fn open_or_focus(
                     ..Default::default()
                 };
                 let _ = RegisterClassW(&wc);
+                let quick_class = WNDCLASSW {
+                    lpfnWndProc: Some(quick_wnd_proc),
+                    lpszClassName: QUICK_CLASS,
+                    ..wc
+                };
+                let _ = RegisterClassW(&quick_class);
                 *reg.borrow_mut() = true;
             }
         });
 
-        let title = if settings.language == "en" {
+        let title = if quick {
+            if settings.language == "en" {
+                w!("Pixel Pal — Reminder")
+            } else {
+                w!("Pixel Pal — Напоминание")
+            }
+        } else if settings.language == "en" {
             w!("Pixel Pal — Settings")
         } else {
             w!("Pixel Pal — Настройки")
         };
 
+        use windows::Win32::UI::WindowsAndMessaging as wm;
         let Ok(hwnd) = CreateWindowExW(
-            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
-            SETTINGS_CLASS,
+            if quick {
+                wm::WS_EX_TOOLWINDOW | wm::WS_EX_TOPMOST
+            } else {
+                wm::WINDOW_EX_STYLE(0)
+            },
+            if quick { QUICK_CLASS } else { SETTINGS_CLASS },
             title,
-            WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            if quick {
+                wm::WS_POPUP | wm::WS_CAPTION | wm::WS_SYSMENU
+            } else {
+                WS_OVERLAPPEDWINDOW
+            },
+            if quick { pet.0 } else { CW_USEDEFAULT },
+            if quick { pet.1 } else { CW_USEDEFAULT },
             1160,
             840,
             None,
@@ -460,7 +508,7 @@ pub fn open_or_focus(
         let dpi = GetDpiForWindow(hwnd);
         let dpi_scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 };
         // Restore saved window geometry & maximized state (clamped to visible work area)
-        let saved_max = settings.settings_win_maximized;
+        let saved_max = start_tab != SettingsTab::Quick && settings.settings_win_maximized;
         let def_w = (940.0 * dpi_scale).round() as i32;
         let def_h = (680.0 * dpi_scale).round() as i32;
         let init_w = settings
@@ -473,7 +521,17 @@ pub fn open_or_focus(
             .filter(|&h| h >= 360 && h <= 4320)
             .map(|h| h as i32)
             .unwrap_or(def_h);
-        if let (Some(sx), Some(sy)) = (settings.settings_win_x, settings.settings_win_y) {
+        if start_tab == SettingsTab::Quick {
+            let area = crate::win_monitor::get_monitor_work_area_for_point(pet.0, pet.1).work;
+            let w = (510. * dpi_scale) as i32;
+            let h = (335. * dpi_scale) as i32;
+            let gap = (10. * dpi_scale) as i32;
+            let x = (pet.0 - w / 2).clamp(area.x, area.x + (area.w - w).max(0));
+            let above = pet.1 - h - gap;
+            let y =
+                if above >= area.y { above } else { pet.2 + gap }.clamp(area.y, area.y + (area.h - h).max(0));
+            let _ = SetWindowPos(hwnd, HWND::default(), x, y, w, h, SWP_NOZORDER);
+        } else if let (Some(sx), Some(sy)) = (settings.settings_win_x, settings.settings_win_y) {
             let wa = crate::win_monitor::get_monitor_work_area_for_point(sx + init_w / 2, sy + 40);
             let max_x = (wa.work.x + wa.work.w - 160).max(wa.work.x);
             let max_y = (wa.work.y + wa.work.h - 100).max(wa.work.y);
@@ -503,7 +561,7 @@ pub fn open_or_focus(
             .with_caching(true)
             .with_allow_raster_opt(true);
 
-        let skins = load_all_skins();
+        let skins = if quick { vec![] } else { load_all_skins() };
         let active_skin = skins
             .iter()
             .find(|s| s.id == settings.active_skin_id)
@@ -515,6 +573,7 @@ pub fn open_or_focus(
 
         let ignored_apps_text = settings.ignored_apps.join(", ");
         let mut win = Box::new(SettingsWindow {
+            personal: Default::default(),
             hwnd,
             bus,
             shared_settings,
@@ -537,7 +596,11 @@ pub fn open_or_focus(
             tab: start_tab,
             settings,
             achievements,
-            daily_stats: DailyStatsStore::load().data,
+            daily_stats: if quick {
+                Default::default()
+            } else {
+                DailyStatsStore::load().data
+            },
             skins,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
@@ -550,7 +613,11 @@ pub fn open_or_focus(
             studio_warnings: Vec::new(),
             delete_confirm_skin: None,
             ignored_apps_text,
-            local_drives: sys_monitor::list_local_drives(),
+            local_drives: if quick {
+                vec![]
+            } else {
+                sys_monitor::list_local_drives()
+            },
             disk_select_open: false,
             last_metrics,
             recording_hotkey: RecordingHotkey::None,
@@ -558,10 +625,11 @@ pub fn open_or_focus(
             toast: None,
             dirty: true,
         });
+        win.personal.focus = true;
         win.sync_preview_flag();
         win.render_frame();
 
-        SETTINGS_WIN.with(|c| {
+        slot.with(|c| {
             *c.borrow_mut() = Some(win);
         });
 
@@ -1419,6 +1487,9 @@ impl SettingsWindow {
     }
 
     fn sync_preview_flag(&self) {
+        if self.tab == SettingsTab::Quick {
+            return;
+        }
         let want = self.tab == SettingsTab::Monitor;
         self.preview_flag.store(want, Ordering::Relaxed);
         if want {
@@ -1687,6 +1758,12 @@ impl SettingsWindow {
 
     fn build_ui(&mut self, ui: &mut egui::Ui, pal: Palette) {
         let lang = self.lang();
+        if self.tab == SettingsTab::Quick {
+            egui::Frame::NONE
+                .inner_margin(18)
+                .show(ui, |ui| self.personal_editor(ui, pal, lang, true));
+            return;
+        }
 
         // ====================================================================
         // AppSidebar (236px, --surface, flat, pill nav items with vector icons)
@@ -1744,6 +1821,9 @@ impl SettingsWindow {
                 egui::Frame::NONE
                     .inner_margin(Margin::symmetric(12, 4))
                     .show(ui, |ui| {
+                        let available=(ui.available_height()-132.).max(60.);
+                        egui::ScrollArea::vertical().id_salt("navigation").max_height(available).show(ui,|ui|{
+                        ui.spacing_mut().item_spacing.y=2.;
                         let nav_items = [
                             (SettingsTab::Skins, NavIcon::Skins, i18n::tr(lang, "Скины и промпт", "Skins & Prompt")),
                             (SettingsTab::Breaks, NavIcon::Breaks, i18n::tr(lang, "Перерывы", "Break Reminders")),
@@ -1752,6 +1832,8 @@ impl SettingsWindow {
                             (SettingsTab::System, NavIcon::System, i18n::tr(lang, "Экран и система", "Display & System")),
                             (SettingsTab::Monitor, NavIcon::Monitor, i18n::tr(lang, "Мониторинг ПК", "PC Monitor")),
                             (SettingsTab::Remote, NavIcon::Remote, i18n::tr(lang, "Внешний экран", "External Display")),
+                            (SettingsTab::Memory,NavIcon::Achievements,i18n::tr(lang,"Память","Memory")),
+                            (SettingsTab::Reminders,NavIcon::Breaks,i18n::tr(lang,"Напоминания","Reminders")),
                             (SettingsTab::Stats, NavIcon::Stats, i18n::tr(lang, "Статистика", "Statistics")),
                             (SettingsTab::Achievements, NavIcon::Achievements, i18n::tr(lang, "Ачивки и фишки", "Achievements & Extras")),
                             (SettingsTab::Updates, NavIcon::Updates, i18n::tr(lang, "Обновления", "Updates")),
@@ -1759,7 +1841,7 @@ impl SettingsWindow {
                         for (t, icon, lbl) in nav_items {
                             let active = self.tab == t;
                             let (rect, mut resp) =
-                                ui.allocate_exact_size(Vec2::new(212.0, 36.0), Sense::click());
+                                ui.allocate_exact_size(Vec2::new(212.0, (available/12.-2.).clamp(30.,36.)), Sense::click());
                             resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                             let fill = if active {
                                 pal.accent_soft
@@ -1799,8 +1881,8 @@ impl SettingsWindow {
                                 }
                                 self.sync_preview_flag();
                             }
-                            ui.add_space(2.0);
                         }
+                        });
                     });
 
                 // Sidebar footer (border-top 1px, top-to-bottom: Language -> Theme -> DND, matching settings.html 1-to-1)
@@ -1901,6 +1983,10 @@ impl SettingsWindow {
                                     SettingsTab::System => self.ui_system_tab(ui, pal, lang),
                                     SettingsTab::Monitor => self.ui_monitor_tab(ui, pal, lang),
                                     SettingsTab::Remote => self.ui_remote_tab(ui, pal, lang),
+                                    SettingsTab::Memory => self.personal_memory(ui, pal, lang),
+                                    SettingsTab::Quick | SettingsTab::Reminders => {
+                                        self.personal_reminders(ui, pal, lang)
+                                    }
                                     SettingsTab::Stats => self.ui_stats_tab(ui, pal, lang),
                                     SettingsTab::Achievements => {
                                         self.ui_achievements_tab(ui, pal, lang)
@@ -3172,6 +3258,7 @@ impl SettingsWindow {
                 "Companion moved to screen center",
             ));
         }
+        changed |= self.personal_finder(ui, pal, lang);
         if autostart_changed {
             let _ = crate::win_monitor::set_autostart(self.settings.autostart);
         }
@@ -4746,6 +4833,8 @@ impl SettingsWindow {
         };
         self.recording_hotkey = RecordingHotkey::None;
         match target {
+            RecordingHotkey::Finder => self.settings.finder.hotkey = combo.clone(),
+            RecordingHotkey::Reminder => self.settings.reminder_hotkey = combo.clone(),
             RecordingHotkey::Region => self.settings.screenshot_hotkey = combo.clone(),
             RecordingHotkey::Full => self.settings.screenshot_full_hotkey = combo.clone(),
             RecordingHotkey::None => {}
@@ -4968,12 +5057,26 @@ unsafe extern "system" fn settings_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    panel_proc(&SETTINGS_WIN, hwnd, msg, wparam, lparam)
+}
+
+unsafe extern "system" fn quick_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    panel_proc(&QUICK_WIN, hwnd, msg, wparam, lparam)
+}
+
+unsafe fn panel_proc(
+    slot: &'static std::thread::LocalKey<RefCell<Option<Box<SettingsWindow>>>>,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     match msg {
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
             let nw = (lparam.0 & 0xFFFF) as usize;
             let nh = ((lparam.0 >> 16) & 0xFFFF) as usize;
-            SETTINGS_WIN.with(|c| {
+            slot.with(|c| {
                 if let Ok(mut guard) = c.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
                         if nw > 0 && nh > 0 {
@@ -4990,10 +5093,17 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_TIMER => {
             if wparam.0 == SETTINGS_TIMER_ID {
-                SETTINGS_WIN.with(|c| {
+                slot.with(|c| {
                     if let Ok(mut guard) = c.try_borrow_mut() {
                         if let Some(win) = guard.as_mut() {
-                            if win.tab == SettingsTab::Skins || win.dirty || win.toast.is_some() {
+                            if win.tab == SettingsTab::Skins
+                                || (matches!(
+                                    win.tab,
+                                    SettingsTab::Reminders | SettingsTab::Quick | SettingsTab::Memory
+                                ) && win.personal.refresh())
+                                || win.dirty
+                                || win.toast.is_some()
+                            {
                                 win.dirty = true;
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
@@ -5005,7 +5115,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_SETCURSOR => {
             if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
-                let icon = SETTINGS_WIN.with(|c| {
+                let icon = slot.with(|c| {
                     c.try_borrow()
                         .ok()
                         .and_then(|g| g.as_ref().map(|w| w.cursor_icon))
@@ -5025,7 +5135,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_MOUSEMOVE => {
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
-            SETTINGS_WIN.with(|c| {
+            slot.with(|c| {
                 if let Ok(mut guard) = c.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
                         if !win.tracking_mouse_leave {
@@ -5050,7 +5160,7 @@ unsafe extern "system" fn settings_wnd_proc(
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
-            SETTINGS_WIN.with(|c| {
+            slot.with(|c| {
                 if let Ok(mut guard) = c.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
                         win.tracking_mouse_leave = false;
@@ -5065,7 +5175,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
-            SETTINGS_WIN.with(|c| {
+            slot.with(|c| {
                 if let Some(win) = c.borrow_mut().as_mut() {
                     let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
                     win.cursor_pos = pos;
@@ -5086,7 +5196,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_LBUTTONUP => {
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
-            SETTINGS_WIN.with(|c| {
+            slot.with(|c| {
                 if let Some(win) = c.borrow_mut().as_mut() {
                     let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
                     win.cursor_pos = pos;
@@ -5109,7 +5219,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let pressed = msg == WM_RBUTTONDOWN;
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
-            SETTINGS_WIN.with(|c| {
+            slot.with(|c| {
                 if let Some(win) = c.borrow_mut().as_mut() {
                     let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
                     win.pending_events.push(Event::PointerButton {
@@ -5126,7 +5236,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16) as i16 as f32 / 120.0;
-            SETTINGS_WIN.with(|c| {
+            slot.with(|c| {
                 if let Some(win) = c.borrow_mut().as_mut() {
                     win.pending_events.push(Event::MouseWheel {
                         unit: egui::MouseWheelUnit::Line,
@@ -5144,7 +5254,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let ch = wparam.0 as u32;
             if ch >= 32 && ch != 127 {
                 if let Some(c) = char::from_u32(ch) {
-                    SETTINGS_WIN.with(|cell| {
+                    slot.with(|cell| {
                         if let Some(win) = cell.borrow_mut().as_mut() {
                             if win.recording_hotkey == RecordingHotkey::None {
                                 win.pending_events.push(Event::Text(c.to_string()));
@@ -5159,7 +5269,7 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_SYSCHAR => {
             // Suppress Windows menu-beep when recording Alt+key hotkeys
-            let suppress = SETTINGS_WIN.with(|cell| {
+            let suppress = slot.with(|cell| {
                 cell.try_borrow()
                     .ok()
                     .and_then(|g| g.as_ref().map(|w| w.recording_hotkey != RecordingHotkey::None))
@@ -5174,7 +5284,7 @@ unsafe extern "system" fn settings_wnd_proc(
             let is_sys = msg == WM_SYSKEYDOWN || msg == WM_SYSKEYUP;
             let vk = wparam.0 as u32;
             let mut handled = false;
-            SETTINGS_WIN.with(|cell| {
+            slot.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
                         // Windows delivers PrintScreen (0x2C) only on KEYUP, and Alt+key / F10 via WM_SYSKEYDOWN!
@@ -5224,7 +5334,7 @@ unsafe extern "system" fn settings_wnd_proc(
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
-            SETTINGS_WIN.with(|cell| {
+            slot.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
                         if win.dirty || !win.pending_events.is_empty() {
@@ -5273,9 +5383,12 @@ unsafe extern "system" fn settings_wnd_proc(
                 let nr = wp.rcNormalPosition;
                 let nw = (nr.right - nr.left).max(480) as u32;
                 let nh = (nr.bottom - nr.top).max(360) as u32;
-                SETTINGS_WIN.with(|cell| {
+                slot.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(win) = guard.as_mut() {
+                            if win.tab == SettingsTab::Quick {
+                                return;
+                            }
                             win.settings.settings_win_x = Some(nr.left);
                             win.settings.settings_win_y = Some(nr.top);
                             win.settings.settings_win_w = Some(nw);
@@ -5293,12 +5406,14 @@ unsafe extern "system" fn settings_wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, SETTINGS_TIMER_ID);
-            SETTINGS_WIN.with(|cell| {
+            slot.with(|cell| {
                 if let Some(win) = cell.borrow_mut().take() {
                     if win.recording_hotkey != RecordingHotkey::None {
                         win.bus.send(AppEvent::SetHotkeyRecording(false));
                     }
-                    win.preview_flag.store(false, Ordering::Relaxed);
+                    if win.tab != SettingsTab::Quick {
+                        win.preview_flag.store(false, Ordering::Relaxed);
+                    }
                 }
             });
             return LRESULT(0);
@@ -5401,6 +5516,7 @@ mod tests {
         }
 
         let mut win = SettingsWindow {
+            personal: Default::default(),
             hwnd: HWND::default(),
             bus,
             shared_settings: Arc::new(Mutex::new(settings.clone())),
@@ -5453,6 +5569,9 @@ mod tests {
             ("05_system", SettingsTab::System),
             ("06_monitor", SettingsTab::Monitor),
             ("07_remote", SettingsTab::Remote),
+            ("memory", SettingsTab::Memory),
+            ("reminders", SettingsTab::Reminders),
+            ("quick", SettingsTab::Quick),
             ("08_stats", SettingsTab::Stats),
             ("09_achievements", SettingsTab::Achievements),
             ("10_updates", SettingsTab::Updates),
@@ -5481,6 +5600,7 @@ mod tests {
 
         if let Some(ref dir) = out_dir {
             let save_png = |win: &SettingsWindow, fname: &str| {
+                let (w, h) = (win.width, win.height);
                 let path = std::path::Path::new(dir).join(fname);
                 let mut rgba = Vec::with_capacity(w * h * 4);
                 for px in &win.fb {
@@ -5530,6 +5650,91 @@ mod tests {
             win.render_frame();
             win.render_frame();
             save_png(&win, "13_notifications_focus.png");
+            crate::reminders::QUEUE.with_borrow_mut(|q| {
+                q.put(
+                    None,
+                    "Забрать заказ".into(),
+                    chrono::Local::now().timestamp() - 900,
+                    0,
+                );
+                q.put(None, "Встреча".into(), chrono::Local::now().timestamp() + 3600, 0);
+            });
+            for theme in ["light", "dark"] {
+                win.settings.theme = theme.to_string();
+                for (name, tab, w, h) in [
+                    ("memory", SettingsTab::Memory, 920, 650),
+                    ("reminders", SettingsTab::Reminders, 920, 940),
+                    ("finder", SettingsTab::System, 920, 1380),
+                    ("quick", SettingsTab::Quick, 492, 289),
+                ] {
+                    win.tab = tab;
+                    win.width = w;
+                    win.height = h;
+                    win.fb.resize(w * h, [0; 4]);
+                    win.personal = Default::default();
+                    win.personal.focus = tab == SettingsTab::Quick;
+                    win.render_frame();
+                    if tab == SettingsTab::Quick {
+                        win.pending_events
+                            .push(Event::Text("Через 20 минут выключить духовку".into()));
+                    }
+                    win.render_frame();
+                    win.render_frame();
+                    save_png(&win, &format!("{name}_{theme}.png"));
+                }
+            }
         }
     }
+}
+
+#[test]
+fn separate_quick_window_and_enter() {
+    let (bus, _rx) = EventBus::new();
+    let shared = Arc::new(Mutex::new(AppSettings::default()));
+    let remote = RemoteServerHandle::start(bus.clone(), false, 0, String::new(), "Test".into());
+    let open = |tab| {
+        open_or_focus(
+            bus.clone(),
+            shared.clone(),
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+            remote.clone(),
+            Default::default(),
+            None,
+            (700, 600, 740),
+            Some(tab),
+        )
+    };
+    open("memory");
+    let settings = SETTINGS_WIN.with_borrow(|w| w.as_ref().unwrap().hwnd);
+    open("quick");
+    let quick = QUICK_WIN.with_borrow_mut(|w| {
+        let win = w.as_mut().unwrap();
+        win.pending_events.push(Event::Text("15м чай".into()));
+        win.render_frame();
+        assert_eq!(win.personal.input, "15м чай");
+        win.pending_events.push(Event::Key {
+            key: Key::Enter,
+            physical_key: Some(Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        win.render_frame();
+        win.hwnd
+    });
+    let count = crate::reminders::QUEUE.with_borrow(|q| q.items.len());
+    unsafe {
+        let _ = DestroyWindow(quick);
+    }
+    SETTINGS_WIN.with_borrow(|w| {
+        assert!(w
+            .as_ref()
+            .is_some_and(|s| s.hwnd == settings && s.tab == SettingsTab::Memory))
+    });
+    unsafe {
+        let _ = DestroyWindow(settings);
+    }
+    assert_ne!(settings, quick);
+    assert_eq!(count, 1);
 }

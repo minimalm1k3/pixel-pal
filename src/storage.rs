@@ -14,6 +14,9 @@ fn default_bubble_font_size() -> u32 {
     13
 }
 
+fn default_reminder_key() -> String {
+    "Alt+Shift+R".into()
+}
 fn default_daily_summary_time() -> String {
     "18:00".to_string()
 }
@@ -94,6 +97,12 @@ impl SysMonitorMetrics {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub memory: crate::memory::Options,
+    #[serde(default)]
+    pub finder: crate::cursor_finder::Options,
+    #[serde(default = "default_reminder_key")]
+    pub reminder_hotkey: String,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_theme")]
@@ -275,6 +284,9 @@ impl Default for AppSettings {
             clipboard_helper: true,
             daily_summary_enabled: true,
             daily_summary_time: default_daily_summary_time(),
+            memory: Default::default(),
+            finder: Default::default(),
+            reminder_hotkey: default_reminder_key(),
             screenshot_hotkey: default_screenshot_hotkey(),
             screenshot_full_hotkey: default_screenshot_full_hotkey(),
             sys_monitor_enabled: false,
@@ -511,4 +523,34 @@ mod tests {
             );
         }
     }
+}
+
+pub fn read_local<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
+    data_dir()
+        .ok()
+        .and_then(|d| fs::read(d.join(name)).ok())
+        .and_then(|v| serde_json::from_slice(&v).ok())
+        .unwrap_or_default()
+}
+pub fn write_local<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
+    let file = data_dir()?.join(name);
+    let temp = file.with_extension("tmp");
+    fs::write(&temp, serde_json::to_vec(value).map_err(|e| e.to_string())?)
+        .and_then(|_| fs::rename(temp, file))
+        .map_err(|e| e.to_string())
+}
+
+#[test]
+fn old_settings_keep_preferences_and_memory_opt_in() {
+    let mut existing = serde_json::to_value(AppSettings::default()).unwrap();
+    let map = existing.as_object_mut().unwrap();
+    for field in ["memory", "finder", "reminderHotkey"] {
+        map.remove(field);
+    }
+    map.insert("activeSkinId".into(), "friendly-ghost".into());
+    let settings: AppSettings = serde_json::from_value(existing).unwrap();
+    assert_eq!(settings.active_skin_id, "friendly-ghost");
+    assert_eq!(settings.memory.consent, None);
+    assert!(settings.finder.enabled);
+    assert!(crate::screenshot::parse_hotkey(&settings.reminder_hotkey).is_some());
 }

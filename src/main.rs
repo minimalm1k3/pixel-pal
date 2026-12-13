@@ -6,12 +6,15 @@ mod activity;
 mod activity_sprites;
 mod audio_beat;
 mod companion;
+mod cursor_finder;
 mod d2d;
 mod daily_stats;
 mod events;
 mod i18n;
+mod memory;
 mod notifications;
 mod radial_menu;
+mod reminders;
 mod remote_display;
 mod screenshot;
 mod screenshot_ui;
@@ -76,6 +79,7 @@ const HUD_CLASS: windows::core::PCWSTR = w!("PixelPalNativeHud");
 const RADIAL_CLASS: windows::core::PCWSTR = w!("PixelPalNativeRadial");
 const ANIM_TIMER_ID: usize = 1;
 
+const TRAY_REMINDER: u32 = 1012;
 const TRAY_CMD_SHOW: u32 = 1001;
 const TRAY_CMD_SETTINGS: u32 = 1002;
 const TRAY_CMD_SYS_MONITOR: u32 = 1003;
@@ -89,6 +93,7 @@ const TRAY_CMD_AWAY_BREAK: u32 = 1010;
 const TRAY_CMD_REMOTE_DISPLAY: u32 = 1011;
 
 struct AppRuntime {
+    finder: cursor_finder::Finder,
     main_hwnd: HWND,
     hud_hwnd: HWND,
     radial_hwnd: HWND,
@@ -474,10 +479,13 @@ fn main() {
             main_hwnd,
             &settings.screenshot_hotkey,
             &settings.screenshot_full_hotkey,
+            &settings.reminder_hotkey,
+            &settings.finder.hotkey,
         );
         add_tray_icon(main_hwnd, hicon);
 
         let mut runtime = AppRuntime {
+            finder: Default::default(),
             main_hwnd,
             hud_hwnd,
             radial_hwnd,
@@ -498,7 +506,7 @@ fn main() {
             sys_force_flag: sys_force_flag.clone(),
             remote: remote.clone(),
             last_remote_hub_push: Instant::now() - Duration::from_secs(10),
-            last_fs_check: Instant::now(),
+            last_fs_check: Instant::now() - Duration::from_secs(2),
             mouse_tracked: false,
             last_hovered_action: None,
             timer_ms: 40,
@@ -563,6 +571,7 @@ fn main() {
         APP.with(|cell| {
             if let Some(mut app) = cell.borrow_mut().take() {
                 app.companion.daily_stats.save();
+                memory::STORE.with_borrow_mut(|m| m.save());
                 let _ = storage::save_achievements(&app.companion.achievements);
                 if app.companion.settings.replace_windows_toasts {
                     let _ = win_monitor::set_windows_toasts_suppressed(false);
@@ -844,7 +853,8 @@ impl AppRuntime {
             || (!self.companion.is_radial_active() && self.radial.progress > 0.001);
         let desired_ms = if self.companion.flying {
             10
-        } else if self.companion.dragging
+        } else if self.finder.fast()
+            || self.companion.dragging
             || self.companion.gravity_dropping
             || glow_anim
             || radial_anim
@@ -874,6 +884,7 @@ impl AppRuntime {
     }
 
     fn start_screenshot(&mut self, full: bool) {
+        self.finder.hide();
         if screenshot_ui::is_open() {
             return;
         }
@@ -916,6 +927,7 @@ impl AppRuntime {
                 self.companion.user_hidden = !self.companion.user_hidden;
                 self.sync_visibility();
             }
+            TRAY_REMINDER => self.open_settings(Some("quick")),
             TRAY_CMD_SETTINGS => {
                 self.open_settings(None);
             }
@@ -984,7 +996,15 @@ impl AppRuntime {
     }
 
     fn open_settings(&mut self, tab: Option<&str>) {
-        self.companion.daily_stats.save();
+        let (cx, _, _, top, _, bottom) = self.companion.pet_screen_bounds();
+        if tab == Some("quick") {
+            self.companion.radial_suppressed = true;
+            self.companion.hovered_pet = false;
+            self.companion.hovered_radial = false;
+            self.hide_radial_immediate();
+        } else {
+            self.companion.daily_stats.save();
+        }
         settings_ui::open_or_focus(
             self.companion.bus.clone(),
             self.shared_settings.clone(),
@@ -993,6 +1013,7 @@ impl AppRuntime {
             self.remote.clone(),
             self.companion.achievements.clone(),
             self.companion.last_sys_metrics.clone(),
+            (cx, top, bottom),
             tab,
         );
     }
@@ -1027,6 +1048,8 @@ impl AppRuntime {
                             self.main_hwnd,
                             &self.companion.settings.screenshot_hotkey,
                             &self.companion.settings.screenshot_full_hotkey,
+                            &self.companion.settings.reminder_hotkey,
+                            &self.companion.settings.finder.hotkey,
                         );
                     }
                 }
@@ -1035,6 +1058,8 @@ impl AppRuntime {
                         self.main_hwnd,
                         &s.screenshot_hotkey,
                         &s.screenshot_full_hotkey,
+                        &s.reminder_hotkey,
+                        &s.finder.hotkey,
                     ) {
                         let lang = self.companion.lang();
                         let msg = match lang {
@@ -1073,7 +1098,14 @@ impl AppRuntime {
                             self.companion.needs_redraw = true;
                         }
                         RemoteCommand::BubbleClose(idx) => {
-                            self.companion.handle_hit_action(HitAction::BubbleClose(idx));
+                            if !self
+                                .companion
+                                .bubbles
+                                .get(idx)
+                                .is_some_and(|b| b.alarm().is_some())
+                            {
+                                self.companion.handle_hit_action(HitAction::BubbleClose(idx));
+                            }
                         }
                         RemoteCommand::BubbleCopy(idx) => {
                             self.companion.handle_hit_action(HitAction::BubbleCopy(idx));
@@ -1204,6 +1236,7 @@ fn show_tray_menu_safe(hwnd: HWND) {
         };
 
         // Exact v1.8.2 tray menu order & labels (main:src-tauri/src/lib.rs)
+        add_item(TRAY_REMINDER, i18n::tr(lang, "Напомнить…", "Remind me…"), None);
         add_item(TRAY_CMD_SETTINGS, i18n::tr(lang, "Настройки...", "Settings..."), None);
         add_item(
             TRAY_CMD_SCREENSHOT,
@@ -1376,6 +1409,10 @@ unsafe extern "system" fn radial_wnd_proc(
                             return;
                         };
                         match action {
+                            radial_menu::RadialAction::Reminder => app
+                                .companion
+                                .bus
+                                .send(AppEvent::OpenSettings(Some("quick".into()))),
                             radial_menu::RadialAction::Screenshot => {
                                 app.start_screenshot(false);
                             }
@@ -1474,6 +1511,21 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
+            if id == screenshot::REMINDER || id == screenshot::FINDER {
+                APP.with(|c| {
+                    if let Ok(mut g) = c.try_borrow_mut() {
+                        if let Some(app) = g.as_mut() {
+                            if id == screenshot::REMINDER {
+                                app.companion
+                                    .bus
+                                    .send(AppEvent::OpenSettings(Some("quick".into())))
+                            } else {
+                                app.finder.requested = true
+                            }
+                        }
+                    }
+                });
+            }
             let full = id == screenshot::HOTKEY_ID_FULL;
             if id == screenshot::HOTKEY_ID_REGION || full {
                 APP.with(|cell| {
@@ -1497,8 +1549,9 @@ unsafe extern "system" fn main_wnd_proc(
                         // Fullscreen check every 1.2s
                         if app.last_fs_check.elapsed() >= Duration::from_millis(1200) {
                             app.last_fs_check = Instant::now();
-                            let fs = app.companion.settings.hide_in_fullscreen
-                                && win_monitor::is_fullscreen_app_active();
+                            app.companion.fullscreen = win_monitor::is_fullscreen_app_active()
+                                || win_monitor::foreground_covers_monitor();
+                            let fs = app.companion.settings.hide_in_fullscreen && app.companion.fullscreen;
                             if fs != app.companion.hidden_for_fs {
                                 app.companion.hidden_for_fs = fs;
                                 app.sync_visibility();
@@ -1511,7 +1564,23 @@ unsafe extern "system" fn main_wnd_proc(
                         );
                         let cursor = win_monitor::get_cursor_pos();
                         let idle_ms = win_monitor::get_idle_ms();
-                        let moved = app.companion.tick(wa, cursor, idle_ms);
+                        let c = &mut app.companion;
+                        if app.finder.tick(
+                            &app.d2d,
+                            &c.settings.finder,
+                            c.compiled_skin.skin.accent.as_deref().unwrap_or("#50a8eb"),
+                            cursor,
+                            c.dragging || c.file_drag_over || c.fullscreen || c.activity.activity == "gaming",
+                        ) {
+                            c.found_cursor(cursor);
+                        }
+                        let invite_pending = c.settings.memory.consent.is_none();
+                        let moved = c.tick(wa, cursor, idle_ms);
+                        if invite_pending && c.settings.memory.consent == Some(false) {
+                            app.shared_settings.lock().unwrap().memory.consent = Some(false);
+                            settings_ui::invitation_shown();
+                            let _ = storage::save_settings(&c.settings);
+                        }
 
                         let now_step = Instant::now();
                         let dt = now_step

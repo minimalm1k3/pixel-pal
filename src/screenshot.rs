@@ -30,6 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::win_monitor::MonitorRect;
 
+pub const REMINDER: i32 = 1003;
+pub const FINDER: i32 = 1004;
 pub const HOTKEY_ID_REGION: i32 = 1001;
 pub const HOTKEY_ID_FULL: i32 = 1002;
 
@@ -386,17 +388,28 @@ pub fn unregister_hotkeys(hwnd: HWND) {
     unsafe {
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID_REGION);
         let _ = UnregisterHotKey(hwnd, HOTKEY_ID_FULL);
+        let _ = UnregisterHotKey(hwnd, REMINDER);
+        let _ = UnregisterHotKey(hwnd, FINDER);
     }
 }
 
-/// Registers (or re-registers) both screenshot hotkeys on the main message-loop HWND.
-pub fn apply_hotkeys(hwnd: HWND, region: &str, full: &str) -> Result<(), String> {
+/// Refresh global shortcuts on the main message-loop HWND.
+pub fn apply_hotkeys(
+    hwnd: HWND,
+    region: &str,
+    full: &str,
+    reminder: &str,
+    finder: &str,
+) -> Result<(), String> {
+    unregister_hotkeys(hwnd);
     unsafe {
-        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_REGION);
-        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_FULL);
-
         let mut errors = Vec::new();
-        for (id, combo) in [(HOTKEY_ID_REGION, region), (HOTKEY_ID_FULL, full)] {
+        for (id, combo) in [
+            (HOTKEY_ID_REGION, region),
+            (HOTKEY_ID_FULL, full),
+            (REMINDER, reminder),
+            (FINDER, finder),
+        ] {
             let trimmed = combo.trim();
             if trimmed.is_empty() {
                 continue;

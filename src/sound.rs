@@ -99,6 +99,7 @@ fn play_tones(tones: &[Tone]) {
 pub enum SoundKind {
     Click,
     Notify,
+    Reminder,
     BreakSoft,
     BreakEscalated,
 }
@@ -107,6 +108,13 @@ pub fn play_sound(kind: SoundKind) {
     match kind {
         SoundKind::Click => play_pet_chirp(),
         SoundKind::Notify => play_notification_pop(),
+        SoundKind::Reminder => play_tones(&[0., 0.12, 0.28].map(|start_sec| Tone {
+            freq: if start_sec > 0.2 { 1174.66 } else { 880. },
+            start_sec,
+            dur_sec: 0.09,
+            wave: Wave::Triangle,
+            gain: 0.29,
+        })),
         SoundKind::BreakSoft => play_break_chime(false),
         SoundKind::BreakEscalated => play_break_chime(true),
     }

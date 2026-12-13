@@ -178,6 +178,9 @@ pub struct CompanionState {
     pub settings: AppSettings,
     pub achievements: AchievementsData,
     pub daily_stats: DailyStatsStore,
+    pub fullscreen: bool,
+    torch: Option<(Instant, bool)>,
+    last_find: Option<Instant>,
     pub compiled_skin: CompiledSkin,
     pub skin_stage: PixelStage,
     pub pbgra_buf: Vec<u8>,
@@ -341,6 +344,9 @@ impl CompanionState {
             CompanionMood::Neutral
         };
         let mut s = Self {
+            fullscreen: false,
+            torch: None,
+            last_find: None,
             bus,
             settings,
             achievements,
@@ -453,6 +459,8 @@ impl CompanionState {
                 is_in_call: false,
                 app_name: String::new(),
                 window_title: String::new(),
+                media_position: 0,
+                media_source: String::new(),
                 media_title: String::new(),
                 media_artist: String::new(),
                 media_playing: false,
@@ -496,7 +504,9 @@ impl CompanionState {
             needs_redraw: true,
             hud_needs_redraw: true,
         };
-        s.trigger_startup_greeting();
+        if s.settings.memory.consent != Some(true) {
+            s.trigger_startup_greeting();
+        }
         s
     }
 
@@ -599,7 +609,7 @@ impl CompanionState {
 
     pub fn has_visible_bubbles(&self) -> bool {
         if self.is_radial_active() {
-            self.bubbles.iter().any(|b| b.is_break)
+            self.bubbles.iter().any(|b| b.is_break || b.alarm().is_some())
         } else {
             !self.bubbles.is_empty()
         }
@@ -639,7 +649,10 @@ impl CompanionState {
     }
 
     pub fn show_bubble(&mut self, mut bubble: BubbleState) {
-        if self.strike_until.map(|t| Instant::now() < t).unwrap_or(false) && !bubble.is_break {
+        if self.strike_until.map(|t| Instant::now() < t).unwrap_or(false)
+            && !bubble.is_break
+            && bubble.alarm().is_none()
+        {
             return;
         }
         self.hub_open = false;
@@ -680,9 +693,12 @@ impl CompanionState {
         }
 
         // Newest bubble enters at bottom (index 0, with tail), pushing existing bubbles upward!
-        self.bubbles.insert(0, bubble);
+        let insert_at = usize::from(
+            self.bubbles.first().is_some_and(|b| b.alarm().is_some()) && bubble.alarm().is_none(),
+        );
+        self.bubbles.insert(insert_at, bubble);
         if self.bubbles.len() > 4 {
-            self.bubbles.truncate(4);
+            self.trim_bubbles();
         }
         self.copied_bubble = None;
         self.needs_redraw = true;
@@ -690,7 +706,7 @@ impl CompanionState {
     }
 
     pub fn clear_bubble(&mut self) {
-        self.bubbles.clear();
+        self.bubbles.retain(|b| !self.settings.dnd && b.alarm().is_some());
         self.copied_bubble = None;
         self.bubbles_paused_rem.clear();
         self.pending_trash_files.clear();
@@ -1305,6 +1321,7 @@ impl CompanionState {
 
     fn on_typing_session(&mut self, ts: TypingSession) {
         let (cpm, is_record) = self.daily_stats.record_typing_session(ts.keys, ts.duration_ms);
+        crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, Some(cpm)));
         if is_record && !self.settings.dnd && self.bubbles.is_empty() {
             let lang = self.lang();
             self.set_mood(CompanionMood::Excited, 4500);
@@ -1896,6 +1913,12 @@ impl CompanionState {
     /// Called on ~30-60ms timer tick from main message loop.
     /// Returns true if the window position moved during physics.
     pub fn tick(&mut self, wa: MonitorWorkArea, cursor_pos: (i32, i32), idle_ms: u64) -> bool {
+        if self.torch.is_some() || self.bubbles.iter().any(|b| b.alarm().is_some()) {
+            self.needs_redraw = true;
+            if self.torch.is_some_and(|(t, _)| Instant::now() >= t) {
+                self.torch = None
+            }
+        }
         let now = Instant::now();
         let mut pos_changed = false;
         self.last_wa = wa;
@@ -2581,6 +2604,7 @@ impl CompanionState {
             idle_sec
         };
         self.daily_stats.record_tick(stats_idle);
+        self.personal_tick(stats_idle < crate::daily_stats::ACTIVE_IDLE_LIMIT_SEC);
 
         // Sleep after 90s idle (or 25s idle while explicitly away on break)
         let sleep_threshold = if self.away_started_at.is_some() { 25 } else { 90 };
@@ -2657,6 +2681,7 @@ impl CompanionState {
                     self.snooze_until = None;
                     self.bubbles.retain(|b| !b.is_break);
                     self.daily_stats.record_break();
+                    crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, None));
                     self.achievements.stats.breaks_taken += 1;
                     self.check_achievements();
                     if !self.settings.dnd {
@@ -2719,6 +2744,7 @@ impl CompanionState {
             self.bubbles.retain(|b| !b.is_break);
             if was_reminded {
                 self.daily_stats.record_break();
+                crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, None));
                 self.achievements.stats.breaks_taken += 1;
                 self.check_achievements();
                 if !self.settings.dnd {
@@ -3106,7 +3132,7 @@ impl CompanionState {
                     is_break: false,
                 });
                 if self.bubbles.len() > 4 {
-                    self.bubbles.truncate(4);
+                    self.trim_bubbles();
                 }
                 self.hud_needs_redraw = true;
             }
@@ -3168,7 +3194,18 @@ impl CompanionState {
         let lang = self.lang();
         match action {
             HitAction::BubbleArea(_) | HitAction::HubArea | HitAction::MiniPlayerArea | HitAction::HubResize(_) => {}
-            HitAction::BubbleClose(idx) => self.clear_bubble_at(idx),
+            HitAction::BubbleClose(idx) => {
+                if let Some((prefix, _)) = self
+                    .bubbles
+                    .get(idx)
+                    .and_then(|b| b.alarm())
+                    .and_then(|a| a.rsplit_once(':'))
+                {
+                    self.alarm_action(idx, &format!("{prefix}:255"));
+                } else {
+                    self.clear_bubble_at(idx)
+                }
+            }
             HitAction::BubbleCopy(idx) => {
                 if let Some(b) = self.bubbles.get(idx) {
                     if let Some(ref txt) = b.copyable_text {
@@ -3195,6 +3232,7 @@ impl CompanionState {
                     }
                 }
             }
+            HitAction::BubbleAction(idx, id) if id.starts_with("alarm:") => self.alarm_action(idx, &id),
             HitAction::BubbleAction(b_idx, id) => match id.as_str() {
                 "break_done" => {
                     // Clicking "Я ушёл" on the break reminder starts the N-second grace countdown
@@ -3420,6 +3458,18 @@ impl CompanionState {
             "idle2"
         };
 
+        let alarm = self.bubbles.iter().any(|b| b.alarm().is_some());
+        let torch = self.torch.filter(|(end, _)| *end > now && !self.settings.dnd);
+        let eff_mood = if torch.is_some() {
+            CompanionMood::Surprised
+        } else {
+            eff_mood
+        };
+        let (eff_gx, eff_gy) = if let Some((_, left)) = torch {
+            (if left { -1. } else { 1. }, 0.)
+        } else {
+            (eff_gx, eff_gy)
+        };
         let render_state = RenderState {
             mood: eff_mood,
             blink_stage: if is_asleep && !self.file_drag_over { 0 } else { self.blink_stage },
@@ -3470,6 +3520,14 @@ impl CompanionState {
         };
 
         render_skin(&mut self.skin_stage, &self.compiled_skin, &render_state);
+        if alarm || torch.is_some() {
+            crate::cursor_finder::prop(
+                &mut self.skin_stage,
+                alarm,
+                !alarm && torch.is_some_and(|(_, left)| left),
+                vfx_time,
+            )
+        }
         is_asleep
     }
 
@@ -3889,7 +3947,7 @@ impl CompanionState {
                 .bubbles
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| !radial_active || b.is_break)
+                .filter(|(_, b)| !radial_active || b.is_break || b.alarm().is_some())
                 .map(|(i, b)| (i, b.clone()))
                 .collect();
 
@@ -5742,7 +5800,16 @@ mod tests {
         let mut rad_surf = LayeredSurface::new(&d2d, 260, 260).expect("rad_surf");
         let bounds = comp.pet_screen_bounds();
         rad.render(&d2d, &mut rad_surf, bounds, wa, 1.25, Lang::Ru, true, true, false, false).expect("radial render");
-        assert_eq!(rad.hits.len(), 4, "Radial menu must have 4 clickable buttons");
+        assert_eq!(rad.hits.len(), 5);
+        assert!(rad.hits.iter().any(|b| b.action == RadialAction::Reminder));
+        for (i, b) in rad.hits.iter().enumerate() {
+            for c in &rad.hits[..i] {
+                assert!(
+                    (b.cx - c.cx).hypot(b.cy - c.cy) >= b.radius + c.radius,
+                    "Overlapping radial buttons"
+                );
+            }
+        }
         let _ = rad_surf.end_draw_to_dib();
         save_composite_radial_png(
             &dump_dir.join("verify_radial_top.png"),
@@ -5894,4 +5961,229 @@ mod tests {
         }
         write_rgba_png(path, w as u32, h as u32, &rgba);
     }
+}
+
+impl BubbleState {
+    pub fn alarm(&self) -> Option<&str> {
+        self.actions
+            .first()
+            .map(|a| a.id.as_str())
+            .filter(|id| id.starts_with("alarm:"))
+    }
+    fn personal(text: String) -> Self {
+        Self {
+            badge: String::new(),
+            title: String::new(),
+            text,
+            color_swatch: None,
+            accent_border: None,
+            actions: vec![],
+            copyable_text: None,
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: Some(Instant::now() + Duration::from_secs(8)),
+            is_break: false,
+        }
+    }
+}
+impl CompanionState {
+    fn trim_bubbles(&mut self) {
+        if self.bubbles.len() > 4 {
+            if let Some(i) = self
+                .bubbles
+                .iter()
+                .rposition(|b| b.alarm().is_none() && !b.is_break)
+            {
+                self.bubbles.remove(i);
+            }
+        }
+    }
+    pub fn found_cursor(&mut self, p: (i32, i32)) {
+        if self.settings.dnd || !self.settings.finder.reaction {
+            return;
+        }
+        let now = Instant::now();
+        self.torch = Some((
+            now + Duration::from_secs_f32(self.settings.finder.seconds.clamp(0.6, 4.)),
+            p.0 < self.win_x + self.win_w / 2,
+        ));
+        self.needs_redraw = true;
+        if self.settings.finder.speech
+            && self.bubbles.is_empty()
+            && !self.hub_open
+            && !self.activity.is_in_call
+            && self.last_find.is_none_or(|t| t.elapsed().as_secs() >= 900)
+        {
+            self.last_find = Some(now);
+            self.show_bubble(BubbleState::personal(
+                i18n::pick_lang(
+                    self.lang(),
+                    &["Вот он!", "Нашёл!", "Да здесь же он!", "Куда ты его опять дел?"],
+                    &[
+                        "There it is!",
+                        "Found it!",
+                        "Right here!",
+                        "Where did it go this time?",
+                    ],
+                )
+                .into(),
+            ))
+        }
+    }
+    fn personal_tick(&mut self, active: bool) {
+        use crate::{memory::STORE, reminders::QUEUE};
+        let l = self.lang();
+        let t = chrono::Local::now();
+        let quiet = self.settings.dnd
+            || self.activity.is_in_call
+            || self.activity.activity == "gaming"
+            || self.fullscreen
+            || (self.is_desktop_hidden() && !self.remote_handle.as_ref().is_some_and(|r| r.is_connected()));
+        let due = QUEUE.with_borrow(|q| q.next(t.timestamp()).cloned());
+        let id = due.as_ref().map(|r| r.action(0));
+        let prev = self.bubbles.len();
+        self.bubbles
+            .retain(|b| b.alarm().is_none() || (!quiet && b.alarm() == id.as_deref()));
+        if prev != self.bubbles.len() {
+            self.hud_needs_redraw = true;
+            self.needs_redraw = true
+        }
+        if !quiet && !self.hub_open && !self.bubbles.iter().any(|b| b.alarm().is_some()) {
+            if let Some(r) = due {
+                let mut b = BubbleState::personal(r.text.clone());
+                b.expires_at = None;
+                b.badge = i18n::tr(l, "Ты просил напомнить", "Reminder").into();
+                b.actions = [
+                    (0, i18n::tr(l, "Готово", "Done")),
+                    (5, i18n::tr(l, "+5 мин", "+5 min")),
+                    (15, i18n::tr(l, "+15 мин", "+15 min")),
+                ]
+                .map(|(m, label)| BubbleActionBtn {
+                    id: r.action(m),
+                    label: label.into(),
+                    primary: m == 0,
+                })
+                .to_vec();
+                self.show_bubble(b);
+                self.play_sfx(SoundKind::Reminder);
+            }
+        }
+        let blocked = quiet
+            || !active
+            || self.hub_open
+            || self.has_bubbles()
+            || self.is_radial_active()
+            || self.strike_until.is_some()
+            || self.sleeping;
+        if !blocked && self.settings.memory.consent.is_none() {
+            // Persist that the opt-in invitation was displayed. Consent still requires the switch.
+            self.settings.memory.consent = Some(false);
+
+            let mut b = BubbleState::personal(i18n::tr(
+                l,
+                "Запоминать распорядок, программы и музыку на этом ПК? Сбор выключен. Нажми, чтобы настроить.",
+                "Remember routines, apps and music on this PC? Collection is off. Click to configure.",
+            ).into());
+            b.click_open_settings_tab = Some("memory".into());
+            b.expires_at = Some(Instant::now() + Duration::from_secs(25));
+            self.show_bubble(b);
+        }
+        let line = STORE.with_borrow_mut(|m| {
+            m.observe(&self.settings.memory, &self.activity, active, t);
+            if blocked && !quiet {
+                None
+            } else {
+                m.line(&self.settings.memory, l, quiet, self.mood as usize, t)
+            }
+        });
+        if let Some(text) = line {
+            self.last_easter_egg = Instant::now();
+            self.greeted = true;
+            let mut b = BubbleState::personal(text);
+            b.click_open_settings_tab = Some("memory".into());
+            self.show_bubble(b);
+        }
+        if !self.greeted && !blocked && !self.has_bubbles() {
+            self.trigger_startup_greeting()
+        }
+    }
+    fn alarm_action(&mut self, i: usize, id: &str) {
+        use crate::reminders::{update, QUEUE};
+        if !self
+            .bubbles
+            .get(i)
+            .and_then(|b| b.alarm())
+            .is_some_and(|v| v.rsplit_once(':').map(|x| x.0) == id.rsplit_once(':').map(|x| x.0))
+        {
+            return;
+        }
+        let t = chrono::Local::now().timestamp();
+        if !QUEUE.with_borrow(|q| {
+            q.next(t)
+                .is_some_and(|r| [0, 5, 15, 255].iter().any(|m| r.action(*m) == id))
+        }) {
+            return;
+        }
+        if update(|q| {
+            q.apply(id, t);
+        }) {
+            self.clear_bubble_at(i)
+        }
+    }
+}
+
+#[test]
+fn reminder_delivery_and_remote_actions() {
+    use crate::reminders::{Queue, QUEUE};
+    let (bus, _rx) = EventBus::new();
+    let mut s = AppSettings::default();
+    s.sound_enabled = false;
+    s.dnd = true;
+    let mut c = CompanionState::new(bus, s, AchievementsData::default(), 1.);
+    QUEUE.with_borrow_mut(|q| {
+        *q = Queue::default();
+        q.put(None, "Tea".into(), 1, 0);
+        q.put(None, "Walk".into(), 2, 0)
+    });
+    c.personal_tick(true);
+    assert!(c.bubbles.is_empty());
+    c.settings.dnd = false;
+    c.activity.is_in_call = true;
+    c.personal_tick(true);
+    assert!(c.bubbles.is_empty());
+    c.activity.is_in_call = false;
+    c.activity.activity = "gaming".into();
+    c.personal_tick(true);
+    assert!(c.bubbles.is_empty());
+    c.activity.activity.clear();
+    c.fullscreen = true;
+    c.personal_tick(true);
+    assert!(c.bubbles.is_empty());
+    c.fullscreen = false;
+    c.strike_until = Some(Instant::now() + Duration::from_secs(8));
+    c.personal_tick(true);
+    assert_eq!(c.bubbles[0].text, "Tea");
+    if let Ok(dir) = std::env::var("PIXEL_PAL_UI_AUDIT_DIR") {
+        let path = std::path::Path::new(&dir);
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("alarm.json"), c.build_remote_state_json()).unwrap();
+        c.render_skin_stage();
+        std::fs::write(path.join("alarm.rgba"), c.skin_stage.to_rgba_scaled(180, 158)).unwrap();
+    }
+    let id = c.bubbles[0].actions[1].id.clone();
+    c.strike_until = None;
+    for _ in 0..6 {
+        c.show_bubble(BubbleState::personal("extra".into()))
+    }
+    assert_eq!(c.bubbles.len(), 4);
+    assert_eq!(c.bubbles[0].text, "Tea");
+    c.handle_hit_action(HitAction::BubbleAction(0, id.clone()));
+    c.personal_tick(true);
+    assert_eq!(c.bubbles[0].text, "Walk");
+    c.handle_hit_action(HitAction::BubbleAction(0, id));
+    assert_eq!(c.bubbles[0].text, "Walk");
+    c.handle_hit_action(HitAction::BubbleClose(0));
+    assert!(QUEUE.with_borrow(|q| q.items[1].missed));
+    crate::reminders::update(|q| *q = Default::default());
 }

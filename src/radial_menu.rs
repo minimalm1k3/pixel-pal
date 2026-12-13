@@ -1,5 +1,5 @@
 //! Adaptive 4-side semi-radial hover quick-action menu around Pixel Pal.
-//! 3 floating circular icon buttons arranged in a half-ring (Top / Bottom / Left / Right
+//! 5 floating circular icon buttons arranged in a half-ring (Top / Bottom / Left / Right
 //! chosen automatically from monitor margins & permanent overlays like the Mini-Player).
 
 use crate::d2d::{ColorF, D2dContext, LayeredSurface, TextAlign};
@@ -20,6 +20,7 @@ pub enum RadialAction {
     ToggleMonitor,
     ToggleDock,
     AwayBreak,
+    Reminder,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -149,22 +150,22 @@ impl RadialMenuState {
         let btn_r_base = (19.0 * d).round();
         let pet_half_w = ((pet_r - pet_l).max(32) as f32) * 0.5;
         let pet_half_h = ((pet_b - pet_t).max(32) as f32) * 0.5;
-        // 4 buttons arranged symmetrically at ±54° and ±18° so every circle clears the pet's corners cleanly
-        let sin_outer = 54.0f32.to_radians().sin();
-        let cos_outer = 54.0f32.to_radians().cos();
+        // 5 buttons arranged symmetrically so every circle clears the pet's corners cleanly
+        let sin_outer = 60.0f32.to_radians().sin();
+        let cos_outer = 60.0f32.to_radians().cos();
         let orbit_r = match self.side {
             RadialSide::Top | RadialSide::Bottom => ((pet_half_h + btn_r_base + 12.0 * d)
                 .max((pet_half_w + btn_r_base + 10.0 * d) / sin_outer)
                 .max((pet_half_h + btn_r_base + 4.0 * d) / cos_outer.max(0.65)))
-            .clamp(78.0 * d, 152.0 * d),
+            .clamp(94.0 * d, 152.0 * d),
             RadialSide::Left | RadialSide::Right => ((pet_half_w + btn_r_base + 12.0 * d)
                 .max((pet_half_h + btn_r_base + 10.0 * d) / sin_outer)
                 .max((pet_half_w + btn_r_base + 4.0 * d) / cos_outer.max(0.65)))
-            .clamp(78.0 * d, 152.0 * d),
+            .clamp(94.0 * d, 152.0 * d),
         };
 
         // Generous surface around pet center so buttons + tooltip never clip
-        let half_ext = (orbit_r + btn_r_base + 86.0 * d).ceil() as i32;
+        let half_ext = (orbit_r + btn_r_base + 130.0 * d).ceil() as i32;
         let sw = (half_ext * 2).max(220);
         let sh = (half_ext * 2).max(220);
 
@@ -187,7 +188,7 @@ impl RadialMenuState {
         let origin_x = (pet_cx - self.win_x) as f32;
         let origin_y = (pet_cy - self.win_y) as f32;
 
-        // Half-circle angles for Top/Bottom; compact 2x2 side cluster for Left/Right
+        // Half-circle angles for Top/Bottom; compact staggered side cluster for Left/Right
         // so buttons NEVER overlap the Mini-Player/Bubbles above the head OR the Windows taskbar below!
         let center_deg: f32 = match self.side {
             RadialSide::Top => -90.0,
@@ -195,12 +196,13 @@ impl RadialMenuState {
             RadialSide::Left => 180.0,
             RadialSide::Right => 0.0,
         };
-        let offsets_deg: [f32; 4] = match self.side {
-            RadialSide::Bottom => [54.0, 18.0, -18.0, -54.0], // Keep left-to-right order visually
-            _ => [-54.0, -18.0, 18.0, 54.0],
+        let offsets_deg: [f32; 5] = match self.side {
+            RadialSide::Bottom => [60., 30., 0., -30., -60.], // Keep left-to-right order visually
+            _ => [-60., -30., 0., 30., 60.],
         };
         let actions = [
             RadialAction::AwayBreak,
+            RadialAction::Reminder,
             RadialAction::Screenshot,
             RadialAction::ToggleMonitor,
             RadialAction::ToggleDock,
@@ -243,7 +245,14 @@ impl RadialMenuState {
                     let col = i / 2; // 0 = near pet, 1 = outer column
                     let row = i % 2; // 0 = top, 1 = bottom
                     let tx = near_x + dir * (col as f32 * col_step);
-                    let ty = safe_cy + if row == 0 { -row_half } else { row_half };
+                    let ty = safe_cy
+                        + if i == 4 {
+                            0.
+                        } else if row == 0 {
+                            -row_half
+                        } else {
+                            row_half
+                        };
                     (tx, ty)
                 }
                 RadialSide::Top | RadialSide::Bottom => {
@@ -260,6 +269,11 @@ impl RadialMenuState {
             let r = btn_r_base * (0.65 + 0.35 * ease) * if is_hov { 1.11 } else { 1.0 };
 
             let (fill, border_col, icon_col) = match action {
+                RadialAction::Reminder => (
+                    ColorF::rgb(223, 115, 41),
+                    ColorF::rgb(255, 214, 129),
+                    ColorF::rgb(255, 255, 255),
+                ),
                 RadialAction::Screenshot => (
                     if is_hov { ColorF::rgb(102, 206, 252) } else { ColorF::rgb(56, 189, 248) },
                     ColorF::rgb(186, 230, 253),
@@ -332,6 +346,7 @@ impl RadialMenuState {
 
             if is_hov && self.progress > 0.55 {
                 let label = match action {
+                    RadialAction::Reminder => i18n::tr(lang, "Напомнить", "Reminder").into(),
                     RadialAction::Screenshot => i18n::tr(lang, "Скриншот", "Screenshot").to_string(),
                     RadialAction::ToggleMonitor => {
                         if sys_monitor_on {
@@ -396,6 +411,14 @@ fn draw_radial_icon(
 ) {
     let sw = (1.9 * dpi).max(1.5);
     match action {
+        RadialAction::Reminder => {
+            surf.stroke_circle(cx, cy, s * 0.72, sw, col);
+            surf.draw_line(cx, cy, cx, cy - s * 0.5, sw, col);
+            surf.draw_line(cx, cy, cx + s * 0.4, cy, sw, col);
+            for side in [-1., 1.] {
+                surf.fill_rect(cx + side * s * 0.72 - sw, cy - s, sw * 2., sw * 2., col)
+            }
+        }
         RadialAction::Screenshot => {
             // Crisp viewfinder / camera icon
             let w = s * 1.75;

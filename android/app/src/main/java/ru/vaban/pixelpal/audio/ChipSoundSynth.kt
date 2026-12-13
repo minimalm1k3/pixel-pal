@@ -53,6 +53,11 @@ object ChipSoundSynth {
                 Tone(740.0f, 0.0f, 0.11f, Wave.SINE, 0.22f),
                 Tone(987.77f, 0.07f, 0.14f, Wave.SINE, 0.22f),
             )
+            "reminder" -> listOf(
+                Tone(880f, 0f, 0.09f, Wave.TRIANGLE, 0.29f),
+                Tone(880f, 0.12f, 0.09f, Wave.TRIANGLE, 0.29f),
+                Tone(1174.66f, 0.28f, 0.09f, Wave.TRIANGLE, 0.29f),
+            )
             "break_soft" -> listOf(
                 Tone(523.25f, 0.0f, 0.25f, Wave.SINE, 0.32f),
                 Tone(659.25f, 0.14f, 0.35f, Wave.SINE, 0.32f),

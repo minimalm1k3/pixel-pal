@@ -20,7 +20,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
 
-#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+#[derive(Clone, Default, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ActivityPayload {
     pub activity: String,
@@ -31,6 +31,10 @@ pub struct ActivityPayload {
     pub is_in_call: bool,
     pub app_name: String,
     pub window_title: String,
+    #[serde(skip)]
+    pub media_source: String,
+    #[serde(skip)]
+    pub media_position: i64,
     pub media_title: String,
     pub media_artist: String,
     pub media_playing: bool,
@@ -52,6 +56,7 @@ const TYPING_SESSION_MIN: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, Default)]
 struct MediaInfo {
+    position: i64,
     has_session: bool,
     playing: bool,
     source_app: String,
@@ -286,6 +291,8 @@ impl ActivityTracker {
             is_in_call,
             app_name,
             window_title,
+            media_source: self.cached_media.source_app.clone(),
+            media_position: self.cached_media.position,
             media_title: self.cached_media.title.clone(),
             media_artist: self.cached_media.artist.clone(),
             media_playing: self.cached_media.playing,
@@ -542,6 +549,11 @@ fn inspect_media_session(
         .unwrap_or_default();
 
     Some(MediaInfo {
+        position: session
+            .GetTimelineProperties()
+            .and_then(|p| p.Position())
+            .map(|v| v.Duration / 10_000_000)
+            .unwrap_or(0),
         has_session: true,
         playing,
         source_app,

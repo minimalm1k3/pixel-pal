@@ -862,3 +862,30 @@ pub fn is_system_dark_mode() -> bool {
     }
     true
 }
+
+/// Borderless games and fullscreen videos do not always set the D3D notification state.
+pub fn foreground_covers_monitor() -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowRect, IsZoomed,
+    };
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        let mut r = windows::Win32::Foundation::RECT::default();
+        if hwnd.0.is_null() || GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        let m = get_monitor_work_area_for_hwnd(hwnd).monitor;
+        if r.left > m.x || r.top > m.y || r.right < m.x + m.w || r.bottom < m.y + m.h {
+            return false;
+        }
+        if IsZoomed(hwnd).as_bool() && (r.left < m.x || r.top < m.y) {
+            return false;
+        }
+        let mut name = [0u16; 64];
+        let len = GetClassNameW(hwnd, &mut name);
+        !matches!(
+            String::from_utf16_lossy(&name[..len as usize]).as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd"
+        )
+    }
+}

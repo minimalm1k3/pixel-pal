@@ -812,7 +812,11 @@ private fun PixelBubbleStack(
                                 borderCol = borderCol,
                                 lang = lang,
                                 onCopy = onCopy,
-                                onClose = onClose,
+                                onClose = { index ->
+                                    val alarm = b.actions.firstOrNull()?.id?.takeIf { it.startsWith("alarm:") }
+                                    if (alarm == null) onClose(index)
+                                    else onAction(index, alarm.substringBeforeLast(':') + ":255")
+                                },
                             )
                         }
 
@@ -872,7 +876,11 @@ private fun PixelBubbleStack(
                                 borderCol = borderCol,
                                 lang = lang,
                                 onCopy = onCopy,
-                                onClose = onClose,
+                                onClose = { index ->
+                                    val alarm = b.actions.firstOrNull()?.id?.takeIf { it.startsWith("alarm:") }
+                                    if (alarm == null) onClose(index)
+                                    else onAction(index, alarm.substringBeforeLast(':') + ":255")
+                                },
                             )
                         }
                     }
