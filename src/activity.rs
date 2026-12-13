@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Media::Control::{
@@ -187,8 +188,10 @@ impl ActivityTracker {
             }
         }
 
-        // 2. Windows Media (SMTC) check (~every 1.5s)
-        if now.duration_since(self.last_media_poll) >= Duration::from_millis(1500) {
+        // 2. Windows Media (SMTC) check (~every 1.5s, or faster right after a media command)
+        if take_media_refresh_step()
+            || now.duration_since(self.last_media_poll) >= Duration::from_millis(1500)
+        {
             self.last_media_poll = now;
             self.cached_media = query_playing_media();
         }
@@ -547,51 +550,158 @@ fn inspect_media_session(
     })
 }
 
-pub fn control_media(action: &str) -> Result<(), String> {
-    let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
-        .map_err(|e| e.to_string())?;
-    let manager = op.get().map_err(|e| e.to_string())?;
+static MEDIA_FAST_POLLS: AtomicU8 = AtomicU8::new(0);
 
-    // Find playing session first, else current session, else first available session
-    let mut target = manager.GetCurrentSession().ok();
+pub fn has_pending_media_refresh() -> bool {
+    MEDIA_FAST_POLLS.load(Ordering::Acquire) > 0
+}
+
+fn request_media_refresh() {
+    MEDIA_FAST_POLLS.store(3, Ordering::Release);
+}
+
+fn take_media_refresh_step() -> bool {
+    let mut cur = MEDIA_FAST_POLLS.load(Ordering::Acquire);
+    while cur > 0 {
+        match MEDIA_FAST_POLLS.compare_exchange_weak(
+            cur,
+            cur - 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(next) => cur = next,
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaAction {
+    Prev,
+    Next,
+    TogglePlayPause,
+    Play,
+    Pause,
+}
+
+fn parse_media_action(action: &str) -> Option<MediaAction> {
+    match action.trim().to_ascii_lowercase().as_str() {
+        "prev" | "previous" => Some(MediaAction::Prev),
+        "next" => Some(MediaAction::Next),
+        "toggle" | "play_pause" | "playpause" => Some(MediaAction::TogglePlayPause),
+        "play" => Some(MediaAction::Play),
+        "pause" => Some(MediaAction::Pause),
+        _ => None,
+    }
+}
+
+fn select_control_session(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+) -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
+    // Match `query_playing_media()` priority so buttons always control the session shown in the UI:
+    // 1) Playing current session, 2) Any playing session,
+    // 3) Paused current/other session with non-empty title,
+    // 4) Any paused session, 5) Current or first available session.
+    let mut fallback_paused_titled = None;
+    let mut fallback_paused = None;
+    let mut fallback_any = None;
+
+    if let Ok(session) = manager.GetCurrentSession() {
+        if let Some(info) = inspect_media_session(&session) {
+            if info.playing {
+                return Some(session);
+            }
+            if !info.title.is_empty() {
+                fallback_paused_titled = Some(session);
+            } else {
+                fallback_paused = Some(session);
+            }
+        } else {
+            fallback_any = Some(session);
+        }
+    }
+
     if let Ok(sessions) = manager.GetSessions() {
         let count = sessions.Size().unwrap_or(0);
         for i in 0..count {
-            if let Ok(s) = sessions.GetAt(i) {
-                if let Ok(pb) = s.GetPlaybackInfo() {
-                    if pb.PlaybackStatus().ok()
-                        == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
-                    {
-                        target = Some(s);
-                        break;
+            if let Ok(session) = sessions.GetAt(i) {
+                if let Some(info) = inspect_media_session(&session) {
+                    if info.playing {
+                        return Some(session);
                     }
-                }
-                if target.is_none() {
-                    target = Some(s);
+                    if fallback_paused_titled.is_none() && !info.title.is_empty() {
+                        fallback_paused_titled = Some(session);
+                    } else if fallback_paused.is_none() {
+                        fallback_paused = Some(session);
+                    }
+                } else if fallback_any.is_none() {
+                    fallback_any = Some(session);
                 }
             }
         }
     }
 
-    let Some(session) = target else {
+    fallback_paused_titled
+        .or(fallback_paused)
+        .or(fallback_any)
+}
+
+pub fn control_media(action: &str) -> Result<(), String> {
+    let parsed = parse_media_action(action)
+        .ok_or_else(|| format!("Unknown media action: {action}"))?;
+
+    let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+        .map_err(|e| e.to_string())?;
+    let manager = op.get().map_err(|e| e.to_string())?;
+
+    let Some(session) = select_control_session(&manager) else {
         return Err("No active media session".to_string());
     };
 
-    match action {
-        "prev" => {
+    match parsed {
+        MediaAction::Prev => {
             let op = session.TrySkipPreviousAsync().map_err(|e| e.to_string())?;
             let _ = op.get();
         }
-        "next" => {
+        MediaAction::Next => {
             let op = session.TrySkipNextAsync().map_err(|e| e.to_string())?;
             let _ = op.get();
         }
-        "toggle" => {
-            let op = session.TryTogglePlayPauseAsync().map_err(|e| e.to_string())?;
+        MediaAction::Play => {
+            let op = session.TryPlayAsync().map_err(|e| e.to_string())?;
             let _ = op.get();
         }
-        _ => return Err(format!("Unknown media action: {action}")),
+        MediaAction::Pause => {
+            let op = session.TryPauseAsync().map_err(|e| e.to_string())?;
+            let _ = op.get();
+        }
+        MediaAction::TogglePlayPause => {
+            let is_playing = session
+                .GetPlaybackInfo()
+                .ok()
+                .and_then(|pb| pb.PlaybackStatus().ok())
+                == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+            let toggled = session
+                .TryTogglePlayPauseAsync()
+                .ok()
+                .and_then(|op| op.get().ok())
+                .unwrap_or(false);
+            if !toggled {
+                // Some players (e.g. Chromium/Electron web media) expose Play/Pause
+                // without IsPlayPauseToggleEnabled, so TryTogglePlayPauseAsync returns false.
+                let fallback = if is_playing {
+                    session.TryPauseAsync()
+                } else {
+                    session.TryPlayAsync()
+                };
+                let op = fallback.map_err(|e| e.to_string())?;
+                let _ = op.get();
+            }
+        }
     }
+
+    request_media_refresh();
     Ok(())
 }
 
@@ -898,4 +1008,31 @@ fn is_reading_app(app: &str, title: &str, is_browser: bool) -> bool {
         return READ_KEYWORDS.iter().any(|k| title.contains(k));
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_media_control_actions() {
+        assert_eq!(parse_media_action("prev"), Some(MediaAction::Prev));
+        assert_eq!(parse_media_action("previous"), Some(MediaAction::Prev));
+        assert_eq!(parse_media_action("next"), Some(MediaAction::Next));
+        assert_eq!(
+            parse_media_action("play_pause"),
+            Some(MediaAction::TogglePlayPause)
+        );
+        assert_eq!(
+            parse_media_action("toggle"),
+            Some(MediaAction::TogglePlayPause)
+        );
+        assert_eq!(
+            parse_media_action("PLAY_PAUSE"),
+            Some(MediaAction::TogglePlayPause)
+        );
+        assert_eq!(parse_media_action("play"), Some(MediaAction::Play));
+        assert_eq!(parse_media_action("pause"), Some(MediaAction::Pause));
+        assert_eq!(parse_media_action("unknown"), None);
+    }
 }

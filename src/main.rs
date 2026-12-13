@@ -585,7 +585,7 @@ fn spawn_activity_monitor(bus: EventBus) {
             if let Some(ts) = tracker.take_typing_session() {
                 bus.send(AppEvent::TypingSession(ts));
             }
-            if tick % 8 == 0 {
+            if tick % 8 == 0 || (tick % 3 == 0 && activity::has_pending_media_refresh()) {
                 let payload = tracker.sample();
                 if last_activity.as_ref() != Some(&payload) {
                     last_activity = Some(payload.clone());
