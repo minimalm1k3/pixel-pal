@@ -209,6 +209,42 @@ enum NavIcon {
     Lang,
 }
 
+impl RecordingHotkey {
+    fn id(self) -> i32 {
+        use crate::screenshot::*;
+        match self {
+            Self::Region => HOTKEY_ID_REGION,
+            Self::Full => HOTKEY_ID_FULL,
+            Self::Finder => FINDER,
+            Self::Reminder => REMINDER,
+            Self::None => unreachable!(),
+        }
+    }
+}
+
+pub fn capture_registered_shortcut(id: i32) -> bool {
+    SETTINGS_WIN.with(|slot| {
+        let Ok(mut guard) = slot.try_borrow_mut() else {
+            return false;
+        };
+        let Some(win) = guard.as_mut() else { return false };
+        let target = win.recording_hotkey;
+        if target == RecordingHotkey::None {
+            return false;
+        }
+        if id == target.id() {
+            win.set_recording_hotkey(RecordingHotkey::None);
+        } else {
+            win.set_toast(i18n::tr(
+                win.lang(),
+                "Сочетание уже используется в Pixel Pal",
+                "Already used by Pixel Pal",
+            ));
+        }
+        true
+    })
+}
+
 mod personal;
 struct SettingsWindow {
     personal: personal::Panel,
@@ -1502,12 +1538,53 @@ impl SettingsWindow {
     }
 
     fn set_recording_hotkey(&mut self, next: RecordingHotkey) {
-        let was_rec = self.recording_hotkey != RecordingHotkey::None;
-        let now_rec = next != RecordingHotkey::None;
         self.recording_hotkey = next;
-        if was_rec != now_rec {
-            self.bus.send(AppEvent::SetHotkeyRecording(now_rec));
+        self.dirty = true;
+    }
+
+    fn assign_shortcut(&mut self, target: RecordingHotkey, combo: String) -> bool {
+        let lang = self.lang();
+        let id = target.id();
+        if !crate::screenshot::bind_shortcut(self.bus.main_hwnd(), id, &combo) {
+            self.set_toast(i18n::tr(
+                lang,
+                "Сочетание занято. Выбери другое или нажми Esc.",
+                "Shortcut unavailable. Try another or press Esc.",
+            ));
+            return false;
         }
+        let mut next = self.settings.clone();
+        let field = match target {
+            RecordingHotkey::Finder => &mut next.finder.hotkey,
+            RecordingHotkey::Reminder => &mut next.reminder_hotkey,
+            RecordingHotkey::Region => &mut next.screenshot_hotkey,
+            RecordingHotkey::Full => &mut next.screenshot_full_hotkey,
+            RecordingHotkey::None => unreachable!(),
+        };
+        let old = std::mem::replace(field, combo.clone());
+        if storage::save_settings_file(&next).is_err() {
+            crate::screenshot::bind_shortcut(self.bus.main_hwnd(), id, &old);
+            self.set_toast(i18n::tr(
+                lang,
+                "Не удалось сохранить настройки",
+                "Could not save settings",
+            ));
+            return false;
+        }
+        self.settings = next;
+        *self.shared_settings.lock().unwrap() = self.settings.clone();
+        self.bus.send(AppEvent::SettingsUpdated(self.settings.clone()));
+        self.set_recording_hotkey(RecordingHotkey::None);
+        if combo.is_empty() {
+            self.set_toast(i18n::tr(lang, "Горячая клавиша отключена", "Hotkey disabled"));
+        } else {
+            self.set_toast(format!(
+                "{} {}",
+                i18n::tr(lang, "Сохранено", "Saved"),
+                format_hotkey_display(&combo)
+            ));
+        }
+        true
     }
 
     fn commit_settings(&mut self) {
@@ -2956,7 +3033,6 @@ impl SettingsWindow {
         );
 
         let mut take_now = false;
-        let mut changed = false;
 
         tg_card(
             ui,
@@ -2994,9 +3070,7 @@ impl SettingsWindow {
                         )
                         .clicked()
                         {
-                            self.settings.screenshot_hotkey.clear();
-                            self.set_recording_hotkey(RecordingHotkey::None);
-                            changed = true;
+                            self.assign_shortcut(RecordingHotkey::Region,String::new());
                         }
                         let is_rec = self.recording_hotkey == RecordingHotkey::Region;
                         let lbl = if is_rec {
@@ -3047,9 +3121,7 @@ impl SettingsWindow {
                         )
                         .clicked()
                         {
-                            self.settings.screenshot_full_hotkey.clear();
-                            self.set_recording_hotkey(RecordingHotkey::None);
-                            changed = true;
+                            self.assign_shortcut(RecordingHotkey::Full,String::new());
                         }
                         let is_rec = self.recording_hotkey == RecordingHotkey::Full;
                         let lbl = if is_rec {
@@ -3130,9 +3202,6 @@ impl SettingsWindow {
 
         if take_now {
             self.bus.send(AppEvent::TakeScreenshot { full: false });
-        }
-        if changed {
-            self.commit_settings();
         }
     }
 
@@ -3633,7 +3702,7 @@ impl SettingsWindow {
         );
 
         let today = self.daily_stats.today.clone();
-        let history = self.daily_stats.history.clone();
+        let history = &self.daily_stats.history;
         let lang_code = lang.as_str();
 
         // Card 1: Today
@@ -3794,12 +3863,17 @@ impl SettingsWindow {
             i18n::tr(lang, "Прошлые дни", "Past Days"),
             i18n::tr(
                 lang,
-                "Сохраняются последние 30 активных дней.",
-                "Up to 30 recent active days are stored.",
+                "Сохраняются все активные дни без ограничения срока.",
+                "All active days are kept indefinitely.",
             ),
             |ui| {
                 if !days_badge.is_empty() {
-                    ui.label(RichText::new(&days_badge).size(12.5).strong().color(pal.ink_muted));
+                    ui.label(
+                        RichText::new(&days_badge)
+                            .size(12.5)
+                            .strong()
+                            .color(pal.ink_muted),
+                    );
                 }
             },
             |ui| {
@@ -3818,98 +3892,120 @@ impl SettingsWindow {
                         .wrap(),
                     );
                 } else {
-                    for (idx, day) in history.iter().enumerate() {
-                        if idx > 0 {
-                            ui.add_space(8.0);
-                            let (sr, _) = ui.allocate_exact_size(
-                                Vec2::new(ui.available_width(), 1.0),
-                                Sense::hover(),
-                            );
-                            ui.painter().rect_filled(sr, 0.0, pal.border);
-                            ui.add_space(8.0);
-                        }
+                    egui::ScrollArea::vertical()
+                        .id_salt("activity_history")
+                        .max_height(380.0)
+                        .auto_shrink([false, true])
+                        .show_rows(ui, 58., history.len(), |ui, rows| {
+                            for idx in rows {
+                                let day = &history[idx];
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(ui.available_width() - 12., 58.),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.set_min_height(58.);
+                                        if idx > 0 {
+                                            ui.add_space(2.0);
+                                            let (sr, _) = ui.allocate_exact_size(
+                                                Vec2::new(ui.available_width(), 1.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(sr, 0.0, pal.border);
+                                            ui.add_space(4.0);
+                                        }
 
-                        let lbl = format_day_label(&day.date, lang_code);
-                        let work_s = format_duration(day.work_sec, lang_code);
-                        let rest_s = format_duration(day.rest_sec, lang_code);
+                                        let mut lbl = format_day_label(&day.date, lang_code);
+                                        if day.date.get(..4) != today.date.get(..4) {
+                                            if let Some(year) = day.date.get(..4) {
+                                                lbl.push(' ');
+                                                lbl.push_str(year);
+                                            }
+                                        }
+                                        let work_s = format_duration(day.work_sec, lang_code);
+                                        let rest_s = format_duration(day.rest_sec, lang_code);
 
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(&lbl).size(13.5).strong().color(pal.ink));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if day.breaks > 0 {
-                                    ui.label(
-                                        RichText::new(match lang {
-                                            Lang::Ru => format!("перерывов: {}", day.breaks),
-                                            Lang::En => format!("breaks: {}", day.breaks),
-                                        })
-                                        .size(12.5)
-                                        .color(pal.ink_muted),
-                                    );
-                                    ui.label(RichText::new("·").size(12.5).color(pal.ink_muted));
-                                }
-                                ui.label(
-                                    RichText::new(match lang {
-                                        Lang::Ru => format!("отдых {rest_s}"),
-                                        Lang::En => format!("rest {rest_s}"),
-                                    })
-                                    .size(12.5)
-                                    .color(pal.success),
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(&lbl).size(13.5).strong().color(pal.ink));
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                if day.breaks > 0 {
+                                                    ui.label(
+                                                        RichText::new(match lang {
+                                                            Lang::Ru => format!("перерывов: {}", day.breaks),
+                                                            Lang::En => format!("breaks: {}", day.breaks),
+                                                        })
+                                                        .size(12.5)
+                                                        .color(pal.ink_muted),
+                                                    );
+                                                    ui.label(
+                                                        RichText::new("·").size(12.5).color(pal.ink_muted),
+                                                    );
+                                                }
+                                                ui.label(
+                                                    RichText::new(match lang {
+                                                        Lang::Ru => format!("отдых {rest_s}"),
+                                                        Lang::En => format!("rest {rest_s}"),
+                                                    })
+                                                    .size(12.5)
+                                                    .color(pal.success),
+                                                );
+                                                ui.label(RichText::new("·").size(12.5).color(pal.ink_muted));
+                                                ui.label(
+                                                    RichText::new(match lang {
+                                                        Lang::Ru => format!("работа {work_s}"),
+                                                        Lang::En => format!("work {work_s}"),
+                                                    })
+                                                    .size(12.5)
+                                                    .strong()
+                                                    .color(pal.accent),
+                                                );
+                                            });
+                                        });
+
+                                        let tot = day.work_sec + day.rest_sec;
+                                        if tot > 0 {
+                                            ui.add_space(5.0);
+                                            let frac = day.work_sec as f32 / tot as f32;
+                                            let bw = ui.available_width();
+                                            let (br, _) =
+                                                ui.allocate_exact_size(Vec2::new(bw, 5.0), Sense::hover());
+                                            let p = ui.painter();
+                                            p.rect_filled(br, CornerRadius::same(2), pal.surface_sunken);
+                                            let w_px = (br.width() * frac).round();
+                                            let r_px = (br.width() - w_px).max(0.0);
+                                            let has_w = w_px > 0.5;
+                                            let has_r = r_px > 0.5;
+                                            if has_w {
+                                                p.rect_filled(
+                                                    Rect::from_min_size(br.min, Vec2::new(w_px, br.height())),
+                                                    CornerRadius {
+                                                        nw: 2,
+                                                        sw: 2,
+                                                        ne: if has_r { 0 } else { 2 },
+                                                        se: if has_r { 0 } else { 2 },
+                                                    },
+                                                    pal.accent,
+                                                );
+                                            }
+                                            if has_r {
+                                                p.rect_filled(
+                                                    Rect::from_min_size(
+                                                        Pos2::new(br.left() + w_px, br.top()),
+                                                        Vec2::new(r_px, br.height()),
+                                                    ),
+                                                    CornerRadius {
+                                                        nw: if has_w { 0 } else { 2 },
+                                                        sw: if has_w { 0 } else { 2 },
+                                                        ne: 2,
+                                                        se: 2,
+                                                    },
+                                                    pal.success,
+                                                );
+                                            }
+                                        }
+                                    },
                                 );
-                                ui.label(RichText::new("·").size(12.5).color(pal.ink_muted));
-                                ui.label(
-                                    RichText::new(match lang {
-                                        Lang::Ru => format!("работа {work_s}"),
-                                        Lang::En => format!("work {work_s}"),
-                                    })
-                                    .size(12.5)
-                                    .strong()
-                                    .color(pal.accent),
-                                );
-                            });
+                            }
                         });
-
-                        let tot = day.work_sec + day.rest_sec;
-                        if tot > 0 {
-                            ui.add_space(5.0);
-                            let frac = day.work_sec as f32 / tot as f32;
-                            let bw = ui.available_width();
-                            let (br, _) =
-                                ui.allocate_exact_size(Vec2::new(bw, 5.0), Sense::hover());
-                            let p = ui.painter();
-                            p.rect_filled(br, CornerRadius::same(2), pal.surface_sunken);
-                            let w_px = (br.width() * frac).round();
-                            let r_px = (br.width() - w_px).max(0.0);
-                            let has_w = w_px > 0.5;
-                            let has_r = r_px > 0.5;
-                            if has_w {
-                                p.rect_filled(
-                                    Rect::from_min_size(br.min, Vec2::new(w_px, br.height())),
-                                    CornerRadius {
-                                        nw: 2,
-                                        sw: 2,
-                                        ne: if has_r { 0 } else { 2 },
-                                        se: if has_r { 0 } else { 2 },
-                                    },
-                                    pal.accent,
-                                );
-                            }
-                            if has_r {
-                                p.rect_filled(
-                                    Rect::from_min_size(
-                                        Pos2::new(br.left() + w_px, br.top()),
-                                        Vec2::new(r_px, br.height()),
-                                    ),
-                                    CornerRadius {
-                                        nw: if has_w { 0 } else { 2 },
-                                        sw: if has_w { 0 } else { 2 },
-                                        ne: 2,
-                                        se: 2,
-                                    },
-                                    pal.success,
-                                );
-                            }
-                        }
-                    }
                 }
             },
         );
@@ -4805,10 +4901,12 @@ impl SettingsWindow {
             String::new()
         } else {
             let Some(name) = vk_to_hotkey_name(vk) else {
+                self.set_toast(i18n::tr(lang, "Выбери другую клавишу", "Choose another key"));
                 return true;
             };
             let mods = current_modifiers();
-            let has_mod = mods.ctrl || mods.alt || mods.shift;
+            let win_key = unsafe { GetKeyState(0x5B) < 0 || GetKeyState(0x5C) < 0 };
+            let has_mod = mods.ctrl || mods.alt || mods.shift || win_key;
             let standalone_ok = matches!(vk, 0x2C | 0x13 | 0x91 | 0x2D | 0x70..=0x87);
             if !has_mod && !standalone_ok {
                 self.set_toast(i18n::tr(
@@ -4819,6 +4917,9 @@ impl SettingsWindow {
                 return true;
             }
             let mut parts: Vec<String> = Vec::new();
+            if win_key {
+                parts.push("Win".into());
+            }
             if mods.ctrl {
                 parts.push("Ctrl".into());
             }
@@ -4831,25 +4932,11 @@ impl SettingsWindow {
             parts.push(name);
             parts.join("+")
         };
-        self.recording_hotkey = RecordingHotkey::None;
-        match target {
-            RecordingHotkey::Finder => self.settings.finder.hotkey = combo.clone(),
-            RecordingHotkey::Reminder => self.settings.reminder_hotkey = combo.clone(),
-            RecordingHotkey::Region => self.settings.screenshot_hotkey = combo.clone(),
-            RecordingHotkey::Full => self.settings.screenshot_full_hotkey = combo.clone(),
-            RecordingHotkey::None => {}
-        }
-        self.commit_settings();
-        if combo.is_empty() {
-            self.set_toast(i18n::tr(lang, "Горячая клавиша отключена", "Hotkey disabled"));
-        } else {
-            self.set_toast(match lang {
-                Lang::Ru => format!("Горячая клавиша: {}", format_hotkey_display(&combo)),
-                Lang::En => format!("Hotkey saved: {}", format_hotkey_display(&combo)),
-            });
-        }
+        self.assign_shortcut(target, combo);
         true
     }
+
+
 }
 
 fn draw_mood_emoji(p: &egui::Painter, c: Pos2, mood: CompanionMood) {
@@ -5072,6 +5159,15 @@ unsafe fn panel_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS => {
+            slot.with(|cell| {
+                if let Ok(mut guard)=cell.try_borrow_mut(){
+                    if let Some(win)=guard.as_mut(){
+                        win.set_recording_hotkey(RecordingHotkey::None);
+                    }
+                }
+            });
+        }
         WM_ERASEBKGND => return LRESULT(1),
         WM_SIZE => {
             let nw = (lparam.0 & 0xFFFF) as usize;
@@ -5408,9 +5504,6 @@ unsafe fn panel_proc(
             let _ = KillTimer(hwnd, SETTINGS_TIMER_ID);
             slot.with(|cell| {
                 if let Some(win) = cell.borrow_mut().take() {
-                    if win.recording_hotkey != RecordingHotkey::None {
-                        win.bus.send(AppEvent::SetHotkeyRecording(false));
-                    }
                     if win.tab != SettingsTab::Quick {
                         win.preview_flag.store(false, Ordering::Relaxed);
                     }
@@ -5665,14 +5758,23 @@ mod tests {
                     ("memory", SettingsTab::Memory, 920, 650),
                     ("reminders", SettingsTab::Reminders, 920, 940),
                     ("finder", SettingsTab::System, 920, 1380),
+                    ("recording", SettingsTab::Reminders, 900, 760),
+                    ("history", SettingsTab::Stats, 940, 940),
                     ("quick", SettingsTab::Quick, 492, 289),
                 ] {
+                    if name=="history" {
+                        win.daily_stats.history=(1..=800).map(|ago|crate::daily_stats::DayStats{
+                            date:(chrono::Local::now().date_naive()-chrono::Duration::days(ago)).to_string(),
+                            work_sec:13220, rest_sec:3820,breaks:2,..Default::default()
+                        }).collect();
+                    }
                     win.tab = tab;
                     win.width = w;
                     win.height = h;
                     win.fb.resize(w * h, [0; 4]);
                     win.personal = Default::default();
                     win.personal.focus = tab == SettingsTab::Quick;
+                    win.recording_hotkey = if name=="recording"{RecordingHotkey::Reminder}else{RecordingHotkey::None};
                     win.render_frame();
                     if tab == SettingsTab::Quick {
                         win.pending_events
@@ -5681,6 +5783,17 @@ mod tests {
                     win.render_frame();
                     win.render_frame();
                     save_png(&win, &format!("{name}_{theme}.png"));
+                    if name=="history" {
+                        win.pending_events.push(Event::PointerMoved(Pos2::new(420.,530.)));
+                        win.pending_events.push(Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: Vec2::new(0.,-60000.),
+                            modifiers: Modifiers::NONE,
+                            phase:egui::TouchPhase::Move,
+                        });
+                        for _ in 0..5 {win.render_frame();}
+                        save_png(&win,&format!("scrolled_{theme}.png"));
+                    }
                 }
             }
         }

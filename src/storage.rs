@@ -404,7 +404,7 @@ pub fn load_settings() -> AppSettings {
     settings
 }
 
-pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+pub fn save_settings_file(settings: &AppSettings) -> Result<(), String> {
     let dir = data_dir()?;
     let path = dir.join("settings.json");
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
@@ -417,6 +417,11 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
     } else {
         fs::write(&path, &json).map_err(|e| e.to_string())?;
     }
+    Ok(())
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    save_settings_file(settings)?;
     #[cfg(not(test))]
     {
         let _ = crate::win_monitor::set_autostart(settings.autostart);

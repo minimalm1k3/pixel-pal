@@ -39,7 +39,6 @@ pub enum AppEvent {
     TriggerTestNotification,
     ResetBreakTimer,
     ToggleAwayBreak,
-    SetHotkeyRecording(bool),
     ResetWindowPosition,
     TakeScreenshot { full: bool },
     ScreenshotDone { saved: bool },
@@ -65,6 +64,10 @@ impl EventBus {
             },
             rx,
         )
+    }
+
+    pub fn main_hwnd(&self) -> HWND {
+        HWND(self.hwnd.load(Ordering::Acquire) as _)
     }
 
     pub fn bind_hwnd(&self, hwnd: HWND) {

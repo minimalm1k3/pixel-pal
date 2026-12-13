@@ -78,7 +78,7 @@ impl SettingsWindow {
         );
         let mut changed = false;
         let o = &mut self.settings.memory;
-        tg_card(ui,p,tr(l,"Личная память","Personal memory"),tr(l,"На этом ПК хранятся сводки за 90 дней, общие счётчики и памятные даты. Без текстов окон и переписки.","90 days of summaries, lifetime totals and milestones stay on this PC. No window titles or messages."),|_|{},|ui|{
+        tg_card(ui,p,tr(l,"Личная память","Personal memory"),tr(l,"Сводки и памятные даты хранятся на этом ПК, пока ты их не удалишь. Без текстов окон и переписки.","Summaries and milestones stay on this PC until you delete them. No window titles or messages."),|_|{},|ui|{
  let mut enabled=o.consent==Some(true);
  if tg_switch_row(ui,p,tr(l,"Запоминать привычки","Learn my habits"),tr(l,"До включения данные не собираются","No collection until enabled"),&mut enabled,false){o.consent=Some(enabled);changed=true}
 
@@ -201,24 +201,64 @@ impl SettingsWindow {
             } else {
                 format_hotkey_display(v)
             };
-            if tg_capsule_btn(ui, p, &label, BtnKind::Secondary, true).clicked() {
-                self.set_recording_hotkey(k)
+            let recording = self.recording_hotkey == k;
+            let kind = if recording {
+                BtnKind::Primary
+            } else {
+                BtnKind::Secondary
+            };
+            if tg_capsule_btn(ui, p, &label, kind, true).clicked() {
+                self.set_recording_hotkey(if recording { RecordingHotkey::None } else { k });
             }
-            if show_clear {
-                if chip(ui, p, "×", false)
+            if show_clear
+                && chip(ui, p, "×", false)
                     .on_hover_text(tr(l, "Убрать сочетание", "Clear shortcut"))
                     .clicked()
-                {
-                    self.set_recording_hotkey(RecordingHotkey::None);
-                    if k == RecordingHotkey::Finder {
-                        self.settings.finder.hotkey.clear()
-                    } else {
-                        self.settings.reminder_hotkey.clear()
-                    }
-                    self.commit_settings()
-                }
+            {
+                self.assign_shortcut(k, String::new());
             }
         });
+        let recording = self.recording_hotkey == k;
+        let unavailable = !crate::screenshot::registered(k.id())
+            && if k == RecordingHotkey::Reminder {
+                !self.settings.reminder_hotkey.is_empty()
+            } else {
+                !self.settings.finder.hotkey.is_empty()
+            };
+        if unavailable && !recording {
+            ui.colored_label(
+                p.danger,
+                tr(
+                    l,
+                    "Сочетание занято. Выбери другое.",
+                    "Shortcut unavailable. Choose another.",
+                ),
+            );
+        }
+        if recording {
+            ui.label(tr(l,"Нажми сочетание. Esc отменяет запись. Если Windows перехватывает клавиши, выбери вариант ниже.",
+                "Press a shortcut. Esc cancels. If Windows intercepts the keys, choose an option below."));
+        }
+        if recording || unavailable {
+            controls(ui, |ui| {
+                let options = if k == RecordingHotkey::Reminder {
+                    crate::screenshot::REMINDER_ALTERNATIVES
+                } else {
+                    ["Ctrl+Alt+Shift+F", "Ctrl+Shift+F8", "Ctrl+Alt+F8"]
+                };
+                for combo in options {
+                    if chip(ui, p, &format_hotkey_display(combo), false).clicked() {
+                        self.assign_shortcut(k, combo.into());
+                    }
+                }
+            });
+        } else {
+            ui.weak(tr(
+                l,
+                "Нажми на сочетание, чтобы изменить его.",
+                "Click the shortcut to change it.",
+            ));
+        }
     }
     pub(super) fn personal_finder(&mut self, ui: &mut egui::Ui, p: Palette, l: Lang) -> bool {
         let mut changed = false;

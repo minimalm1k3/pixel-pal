@@ -180,14 +180,6 @@ impl Memory {
         }
         let since = *self.since.get_or_insert(date);
         let minute = (t.hour() + 20) % 24 * 60 + 240 + t.minute();
-        if self
-            .days
-            .first_key_value()
-            .is_some_and(|(d, _)| *d <= date - Duration::days(90))
-        {
-            self.days.retain(|d, _| *d > date - Duration::days(90));
-            self.live.dirty = true
-        }
         let excluded = o.excluded.split(',').any(|s| {
             !s.trim().is_empty()
                 && s.trim()
@@ -213,8 +205,8 @@ impl Memory {
                 let k = if weekend(date) { "start1" } else { "start0" };
                 if let Some(m) = median(
                     self.days
-                        .iter()
-                        .filter(|(d, _)| **d < date && weekend(**d) == weekend(date) && self.valid(k, **d))
+                        .range(date - Duration::days(90)..date)
+                        .filter(|(d, _)| weekend(**d) == weekend(date) && self.valid(k, **d))
                         .filter_map(|(_, day)| day.start)
                         .collect(),
                 ) {
@@ -376,11 +368,7 @@ impl Memory {
                 value,
             })
         };
-        let recent = || {
-            self.days
-                .iter()
-                .filter(|(d, _)| **d > date - Duration::days(30) && **d <= date)
-        };
+        let recent = || self.days.range(date - Duration::days(29)..=date);
         for (prefix, name, kind, enabled) in [
             ("app", tr(l, "Любимая программа", "Favorite app"), 7, o.apps),
             ("track", tr(l, "Любимый трек", "Favorite song"), 8, o.music),
@@ -443,8 +431,8 @@ impl Memory {
                     let key = format!("{base}{}", w as u8);
                     let values: Vec<_> = self
                         .days
-                        .iter()
-                        .filter(|(d, _)| **d < date && weekend(**d) == w && self.valid(&key, **d))
+                        .range(date - Duration::days(90)..date)
+                        .filter(|(d, _)| weekend(**d) == w && self.valid(&key, **d))
                         .filter_map(|(_, day)| day.start.map(|s| if base == "start" { s } else { day.end }))
                         .collect();
                     let n = values.len();
@@ -468,9 +456,9 @@ impl Memory {
                 }
                 let comparable: Vec<_> = self
                     .days
-                    .iter()
+                    .range(date - Duration::days(90)..date)
                     .rev()
-                    .filter(|(d, day)| **d < date && weekend(**d) == w && day.start.is_some())
+                    .filter(|(d, day)| weekend(**d) == w && day.start.is_some())
                     .take(6)
                     .collect();
                 if comparable.len() == 6 {
@@ -527,7 +515,7 @@ impl Memory {
                     continue;
                 }
                 let mut sums = [0u32; 2];
-                for (d, day) in &self.days {
+                for (d, day) in self.days.range(monday - Duration::days(14)..monday) {
                     let age = (monday - *d).num_days();
                     if (1..=14).contains(&age) {
                         sums[((age - 1) / 7) as usize] += if k == "breaks" {
@@ -758,7 +746,9 @@ mod tests {
             day.hours.insert("coding:10".into(), 2200);
             day.end = 1450;
         }
-        assert_eq!(m.days.len(), 90);
+        let mut m: Memory = serde_json::from_slice(&serde_json::to_vec(&m).unwrap()).unwrap();
+        assert_eq!(m.days.len(), 96);
+        assert_eq!(m.days[&active_date(start)].apps["Editor"], 2200);
         let today = active_date(start + Duration::days(95));
         let keys = |m: &Memory| {
             m.facts(&enabled(), Lang::Ru, today)

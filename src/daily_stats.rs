@@ -6,7 +6,6 @@ use crate::storage;
 
 pub const ACTIVE_IDLE_LIMIT_SEC: u64 = 60;
 const REST_IDLE_CAP_SEC: u64 = 3 * 60 * 60;
-const HISTORY_DAYS: usize = 30;
 const TOP_TYPING: usize = 5;
 const SAVE_EVERY_TICKS: u32 = 60;
 
@@ -77,13 +76,15 @@ pub struct DailyStatsStore {
 
 impl DailyStatsStore {
     pub fn load() -> Self {
-        let mut data: DailyStatsData = storage::load_daily_stats_raw()
+        Self::from_data(storage::load_daily_stats_raw()
             .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+            .unwrap_or_default())
+    }
+
+    fn from_data(mut data: DailyStatsData) -> Self {
         if data.today.date.is_empty() {
             data.today = empty_day(local_date_key());
         }
-        data.history.truncate(HISTORY_DAYS);
         data.top_typing.retain(|r| r.cpm > 0);
         data.top_typing.truncate(TOP_TYPING);
 
@@ -117,7 +118,6 @@ impl DailyStatsStore {
         let t = &self.data.today;
         if t.work_sec > 0 || t.rest_sec > 0 || t.typing_sessions > 0 {
             self.data.history.insert(0, self.data.today.clone());
-            self.data.history.truncate(HISTORY_DAYS);
         }
         self.data.today = empty_day(key);
         self.dirty = true;
@@ -281,4 +281,20 @@ pub fn format_epoch_ms_short(epoch_ms: u64, lang: &str) -> String {
         }
     }
     "—".to_string()
+}
+
+#[test]
+fn past_days_survive_rollover_and_reload() {
+    let mut store = DailyStatsStore::from_data(Default::default());
+    let today = chrono::Local::now().date_naive();
+    for ago in (1..=800).rev() {
+        store.data.today = empty_day((today - chrono::Duration::days(ago)).to_string());
+        store.data.today.work_sec = 120;
+        store.roll_day_if_needed();
+    }
+    let raw = serde_json::to_string(&store.data).unwrap();
+    let reloaded = DailyStatsStore::from_data(serde_json::from_str(&raw).unwrap());
+    assert_eq!(reloaded.data.history.len(), 800);
+    assert_eq!(reloaded.data.history[799].date, (today - chrono::Duration::days(800)).to_string());
+    assert_eq!(reloaded.data.history.iter().map(|d| d.work_sec).sum::<u64>(), 96000);
 }

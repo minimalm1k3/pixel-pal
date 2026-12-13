@@ -1073,7 +1073,6 @@ impl CompanionState {
             AppEvent::ToggleAwayBreak => {
                 self.toggle_away_break();
             }
-            AppEvent::SetHotkeyRecording(_) => {}
             AppEvent::ResetWindowPosition => {
                 self.win_x = wa.work.x + (wa.work.w - self.win_w) / 2;
                 self.win_y = wa.work.y + (wa.work.h - self.win_h) / 2;
@@ -5970,7 +5969,7 @@ impl BubbleState {
             .map(|a| a.id.as_str())
             .filter(|id| id.starts_with("alarm:"))
     }
-    fn personal(text: String) -> Self {
+    pub fn personal(text: String) -> Self {
         Self {
             badge: String::new(),
             title: String::new(),

@@ -383,52 +383,78 @@ pub fn parse_hotkey(combo: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     vk.map(|v| (mods, v))
 }
 
-/// Temporarily unregisters both screenshot hotkeys (e.g. while recording a new shortcut in Settings).
-pub fn unregister_hotkeys(hwnd: HWND) {
-    unsafe {
-        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_REGION);
-        let _ = UnregisterHotKey(hwnd, HOTKEY_ID_FULL);
-        let _ = UnregisterHotKey(hwnd, REMINDER);
-        let _ = UnregisterHotKey(hwnd, FINDER);
-    }
+// The settings and companion HWNDs run on the same thread. Keep working
+// shortcuts registered while another binding is being captured.
+thread_local! {
+    static BINDINGS: std::cell::RefCell<std::collections::BTreeMap<i32, String>> = Default::default();
 }
 
-/// Refresh global shortcuts on the main message-loop HWND.
-pub fn apply_hotkeys(
-    hwnd: HWND,
-    region: &str,
-    full: &str,
-    reminder: &str,
-    finder: &str,
-) -> Result<(), String> {
-    unregister_hotkeys(hwnd);
-    unsafe {
-        let mut errors = Vec::new();
-        for (id, combo) in [
-            (HOTKEY_ID_REGION, region),
-            (HOTKEY_ID_FULL, full),
-            (REMINDER, reminder),
-            (FINDER, finder),
-        ] {
-            let trimmed = combo.trim();
-            if trimmed.is_empty() {
-                continue;
+pub const REMINDER_ALTERNATIVES: [&str; 3] = ["Ctrl+Alt+Shift+R", "Ctrl+Alt+Shift+M", "Ctrl+Shift+F9"];
+
+pub fn registered(id: i32) -> bool {
+    BINDINGS.with_borrow(|keys| keys.contains_key(&id))
+}
+
+pub fn bind_shortcut(hwnd: HWND, id: i32, combo: &str) -> bool {
+    BINDINGS.with_borrow_mut(|keys| {
+        let old = keys.get(&id).cloned();
+        if combo.is_empty() {
+            if old.is_some() {
+                if unsafe { UnregisterHotKey(hwnd, id) }.is_err() {
+                    return false;
+                }
+                keys.remove(&id);
             }
-            match parse_hotkey(trimmed) {
-                Some((mods, vk)) => {
-                    if let Err(e) = RegisterHotKey(hwnd, id, mods, vk) {
-                        errors.push(format!("{trimmed}: {e}"));
+            return true;
+        }
+        let Some((mods, vk)) = parse_hotkey(combo) else {
+            return false;
+        };
+        if old.as_deref().and_then(parse_hotkey) == Some((mods, vk)) {
+            return true;
+        }
+        if keys.values().any(|key| parse_hotkey(key) == Some((mods, vk))) {
+            return false;
+        }
+        // Reserve the candidate first. Never drop a working binding on conflict.
+        let probe = 1099;
+        unsafe {
+            if RegisterHotKey(hwnd, probe, mods, vk).is_err() {
+                return false;
+            }
+            let _ = UnregisterHotKey(hwnd, probe);
+            if old.is_some() && UnregisterHotKey(hwnd, id).is_err() {
+                return false;
+            }
+            if RegisterHotKey(hwnd, id, mods, vk).is_err() {
+                if let Some((m, k)) = old.as_deref().and_then(parse_hotkey) {
+                    if RegisterHotKey(hwnd, id, m, k).is_err() {
+                        keys.remove(&id);
                     }
                 }
-                None => errors.push(format!("Invalid hotkey: {trimmed}")),
+                return false;
             }
         }
-        if errors.is_empty() {
-            Ok(())
-        } else {
-            Err(errors.join("; "))
+        keys.insert(id, combo.to_owned());
+        true
+    })
+}
+
+pub fn register_startup(hwnd: HWND, s: &mut crate::storage::AppSettings) -> bool {
+    bind_shortcut(hwnd, HOTKEY_ID_REGION, &s.screenshot_hotkey);
+    bind_shortcut(hwnd, HOTKEY_ID_FULL, &s.screenshot_full_hotkey);
+    bind_shortcut(hwnd, FINDER, &s.finder.hotkey);
+    if !bind_shortcut(hwnd, REMINDER, &s.reminder_hotkey)
+        && parse_hotkey(&s.reminder_hotkey) == parse_hotkey("Alt+Shift+R")
+    {
+        for alternative in REMINDER_ALTERNATIVES {
+            if bind_shortcut(hwnd, REMINDER, alternative) {
+                s.reminder_hotkey = alternative.into();
+                return true;
+            }
         }
     }
+    false
 }
 
 #[cfg(test)]
@@ -453,4 +479,26 @@ mod tests {
         assert_eq!(vk4, 0x79);
         assert!(m4.contains(MOD_ALT));
     }
+}
+
+#[test]
+fn shortcut_conflicts_preserve_other_actions_and_allow_rebinding() {
+    // Thread-owned keys in this test never touch an installed instance.
+    let hwnd = HWND::default();
+    let mut keys = (13..=23).map(|k| format!("Ctrl+Alt+Shift+F{k}"));
+    let first = keys.find(|k| bind_shortcut(hwnd, REMINDER, k)).unwrap();
+    let other = keys.find(|k| bind_shortcut(hwnd, FINDER, k)).unwrap();
+    assert!(!bind_shortcut(hwnd, REMINDER, &other));
+    assert!(registered(REMINDER));
+    let (mods, vk) = parse_hotkey(&first).unwrap();
+    assert!(unsafe { RegisterHotKey(hwnd, 1100, mods, vk) }.is_err());
+    let replacement = keys.find(|k| bind_shortcut(hwnd, REMINDER, k)).unwrap();
+    assert!(unsafe { RegisterHotKey(hwnd, 1100, mods, vk) }.is_ok());
+    assert!(!bind_shortcut(hwnd, REMINDER, &first));
+    assert_eq!(BINDINGS.with_borrow(|keys| keys[&REMINDER].clone()), replacement);
+    unsafe {
+        UnregisterHotKey(hwnd, 1100).unwrap();
+    }
+    assert!(bind_shortcut(hwnd, REMINDER, ""));
+    assert!(bind_shortcut(hwnd, FINDER, ""));
 }

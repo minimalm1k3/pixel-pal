@@ -475,13 +475,20 @@ fn main() {
         };
 
         // Register global hotkeys & system tray icon
-        let _ = screenshot::apply_hotkeys(
-            main_hwnd,
-            &settings.screenshot_hotkey,
-            &settings.screenshot_full_hotkey,
-            &settings.reminder_hotkey,
-            &settings.finder.hotkey,
-        );
+        if screenshot::register_startup(main_hwnd, &mut settings) {
+            companion.settings.reminder_hotkey = settings.reminder_hotkey.clone();
+            *shared_settings.lock().unwrap() = settings.clone();
+            let _ = storage::save_settings_file(&settings);
+            if !settings.dnd {
+                let text = i18n::tr(
+                    companion.lang(),
+                    "Alt + Shift + R занято. Напоминания открываются по",
+                    "Alt + Shift + R is busy. Open reminders with",
+                );
+                companion.show_bubble(companion::BubbleState::personal(
+                    format!("{text} {}", settings.reminder_hotkey.replace('+', " + "))));
+            }
+        }
         add_tray_icon(main_hwnd, hicon);
 
         let mut runtime = AppRuntime {
@@ -1040,34 +1047,7 @@ impl AppRuntime {
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     self.companion.handle_event(ev, wa);
                 }
-                AppEvent::SetHotkeyRecording(active) => {
-                    if active {
-                        screenshot::unregister_hotkeys(self.main_hwnd);
-                    } else {
-                        let _ = screenshot::apply_hotkeys(
-                            self.main_hwnd,
-                            &self.companion.settings.screenshot_hotkey,
-                            &self.companion.settings.screenshot_full_hotkey,
-                            &self.companion.settings.reminder_hotkey,
-                            &self.companion.settings.finder.hotkey,
-                        );
-                    }
-                }
                 AppEvent::SettingsUpdated(ref s) => {
-                    if let Err(err) = screenshot::apply_hotkeys(
-                        self.main_hwnd,
-                        &s.screenshot_hotkey,
-                        &s.screenshot_full_hotkey,
-                        &s.reminder_hotkey,
-                        &s.finder.hotkey,
-                    ) {
-                        let lang = self.companion.lang();
-                        let msg = match lang {
-                            i18n::Lang::Ru => format!("Сочетание занято в системе: {err}"),
-                            i18n::Lang::En => format!("Shortcut already in use: {err}"),
-                        };
-                        settings_ui::push_toast(msg);
-                    }
                     self.remote.set_enabled(s.remote_display_enabled);
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     self.companion.handle_event(ev, wa);
@@ -1511,6 +1491,9 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_HOTKEY => {
             let id = wparam.0 as i32;
+            if settings_ui::capture_registered_shortcut(id) {
+                return LRESULT(0);
+            }
             if id == screenshot::REMINDER || id == screenshot::FINDER {
                 APP.with(|c| {
                     if let Ok(mut g) = c.try_borrow_mut() {

@@ -22,6 +22,10 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 
 ---
 
+## Windows 2.2.1
+
+If another app uses **Alt + Shift + R**, Pixel Pal tries **Ctrl + Alt + Shift + R** and then other available shortcuts. Check the active combination in Settings → Reminders. Click it to record a shortcut or pick a preset. Esc cancels. Conflicts leave your working shortcut intact. Past Days and daily memory summaries are kept without a retention limit.
+
 ## New in 2.2.0 — I remember you
 
 - **Memory** is opt-in. Enable it in Settings to let your pal learn your schedule, routines, favorite apps and music. Open “What I know about you” to see the evidence, forget individual facts, exclude apps or clear all memories. The default limit is one personal comment per day.
@@ -117,7 +121,7 @@ Works on Windows 10 and 11. Starting with v2.0.0, Pixel Pal is 100% pure native 
 
 ## Privacy
 
-- Memory collection starts only after opt-in. `memory.json` stores 90 days of summaries, lifetime totals, milestones and recent phrase IDs. `reminders.json` stores pending and missed reminders including their text. Both are local files in `%APPDATA%\com.vaban.pixel-pal`. The paired Android display shows current bubbles, including personal remarks and reminders.
+- Memory collection starts only after opt-in. `memory.json` keeps daily summaries, lifetime totals and milestones until you clear them. Recent phrase IDs expire after 14 days. `reminders.json` stores pending and missed reminders including their text. Both are local files in `%APPDATA%\com.vaban.pixel-pal`. The paired Android display shows current bubbles, including personal remarks and reminders.
 
 - Everything stays on your computer. The only time Pixel Pal goes online is to check GitHub for updates.
 - The Android External Display connects directly to your PC over your local Wi-Fi network with PIN/token pairing — nothing goes through external servers.
