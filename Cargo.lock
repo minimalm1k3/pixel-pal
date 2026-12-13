@@ -1209,7 +1209,7 @@ dependencies = [
 
 [[package]]
 name = "pixel-pal"
-version = "2.1.1"
+version = "2.1.2"
 dependencies = [
  "egui",
  "egui_software_backend",
