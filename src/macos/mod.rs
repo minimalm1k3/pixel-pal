@@ -219,7 +219,7 @@ impl Desktop {
     fn open(&mut self, tab: Option<&str>, files: Option<file_actions::DropMenu>) {
         if tab == Some("quick") {
             self.pet.radial_suppressed = true;
-            self.pet.hovered_pet = false;
+            self.pet.set_hovered_pet(false);
             self.hide_radial();
         } else {
             self.pet.daily_stats.save();
@@ -278,7 +278,7 @@ impl Desktop {
                 .handle_event(AppEvent::ResetWindowPosition, self.area()),
             10 => {
                 self.pet.radial_suppressed = true;
-                self.pet.hovered_pet = false;
+                self.pet.set_hovered_pet(false);
                 self.pet.hover_leave_at = None;
                 self.hide_radial();
                 self.pet.toggle_away_break();
@@ -490,7 +490,7 @@ impl Desktop {
                     c.finish_drag(wa)
                 } else {
                     c.radial_suppressed = true;
-                    c.hovered_pet = false;
+                    c.set_hovered_pet(false);
                     c.hovered_radial = false;
                     c.hover_leave_at = None;
                     r.progress = 0.;
@@ -585,19 +585,25 @@ impl Desktop {
             c.hud_needs_redraw = true;
         }
         if over || ui || c.hovered_radial {
-            c.hovered_pet = over;
+            c.set_hovered_pet(over);
             c.hovered_ui = ui;
             c.hover_leave_at = None
         } else if c.hovered_pet || c.hovered_ui {
-            if now
-                >= *c
-                    .hover_leave_at
-                    .get_or_insert(now + Duration::from_millis(280))
-            {
-                c.hovered_pet = false;
+            if c.is_radial_active() || c.hovered_ui {
+                if now
+                    >= *c
+                        .hover_leave_at
+                        .get_or_insert(now + Duration::from_millis(280))
+                {
+                    c.set_hovered_pet(false);
+                    c.hovered_ui = false;
+                    c.hover_leave_at = None;
+                    c.needs_redraw = true
+                }
+            } else {
+                c.set_hovered_pet(false);
                 c.hovered_ui = false;
                 c.hover_leave_at = None;
-                c.needs_redraw = true
             }
         }
         if self.finder.tick(

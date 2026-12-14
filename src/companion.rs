@@ -5,11 +5,11 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::achievements::evaluate_achievements;
+use crate::achievements::{self, FriendshipRank, UnlockNotice};
 use crate::activity::{ActivityPayload, TypingSession};
 use crate::d2d::{ColorF, D2dContext, LayeredSurface, TextAlign};
 use crate::daily_stats::{
-    avg_cpm, format_duration, format_epoch_ms_short, local_hour_min,
+    avg_cpm, format_duration, format_epoch_ms_short, local_date_key, local_hour_min,
     DailyStatsStore,
 };
 use crate::events::{AppEvent, EventBus};
@@ -17,8 +17,8 @@ use crate::i18n::{self, Lang};
 use crate::notifications::WinNotification;
 use crate::remote_display::RemoteServerHandle;
 use crate::skin_engine::{
-    render_skin, CompiledSkin, CompanionMood, IdleSceneKind, PixelStage, RenderState, STAGE_H,
-    STAGE_W,
+    render_skin, CompiledSkin, CompanionMood, EquippedSlots, IdleSceneKind, PixelStage,
+    RenderState, STAGE_H, STAGE_W,
 };
 use crate::skins::{is_builtin_skin, load_single_skin, validate_skin_json};
 use crate::sound::{self, SoundKind};
@@ -289,6 +289,13 @@ pub struct HitZone {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClickTrick {
+    Somersault,
+    Vanish,
+    CursorJuggle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HubTab {
     Notifs,
     Clip,
@@ -405,10 +412,17 @@ pub struct CompanionState {
 
     // Live interaction & physics
     pub hovered_pet: bool,
+    pub hover_pet_since: Option<Instant>,
+    pub radial_delay_fired: bool,
     pub hovered_ui: bool,
     pub hovered_radial: bool,
     pub radial_suppressed: bool,
     pub hover_leave_at: Option<Instant>,
+    pub pending_achievement_notices: Vec<UnlockNotice>,
+    pub last_clean_flash_at: Option<Instant>,
+    pub last_screenshot_flash_at: Option<Instant>,
+    pub last_typing_cpm: f32,
+    pub last_typing_at: Option<Instant>,
     pub bubble_hovered: bool,
     pub bubbles_paused_rem: Vec<(usize, Duration)>,
     pub cursor_local: Option<(f32, f32)>,
@@ -441,6 +455,8 @@ pub struct CompanionState {
     pub punish_end: Option<Instant>,
     pub eating_cursor_until: Option<Instant>,
     pub last_punish_idx: usize,
+    pub active_trick: Option<(ClickTrick, Instant, Duration)>,
+    pub last_trick_idx: usize,
 
     // Animation & mood
     pub start_time: Instant,
@@ -543,7 +559,7 @@ pub struct CompanionState {
 }
 
 impl CompanionState {
-    pub fn new(bus: EventBus, settings: AppSettings, achievements: AchievementsData, dpi_scale: f32) -> Self {
+    pub fn new(bus: EventBus, settings: AppSettings, mut achievements: AchievementsData, dpi_scale: f32) -> Self {
         let skin = load_single_skin(&settings.active_skin_id);
         let compiled_skin = CompiledSkin::compile(skin);
         let now = Instant::now();
@@ -553,6 +569,13 @@ impl CompanionState {
         } else {
             CompanionMood::Neutral
         };
+        let daily_stats = DailyStatsStore::load();
+        let today_key = local_date_key();
+        let mut startup_notices = achievements::migrate_if_needed(&mut achievements, &daily_stats.data, &today_key);
+        startup_notices.extend(achievements::roll_day(&mut achievements, &today_key));
+        if !startup_notices.is_empty() {
+            let _ = storage::save_achievements(&achievements);
+        }
         let mut s = Self {
             fullscreen: false,
             torch: None,
@@ -560,7 +583,7 @@ impl CompanionState {
             bus,
             settings,
             achievements,
-            daily_stats: DailyStatsStore::load(),
+            daily_stats,
             compiled_skin,
             skin_stage: PixelStage::new(),
             pbgra_buf: Vec::new(),
@@ -574,10 +597,17 @@ impl CompanionState {
             remote_hidden: false,
             remote_handle: None,
             hovered_pet: false,
+            hover_pet_since: None,
+            radial_delay_fired: false,
             hovered_ui: false,
             hovered_radial: false,
             radial_suppressed: false,
             hover_leave_at: None,
+            pending_achievement_notices: Vec::new(),
+            last_clean_flash_at: None,
+            last_screenshot_flash_at: None,
+            last_typing_cpm: 0.0,
+            last_typing_at: None,
             bubble_hovered: false,
             bubbles_paused_rem: Vec::new(),
             cursor_local: None,
@@ -608,6 +638,8 @@ impl CompanionState {
             punish_end: None,
             eating_cursor_until: None,
             last_punish_idx: 0,
+            active_trick: None,
+            last_trick_idx: 0,
             start_time: now,
             mood: init_mood,
             mood_until: None,
@@ -720,6 +752,9 @@ impl CompanionState {
         if s.settings.memory.consent != Some(true) {
             s.trigger_startup_greeting();
         }
+        if !startup_notices.is_empty() {
+            s.handle_achievement_unlocks(startup_notices);
+        }
         s
     }
 
@@ -828,9 +863,33 @@ impl CompanionState {
         }
     }
 
+    pub fn set_hovered_pet(&mut self, over: bool) {
+        if over {
+            if !self.hovered_pet {
+                self.hovered_pet = true;
+                self.hover_pet_since = Some(Instant::now());
+                self.radial_delay_fired = false;
+            }
+        } else if self.hovered_pet {
+            self.hovered_pet = false;
+            self.hover_pet_since = None;
+            self.radial_delay_fired = false;
+        }
+    }
+
     /// True when the hover semi-radial quick-action menu should be open around the pet.
     pub fn is_radial_active(&self) -> bool {
-        (self.hovered_pet || self.hovered_radial)
+        let hover_ok = if self.hovered_radial {
+            true
+        } else if self.hovered_pet {
+            self.settings.radial_hover_delay_ms == 0
+                || self.hover_pet_since.map_or(true, |since| {
+                    since.elapsed() >= Duration::from_millis(self.settings.radial_hover_delay_ms as u64)
+                })
+        } else {
+            false
+        };
+        hover_ok
             && !self.radial_suppressed
             && !self.dragging
             && !self.flying
@@ -861,7 +920,7 @@ impl CompanionState {
     pub fn pet_screen_bounds(&self) -> (i32, i32, i32, i32, i32, i32) {
         let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
         let head_top_v = self.compiled_skin.head_top_virtual_y(
-            self.achievements.equipped_accessory.as_deref(),
+            achievements::equipped_in(&self.achievements, achievements::EquipSlot::Head),
             self.activity.is_music,
         ) as f32;
         let foot_v = self.compiled_skin.foot_floor_virtual_y() as f32;
@@ -985,7 +1044,40 @@ impl CompanionState {
             return;
         }
         self.greeted = true;
+        let rank = achievements::friendship_rank(&self.achievements);
         let lang = self.lang();
+        let today = local_date_key();
+
+        // Legend rank: anniversary or holiday celebration scene!
+        if rank >= FriendshipRank::Legend
+            && (achievements::is_anniversary_today(&self.achievements, &today)
+                || achievements::is_holiday_today(&today))
+        {
+            self.idle_scene = IdleSceneKind::Celebration;
+            self.scene_start = Instant::now();
+            self.scene_dur = Duration::from_secs(8);
+            self.set_mood(CompanionMood::Excited, 8000);
+            self.show_bubble(BubbleState {
+                badge: i18n::tr(lang, "Легенда ★", "Legend ★").to_string(),
+                title: String::new(),
+                text: i18n::tr(lang, i18n::LEGEND_CELEBRATION_RU, i18n::LEGEND_CELEBRATION_EN).to_string(),
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(251, 191, 36)),
+                actions: Vec::new(),
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: None,
+                click_open_hub_tab: None,
+                expires_at: Some(Instant::now() + Duration::from_secs(8)),
+                is_break: false,
+            });
+            return;
+        }
+
+        // Acquaintance (1+ pts) unlocks startup greeting + waving paw
+        if rank < FriendshipRank::Acquaintance {
+            return;
+        }
         let (h, _) = local_hour_min();
         let text = if (5..12).contains(&h) {
             i18n::pick_lang(lang, i18n::GREET_MORNING_RU, i18n::GREET_MORNING_EN)
@@ -1036,6 +1128,7 @@ impl CompanionState {
                 self.mood = CompanionMood::Neutral;
                 self.mood_until = None;
             }
+            self.flush_pending_achievements();
             self.needs_redraw = true;
             self.hud_needs_redraw = true;
         }
@@ -1117,6 +1210,10 @@ impl CompanionState {
                 self.settings = new_s;
                 if skin_changed {
                     self.reload_skin();
+                    if !is_builtin_skin(&self.settings.active_skin_id) {
+                        let newly = achievements::record_custom_skin_equipped(&mut self.achievements);
+                        self.handle_achievement_unlocks(newly);
+                    }
                 }
                 if scale_changed {
                     let old_w = self.win_w;
@@ -1194,8 +1291,8 @@ impl CompanionState {
                 self.needs_redraw = true;
             }
             AppEvent::WatcherDone(wd) => {
-                self.achievements.stats.watches_completed += 1;
-                self.check_achievements();
+                let newly = achievements::record_watch_completed(&mut self.achievements, &local_date_key());
+                self.handle_achievement_unlocks(newly);
                 if !self.settings.dnd {
                     self.set_mood(CompanionMood::Excited, 4500);
                     self.play_sfx(SoundKind::Notify);
@@ -1316,6 +1413,9 @@ impl CompanionState {
                 self.show_bubble(BubbleState::personal(i18n::capture_error(lang).into()));
             }
             AppEvent::ScreenshotDone { saved } => {
+                self.last_screenshot_flash_at = Some(now);
+                let newly = achievements::record_screenshot(&mut self.achievements, &local_date_key());
+                self.handle_achievement_unlocks(newly);
                 self.set_mood(CompanionMood::Happy, 3000);
                 self.show_bubble(BubbleState {
                     badge: i18n::tr(lang, "Скриншот", "Screenshot").to_string(),
@@ -1418,8 +1518,9 @@ impl CompanionState {
         }
 
         if act.is_cleaning && !prev_clean {
-            self.achievements.stats.clean_count += 1;
-            self.check_achievements();
+            self.last_clean_flash_at = Some(now);
+            let newly = achievements::record_clean(&mut self.achievements, &local_date_key(), 1);
+            self.handle_achievement_unlocks(newly);
         }
 
         // Call start / end reaction
@@ -1569,6 +1670,10 @@ impl CompanionState {
 
     fn on_typing_session(&mut self, ts: TypingSession) {
         let (cpm, is_record) = self.daily_stats.record_typing_session(ts.keys, ts.duration_ms);
+        self.last_typing_cpm = cpm as f32;
+        self.last_typing_at = Some(Instant::now());
+        let newly = achievements::record_typing(&mut self.achievements, ts.keys, cpm);
+        self.handle_achievement_unlocks(newly);
         crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, Some(cpm)));
         if is_record && !self.settings.dnd && self.bubbles.is_empty() {
             let lang = self.lang();
@@ -1939,6 +2044,10 @@ impl CompanionState {
         self.settings.active_skin_id = id.clone();
         let _ = storage::save_settings(&self.settings);
         self.reload_skin();
+        if !is_builtin_skin(&self.settings.active_skin_id) {
+            let newly = achievements::record_custom_skin_equipped(&mut self.achievements);
+            self.handle_achievement_unlocks(newly);
+        }
         if self.settings.dock_to_taskbar && self.last_wa.work.w > 0 {
             self.snap_to_taskbar(self.last_wa);
         }
@@ -2159,27 +2268,79 @@ impl CompanionState {
         });
     }
 
-    fn check_achievements(&mut self) {
-        let newly = evaluate_achievements(&mut self.achievements);
+    pub fn handle_achievement_unlocks(&mut self, newly: Vec<UnlockNotice>) {
         if newly.is_empty() {
             return;
         }
         let _ = storage::save_achievements(&self.achievements);
+        crate::settings_ui::push_achievements(&self.achievements);
+        for n in newly {
+            if !self.pending_achievement_notices.contains(&n) {
+                self.pending_achievement_notices.push(n);
+            }
+        }
+        if !self.settings.dnd {
+            self.flush_pending_achievements();
+        }
+    }
+
+    pub fn flush_pending_achievements(&mut self) {
+        if self.settings.dnd || self.pending_achievement_notices.is_empty() {
+            return;
+        }
+        let notices = std::mem::take(&mut self.pending_achievement_notices);
         let lang = self.lang();
-        if let Some(def) = newly.first() {
-            self.set_mood(CompanionMood::Excited, 3800);
-            self.trigger_hop(125.0, 1);
-            self.spawn_particle("🏆", ColorF::rgb(251, 191, 36));
-            self.spawn_particle("✨", ColorF::rgb(56, 189, 248));
-            self.play_sfx(SoundKind::Notify);
-            let title = def.title(lang.as_str());
-            let acc = def.accessory_name(lang.as_str());
+        self.set_mood(CompanionMood::Excited, 3800);
+        self.trigger_hop(125.0, 1);
+        self.spawn_particle("🏆", ColorF::rgb(251, 191, 36));
+        self.spawn_particle("✨", ColorF::rgb(56, 189, 248));
+        self.play_sfx(SoundKind::Notify);
+
+        if notices.len() == 1 {
+            let notice = &notices[0];
+            let title = notice.format_title(lang.as_str());
+            let item_id = notice.item_id();
+            let item_name = achievements::item_by_id(item_id)
+                .map(|i| i.name(lang.as_str()))
+                .unwrap_or(item_id);
             self.show_bubble(BubbleState {
                 badge: i18n::tr(lang, "Достижение!", "Achievement!").to_string(),
                 title: String::new(),
                 text: match lang {
-                    Lang::Ru => format!("🏆 «{title}» — открыт аксессуар: {acc}!"),
-                    Lang::En => format!("🏆 \"{title}\" — unlocked: {acc}!"),
+                    Lang::Ru => format!("🏆 «{title}» — открыто: {item_name}!"),
+                    Lang::En => format!("🏆 \"{title}\" — unlocked: {item_name}!"),
+                },
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(251, 191, 36)),
+                actions: vec![
+                    BubbleActionBtn {
+                        id: format!("ach_equip:{item_id}"),
+                        label: i18n::tr(lang, "Надеть", "Equip").to_string(),
+                        primary: true,
+                    },
+                    BubbleActionBtn {
+                        id: "ach_later".to_string(),
+                        label: i18n::tr(lang, "Позже", "Later").to_string(),
+                        primary: false,
+                    },
+                ],
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: Some("achievements".to_string()),
+                click_open_hub_tab: None,
+                expires_at: Some(Instant::now() + Duration::from_secs(12)),
+                is_break: false,
+            });
+        } else {
+            let count = notices.len();
+            let pts = achievements::total_points(&self.achievements);
+            let rank = achievements::friendship_rank(&self.achievements).title(lang.as_str());
+            self.show_bubble(BubbleState {
+                badge: i18n::tr(lang, "Новые награды!", "New rewards!").to_string(),
+                title: String::new(),
+                text: match lang {
+                    Lang::Ru => format!("🏆 Открыто наград: {count}! Ранг «{rank}» ({pts} очк.). Нажми, чтобы посмотреть."),
+                    Lang::En => format!("🏆 Unlocked {count} rewards! Rank \"{rank}\" ({pts} pts). Click to open."),
                 },
                 color_swatch: None,
                 accent_border: Some(ColorF::rgb(251, 191, 36)),
@@ -2188,10 +2349,16 @@ impl CompanionState {
                 click_notif: None,
                 click_open_settings_tab: Some("achievements".to_string()),
                 click_open_hub_tab: None,
-                expires_at: Some(Instant::now() + Duration::from_secs(9)),
+                expires_at: Some(Instant::now() + Duration::from_secs(12)),
                 is_break: false,
             });
         }
+    }
+
+    #[allow(dead_code)]
+    fn check_achievements(&mut self) {
+        let newly = achievements::evaluate_achievements(&mut self.achievements);
+        self.handle_achievement_unlocks(newly);
     }
 
     /// Called on ~30-60ms timer tick from main message loop.
@@ -2212,12 +2379,17 @@ impl CompanionState {
             if now >= leave_at {
                 self.hover_leave_at = None;
                 if !self.hovered_radial {
-                    self.hovered_pet = false;
+                    self.set_hovered_pet(false);
                     self.hovered_ui = false;
                     self.needs_redraw = true;
                     self.hud_needs_redraw = true;
                 }
             }
+        }
+        if self.hovered_pet && !self.radial_delay_fired && self.is_radial_active() {
+            self.radial_delay_fired = true;
+            self.needs_redraw = true;
+            self.hud_needs_redraw = true;
         }
 
         // 0b. Copy-feedback timers (bubble copy check, hub notif copy check, hub clip green flash -> close)
@@ -2265,6 +2437,15 @@ impl CompanionState {
                 self.needs_redraw = true;
             }
         }
+        if let Some((_, start, dur)) = self.active_trick {
+            if now.duration_since(start) >= dur {
+                self.active_trick = None;
+                self.needs_redraw = true;
+            } else {
+                self.needs_redraw = true;
+            }
+        }
+
         if let Some(until) = self.punish_end {
             if now >= until {
                 self.punish_end = None;
@@ -2463,7 +2644,7 @@ impl CompanionState {
                 self.next_scene_at = now + Duration::from_millis(6500 + (i18n::rand_u64() % 6500));
                 self.needs_redraw = true;
             } else if self.idle_scene == IdleSceneKind::None && now >= self.next_scene_at {
-                const POOL: &[(IdleSceneKind, u64)] = &[
+                const BASE_POOL: &[(IdleSceneKind, u64)] = &[
                     (IdleSceneKind::CoffeeBreak, 6400),
                     (IdleSceneKind::ButterflyChase, 6800),
                     (IdleSceneKind::Juggling, 5800),
@@ -2473,14 +2654,32 @@ impl CompanionState {
                     (IdleSceneKind::GamingHandheld, 6000),
                     (IdleSceneKind::NapPillow, 7200),
                 ];
-                let mut idx = (i18n::rand_u64() as usize) % POOL.len();
-                if POOL[idx].0 == self.last_idle_scene {
-                    idx = (idx + 1) % POOL.len();
+                const FRIEND_POOL: &[(IdleSceneKind, u64)] = &[
+                    (IdleSceneKind::CoffeeBreak, 6400),
+                    (IdleSceneKind::ButterflyChase, 6800),
+                    (IdleSceneKind::Juggling, 5800),
+                    (IdleSceneKind::Stroll, 5600),
+                    (IdleSceneKind::WaveHello, 4600),
+                    (IdleSceneKind::ReadingChill, 6200),
+                    (IdleSceneKind::GamingHandheld, 6000),
+                    (IdleSceneKind::NapPillow, 7200),
+                    (IdleSceneKind::Fishing, 6800),
+                    (IdleSceneKind::Drawing, 6600),
+                    (IdleSceneKind::PaperPlane, 5400),
+                ];
+                let pool = if achievements::friendship_rank(&self.achievements) >= FriendshipRank::Friend {
+                    FRIEND_POOL
+                } else {
+                    BASE_POOL
+                };
+                let mut idx = (i18n::rand_u64() as usize) % pool.len();
+                if pool[idx].0 == self.last_idle_scene {
+                    idx = (idx + 1) % pool.len();
                 }
-                self.idle_scene = POOL[idx].0;
+                self.idle_scene = pool[idx].0;
                 self.last_idle_scene = self.idle_scene;
                 self.scene_start = now;
-                self.scene_dur = Duration::from_millis(POOL[idx].1);
+                self.scene_dur = Duration::from_millis(pool[idx].1);
                 self.scene_mid_fired = false;
                 self.needs_redraw = true;
             }
@@ -2605,6 +2804,26 @@ impl CompanionState {
                             self.scene_body_frame = Some("base");
                         }
                     }
+                    IdleSceneKind::Fishing => {
+                        self.scene_mood = Some(if p > 0.72 { CompanionMood::Excited } else { CompanionMood::Focus });
+                        self.scene_gaze = Some((if self.prefer_left { -0.6 } else { 0.6 }, 0.45));
+                        self.scene_body_frame = Some(if p > 0.72 { "happy" } else { "base" });
+                    }
+                    IdleSceneKind::Drawing => {
+                        self.scene_mood = Some(CompanionMood::Focus);
+                        self.scene_gaze = Some(((t * 3.0).sin() * 0.35, 0.4));
+                        self.scene_body_frame = Some(if (now_ms / 280) % 2 == 0 { "base" } else { "idle2" });
+                    }
+                    IdleSceneKind::PaperPlane => {
+                        self.scene_mood = Some(if p > 0.35 { CompanionMood::Excited } else { CompanionMood::Happy });
+                        self.scene_gaze = Some((-0.6 + p * 1.4, -0.5 + (p * std::f32::consts::PI).sin() * -0.3));
+                        self.scene_body_frame = Some(if p > 0.35 { "happy" } else { "base" });
+                    }
+                    IdleSceneKind::Celebration => {
+                        self.scene_mood = Some(CompanionMood::Excited);
+                        self.scene_blush = 0.6;
+                        self.scene_body_frame = Some(if (now_ms / 260) % 2 == 0 { "happy" } else { "bounce" });
+                    }
                     IdleSceneKind::None => {}
                 }
                 self.needs_redraw = true;
@@ -2612,6 +2831,23 @@ impl CompanionState {
         } else if self.idle_scene != IdleSceneKind::None {
             self.idle_scene = IdleSceneKind::None;
             self.scene_mid_fired = false;
+            self.needs_redraw = true;
+        }
+
+        // Buddy rank (10+ pts): rhythmic music dance sway when listening to music!
+        if self.idle_scene == IdleSceneKind::None
+            && !self.sleeping
+            && !self.settings.dnd
+            && !self.dragging
+            && !self.flying
+            && (self.activity.is_music || self.activity.activity == "music")
+            && achievements::friendship_rank(&self.achievements) >= FriendshipRank::Buddy
+        {
+            target_walk_x = (t * 4.2).sin() * 7.0;
+            if self.beat_bounce > 1.5 {
+                self.scene_mood = Some(CompanionMood::Happy);
+                self.scene_body_frame = Some("happy");
+            }
             self.needs_redraw = true;
         }
 
@@ -2680,6 +2916,7 @@ impl CompanionState {
                 self.fly_x += self.fly_vx * phys_dt;
                 self.fly_y += self.fly_vy * phys_dt;
 
+                let prev_bounces = self.fly_bounces;
                 // Left / right monitor wall bounce
                 if self.fly_x < min_x {
                     self.fly_x = min_x;
@@ -2746,6 +2983,11 @@ impl CompanionState {
                         self.fly_vy = 0.0;
                         self.fly_vx *= 0.04_f32.powf(phys_dt);
                     }
+                }
+
+                if self.fly_bounces > prev_bounces && self.fly_bounces >= 5 {
+                    let newly = achievements::record_throw_bounces(&mut self.achievements, self.fly_bounces);
+                    self.handle_achievement_unlocks(newly);
                 }
 
                 self.win_x = self.fly_x.round() as i32;
@@ -2926,22 +3168,25 @@ impl CompanionState {
             self.hud_needs_redraw = true;
         }
 
-        // Achievement stats accumulation (active PC use)
+        // Achievement stats accumulation (active PC use, with daily anti-farm limits)
         if idle_sec < 60 && self.away_started_at.is_none() {
-            self.achievements.stats.total_active_sec += 1;
+            let today_key = local_date_key();
             let (hh, _) = local_hour_min();
-            if hh < 5 {
-                self.achievements.stats.night_work_sec += 1;
-            }
-            if self.activity.is_music || self.activity.activity == "music" {
-                self.achievements.stats.music_sec += 1;
-            }
-            if self.activity.activity == "vibecoding" {
-                self.achievements.stats.vibe_sec += 1;
-            }
-            if self.achievements.stats.total_active_sec % 30 == 0 {
+            let is_music = self.activity.is_music || self.activity.activity == "music";
+            let is_vibe = self.activity.activity == "vibecoding";
+            let is_watching_task = self.watcher_status.active;
+            let newly = achievements::record_active_second(
+                &mut self.achievements,
+                &today_key,
+                hh,
+                is_music,
+                is_vibe,
+                is_watching_task,
+            );
+            if !newly.is_empty() {
+                self.handle_achievement_unlocks(newly);
+            } else if self.achievements.stats.total_active_sec % 30 == 0 {
                 let _ = storage::save_achievements(&self.achievements);
-                self.check_achievements();
             }
         }
 
@@ -2987,8 +3232,8 @@ impl CompanionState {
                     self.bubbles.retain(|b| !b.is_break);
                     self.daily_stats.record_break();
                     crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, None));
-                    self.achievements.stats.breaks_taken += 1;
-                    self.check_achievements();
+                    let newly = achievements::record_break_taken(&mut self.achievements, &local_date_key());
+                    self.handle_achievement_unlocks(newly);
                     if !self.settings.dnd {
                         self.set_mood(CompanionMood::Happy, 4000);
                         self.play_sfx(SoundKind::Click);
@@ -3050,8 +3295,8 @@ impl CompanionState {
             if was_reminded {
                 self.daily_stats.record_break();
                 crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, None));
-                self.achievements.stats.breaks_taken += 1;
-                self.check_achievements();
+                let newly = achievements::record_break_taken(&mut self.achievements, &local_date_key());
+                self.handle_achievement_unlocks(newly);
                 if !self.settings.dnd {
                     let lang = self.lang();
                     self.set_mood(CompanionMood::Happy, 4000);
@@ -3177,10 +3422,16 @@ impl CompanionState {
             self.last_easter_egg = now;
             let lang = self.lang();
             self.set_mood(CompanionMood::Thinking, 4000);
+            let rank = achievements::friendship_rank(&self.achievements);
+            let text = if rank >= FriendshipRank::Buddy && (i18n::rand_u64() % 2 == 0) {
+                i18n::pick_lang(lang, i18n::BUDDY_PHRASES_RU, i18n::BUDDY_PHRASES_EN)
+            } else {
+                i18n::pick_lang(lang, i18n::EASTER_EGGS_RU, i18n::EASTER_EGGS_EN)
+            };
             self.show_bubble(BubbleState {
                 badge: i18n::tr(lang, "Мысль дня", "Random Thought").to_string(),
                 title: String::new(),
-                text: i18n::pick_lang(lang, i18n::EASTER_EGGS_RU, i18n::EASTER_EGGS_EN).to_string(),
+                text: text.to_string(),
                 color_swatch: None,
                 accent_border: None,
                 actions: Vec::new(),
@@ -3224,6 +3475,7 @@ impl CompanionState {
             return;
         }
         let lang = self.lang();
+        achievements::record_poke(&mut self.achievements, &local_date_key());
         self.idle_scene = IdleSceneKind::None;
         self.play_sfx(SoundKind::Click);
         self.poke_times.push_back(now);
@@ -3238,7 +3490,47 @@ impl CompanionState {
 
         if streak >= 8 && !self.break_reminded {
             self.poke_times.clear();
+            self.active_trick = None;
             self.trigger_punishment(wa);
+            return;
+        }
+
+        // BestFriend rank (80+ pts): ordinary clicks perform playful tricks without interfering
+        // with spam warnings (streak >= 3) or punishments (streak >= 8)!
+        if streak <= 2
+            && !self.break_reminded
+            && achievements::friendship_rank(&self.achievements) >= FriendshipRank::BestFriend
+        {
+            let tidx = self.last_trick_idx % 3;
+            self.last_trick_idx += 1;
+            let (trick, dur) = match tidx {
+                0 => (ClickTrick::Somersault, Duration::from_millis(950)),
+                1 => (ClickTrick::Vanish, Duration::from_millis(1600)),
+                _ => (ClickTrick::CursorJuggle, Duration::from_millis(3200)),
+            };
+            self.active_trick = Some((trick, now, dur));
+            self.set_mood(CompanionMood::Excited, dur.as_millis() as u64);
+            self.spawn_particle("✨", ColorF::rgb(251, 191, 36));
+            self.spawn_particle("★", ColorF::rgb(56, 189, 248));
+            let text = match lang {
+                Lang::Ru => i18n::TRICK_RU[tidx],
+                Lang::En => i18n::TRICK_EN[tidx],
+            };
+            self.show_bubble(BubbleState {
+                badge: i18n::tr(lang, "Трюк!", "Trick!").to_string(),
+                title: String::new(),
+                text: text.to_string(),
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(192, 132, 252)),
+                actions: Vec::new(),
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: None,
+                click_open_hub_tab: None,
+                expires_at: Some(now + Duration::from_secs(3)),
+                is_break: false,
+            });
+            self.needs_redraw = true;
             return;
         }
         let is_warning = streak >= 5;
@@ -3295,6 +3587,16 @@ impl CompanionState {
         let lang = self.lang();
         let idx = self.last_punish_idx % 6;
         self.last_punish_idx += 1;
+        let punish_id = match idx {
+            0 => "eat_cursor",
+            1 => "runaway",
+            2 => "tiny",
+            3 => "bsod",
+            4 => "strike",
+            _ => "meltdown",
+        };
+        let newly_punish = achievements::record_punishment(&mut self.achievements, punish_id);
+        self.handle_achievement_unlocks(newly_punish);
 
         match idx {
             0 => {
@@ -3533,7 +3835,19 @@ impl CompanionState {
                 }
             }
             HitAction::BubbleAction(idx, id) if id.starts_with("alarm:") => self.alarm_action(idx, &id),
+            HitAction::BubbleAction(b_idx, id) if id.starts_with("ach_equip:") => {
+                let item_id = &id["ach_equip:".len()..];
+                let newly = achievements::equip_item(&mut self.achievements, item_id);
+                let _ = storage::save_achievements(&self.achievements);
+                crate::settings_ui::push_achievements(&self.achievements);
+                self.clear_bubble_at(b_idx);
+                self.handle_achievement_unlocks(newly);
+                self.needs_redraw = true;
+            }
             HitAction::BubbleAction(b_idx, id) => match id.as_str() {
+                "ach_later" => {
+                    self.clear_bubble_at(b_idx);
+                }
                 "break_done" => {
                     // Clicking "Я ушёл" on the break reminder starts the N-second grace countdown
                     // and then verifies real idle rest >= K minutes (grumbles if returned too early!).
@@ -3544,6 +3858,8 @@ impl CompanionState {
                     self.toggle_away_break();
                 }
                 "break_snooze" => {
+                    achievements::record_break_snoozed(&mut self.achievements);
+                    let _ = storage::save_achievements(&self.achievements);
                     self.break_reminded = false;
                     self.break_escalated = false;
                     self.break_reminded_at = None;
@@ -3582,8 +3898,9 @@ impl CompanionState {
                         .unwrap_or("file")
                         .to_string();
                     if let Ok(count) = crate::win_monitor::move_files_to_recycle_bin(&files) {
-                        self.achievements.stats.drops_eaten += count as u64;
-                        self.check_achievements();
+                        self.last_clean_flash_at = Some(now);
+                        let newly = achievements::record_drops_eaten(&mut self.achievements, &local_date_key(), count as u64);
+                        self.handle_achievement_unlocks(newly);
                         self.set_mood(CompanionMood::Happy, 3500);
                         let text = if count == 1 {
                             match lang {
@@ -3821,7 +4138,46 @@ impl CompanionState {
             anim_frame: self.anim_frame,
             show_headphones: !is_asleep && (self.activity.is_music || self.activity.activity == "music" || self.activity.activity == "gaming"),
             audio_bands: if is_asleep { [0.0; 5] } else { self.audio_bands },
-            equipped_accessory: self.achievements.equipped_accessory.clone(),
+            equipped: EquippedSlots::from_map(&self.achievements.equipped),
+            aura_frozen: is_asleep || self.settings.dnd,
+            is_anniversary: achievements::is_anniversary_today(&self.achievements, &local_date_key()),
+            clean_flash: self
+                .last_clean_flash_at
+                .map(|t| (1.0 - t.elapsed().as_secs_f32() / 2.2).clamp(0.0, 1.0))
+                .unwrap_or(0.0),
+            screenshot_flash: self
+                .last_screenshot_flash_at
+                .map(|t| (1.0 - t.elapsed().as_secs_f32() / 1.4).clamp(0.0, 1.0))
+                .unwrap_or(0.0),
+            typing_intensity: if self.activity.is_typing {
+                let cpm = self.last_typing_cpm.max(220.0);
+                ((cpm - 120.0) / 500.0).clamp(0.25, 1.0)
+            } else {
+                self.last_typing_at
+                    .map(|t| {
+                        let decay = (1.0 - t.elapsed().as_secs_f32() / 3.0).clamp(0.0, 1.0);
+                        decay * ((self.last_typing_cpm - 120.0) / 500.0).clamp(0.0, 1.0)
+                    })
+                    .unwrap_or(0.0)
+            },
+            break_due: self.break_reminded,
+            moon_phase: achievements::current_moon_phase(),
+            trick_flip_progress: match self.active_trick {
+                Some((ClickTrick::Somersault, start, dur)) => {
+                    (now.duration_since(start).as_secs_f32() / dur.as_secs_f32().max(0.1)).clamp(0.0, 1.0)
+                }
+                _ => 0.0,
+            },
+            trick_alpha: match self.active_trick {
+                Some((ClickTrick::Vanish, start, dur)) => {
+                    let p = (now.duration_since(start).as_secs_f32() / dur.as_secs_f32().max(0.1)).clamp(0.0, 1.0);
+                    // Smoothly fade out to 0.06 in middle and pop back in
+                    let invis = (p * std::f32::consts::PI).sin();
+                    (1.0 - invis * 0.94).clamp(0.06, 1.0)
+                }
+                _ => 1.0,
+            },
+            trick_cursor_juggle: matches!(self.active_trick, Some((ClickTrick::CursorJuggle, _, _))),
         };
 
         render_skin(&mut self.skin_stage, &self.compiled_skin, &render_state);
@@ -3839,6 +4195,8 @@ impl CompanionState {
     pub fn trigger_remote_shake(&mut self) {
         let now = Instant::now();
         let lang = self.lang();
+        let newly = achievements::record_dizzy(&mut self.achievements);
+        self.handle_achievement_unlocks(newly);
         self.shake_until = Some(now + Duration::from_millis(650));
         self.set_mood(CompanionMood::Dizzy, 4000);
         self.play_sfx(SoundKind::Click);
@@ -4153,7 +4511,7 @@ impl CompanionState {
         let pet_y = lay.pet_y;
 
         let head_top_v = self.compiled_skin.head_top_virtual_y(
-            self.achievements.equipped_accessory.as_deref(),
+            achievements::equipped_in(&self.achievements, achievements::EquipSlot::Head),
             !is_asleep && (self.activity.is_music || self.activity.activity == "music" || self.activity.activity == "gaming"),
         ) as f32;
         let head_top_px = (pet_y + head_top_v * px_scale).round();
@@ -4861,7 +5219,42 @@ impl CompanionState {
             tab_rows.push(cur_row);
         }
 
-        let header_y = card_y + pad_y;
+        // --- 0.5. Compact Pet Name & Rank Title Bar (Legend rank = golden name!) ---
+        let rank = achievements::friendship_rank(&self.achievements);
+        let is_legend = rank == FriendshipRank::Legend;
+        let name_bar_h = (fs_meta * 1.25 + 4.0 * d).round();
+        let name_y = card_y + pad_y;
+        let name_txt = if is_legend {
+            format!("★ {}", self.compiled_skin.skin.name)
+        } else {
+            self.compiled_skin.skin.name.clone()
+        };
+        let name_col = if is_legend {
+            ColorF::rgb(251, 191, 36) // Gleaming gold for Legend rank!
+        } else {
+            text_primary
+        };
+        surf.draw_text(&name_txt, &fmt_meta_l, inner_x, name_y, inner_w * 0.62, name_bar_h, name_col);
+        if rank != FriendshipRank::None {
+            surf.draw_text(
+                rank.title(lang.as_str()),
+                &fmt_meta_r,
+                inner_x + inner_w * 0.62,
+                name_y,
+                inner_w * 0.38,
+                name_bar_h,
+                if is_legend { ColorF::rgb(251, 191, 36) } else { text_muted },
+            );
+        }
+        surf.fill_rect(
+            inner_x,
+            name_y + name_bar_h + (2.0 * d).round(),
+            inner_w,
+            b1,
+            if is_legend { ColorF::rgba(251, 191, 36, 110) } else { ColorF::rgb(30, 41, 59) },
+        );
+
+        let header_y = name_y + name_bar_h + (6.0 * d).round();
         let tabs_total_h = (tab_rows.len() as f32) * tab_h + ((tab_rows.len().saturating_sub(1)) as f32) * tab_gap;
         let header_h = tabs_total_h.max(close_sz);
 
@@ -5825,7 +6218,7 @@ impl CompanionState {
     pub fn compute_hud_pos(&self, hud_w: i32, hud_h: i32, wa: MonitorWorkArea) -> (i32, i32, bool) {
         let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
         let head_top_v = self.compiled_skin.head_top_virtual_y(
-            self.achievements.equipped_accessory.as_deref(),
+            achievements::equipped_in(&self.achievements, achievements::EquipSlot::Head),
             self.activity.is_music,
         ) as f32;
         let head_screen_y = self.win_y + (lay.pet_y + head_top_v * lay.px_scale).round() as i32;
@@ -6635,4 +7028,72 @@ fn reminder_delivery_and_remote_actions() {
     c.handle_hit_action(HitAction::BubbleClose(0));
     assert!(QUEUE.with_borrow(|q| q.items[1].missed));
     crate::reminders::update(|q| *q = Default::default());
+}
+
+#[test]
+fn achievement_bubbles_dnd_deferral_and_best_friend_tricks_vs_punishment() {
+    let (bus, _rx) = EventBus::new();
+    let mut s = AppSettings::default();
+    s.sound_enabled = false;
+    s.dnd = true;
+    s.radial_hover_delay_ms = 300;
+    let mut ach = AchievementsData::default();
+    ach.schema_version = achievements::CURRENT_SCHEMA_VERSION;
+    let mut c = CompanionState::new(bus, s, ach, 1.0);
+
+    // 1. Hover delay prevents accidental radial menu trigger before delay expires
+    c.set_hovered_pet(true);
+    assert!(!c.is_radial_active(), "radial menu must wait for radial_hover_delay_ms");
+    c.hover_pet_since = Some(Instant::now() - Duration::from_millis(350));
+    assert!(c.is_radial_active(), "radial menu must activate once hover delay passes");
+    c.set_hovered_pet(false);
+
+    // 2. Achievement unlock during DND queues without showing bubble until DND turns off
+    let notices = achievements::record_dizzy(&mut c.achievements);
+    c.handle_achievement_unlocks(notices);
+    assert!(c.bubbles.is_empty(), "achievement bubble must wait while DND is on");
+    assert_eq!(c.pending_achievement_notices.len(), 1);
+
+    // Turn off DND -> single unlock bubble appears with Equip + Later buttons!
+    c.settings.dnd = false;
+    c.apply_dnd_transition(true);
+    assert_eq!(c.bubbles.len(), 1);
+    assert!(c.bubbles[0].actions.iter().any(|a| a.id == "ach_equip:lifebuoy"));
+    assert!(c.bubbles[0].actions.iter().any(|a| a.id == "ach_later"));
+
+    // Clicking "Equip" equips lifebuoy in Neck slot immediately
+    c.handle_hit_action(HitAction::BubbleAction(0, "ach_equip:lifebuoy".to_string()));
+    assert_eq!(
+        achievements::equipped_in(&c.achievements, achievements::EquipSlot::Neck),
+        Some("lifebuoy")
+    );
+
+    // 3. Multiple unlocks at once produce a single combined bubble linking to achievements tab
+    c.handle_achievement_unlocks(vec![
+        UnlockNotice::Secret { secret_id: "asked_for_it", item_id: "eyepatch" },
+        UnlockNotice::Secret { secret_id: "ricochet", item_id: "bandage" },
+    ]);
+    assert_eq!(c.bubbles.len(), 1);
+    assert_eq!(c.bubbles[0].click_open_settings_tab.as_deref(), Some("achievements"));
+    assert!(c.bubbles[0].actions.is_empty());
+
+    // 4. BestFriend rank (80+ pts): ordinary click runs a trick, rapid 8 clicks still trigger punishment!
+    for b in achievements::BRANCHES {
+        c.achievements.levels.insert(b.id.to_string(), 3); // 60 pts
+    }
+    for sec in achievements::SECRETS {
+        c.achievements.secrets.push(sec.id.to_string()); // +24 = 84 pts -> BestFriend
+    }
+    assert_eq!(achievements::friendship_rank(&c.achievements), FriendshipRank::BestFriend);
+
+    let wa = MonitorWorkArea::default();
+    c.last_punish_idx = 3; // BSOD (no cursor thread)
+    c.on_pet_poke(wa);
+    assert!(c.active_trick.is_some(), "single click at BestFriend must perform a trick");
+    // Rapidly poke 7 more times (total 8 in 8s) -> punishment triggers!
+    for _ in 0..7 {
+        c.on_pet_poke(wa);
+    }
+    assert!(c.active_trick.is_none(), "punishment must cancel active trick");
+    assert!(c.glitch_until.is_some(), "8 rapid pokes must still trigger punishment");
 }

@@ -1,5 +1,7 @@
 use crate::{
+    achievements,
     companion::{self, CompanionState, HubResizeDir},
+    daily_stats::local_date_key,
     i18n, skin_engine,
     win_monitor::MonitorWorkArea,
 };
@@ -64,6 +66,8 @@ impl CompanionState {
                     if self.shake_accum > 420.0 {
                         self.shake_accum = 0.0;
                         self.drag_dizzy_triggered = true;
+                        let newly = achievements::record_dizzy(&mut self.achievements);
+                        self.handle_achievement_unlocks(newly);
                         let lang = self.lang();
                         self.set_mood(skin_engine::CompanionMood::Dizzy, 4000);
                         self.show_bubble(companion::BubbleState {
@@ -119,6 +123,10 @@ impl CompanionState {
             }
             self.drag_samples.clear();
             self.launch_throw_or_drop(wa, vx, vy);
+            if self.flying {
+                let newly = achievements::record_throw(&mut self.achievements, &local_date_key());
+                self.handle_achievement_unlocks(newly);
+            }
         } else {
             self.drag_samples.clear();
             self.save_position();

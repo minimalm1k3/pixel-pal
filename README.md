@@ -43,7 +43,7 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 - It notices your habits: running off from work to YouTube, long late-night sessions, frantic window switching.
 - You can grab it and shake it until it gets dizzy, or throw it across the screen and watch it bounce.
 - Poke it too often and it gets even. It might eat your cursor, run away, shrink, fake a blue screen or go on strike.
-- It earns achievements for your habits and unlocks accessories: a crown, a halo, a top hat, gold headphones and more.
+- It earns multi-tier achievements across 10 branches (48 tiers) plus 12 secret achievements, unlocking 60 items and reactive auras across a 6-slot wardrobe (head, eyes, neck, hand, back, aura) and friendship ranks with new idle scenes, click tricks, and a golden Hub title.
 
 ### It helps you out
 

@@ -464,6 +464,35 @@ pub const GREET_NIGHT_EN: &[&str] = &[
     "Can't sleep? I'll keep you company.",
 ];
 
+pub const BUDDY_PHRASES_RU: &[&str] = &[
+    "Мы с тобой уже сработались, да?",
+    "Если что, я на твоей стороне. Даже если код не собирается.",
+    "Хорошо сидим! Главное — не забывай иногда размяться.",
+    "Приятно делить с тобой один рабочий стол.",
+    "Загляни в гардероб — вдруг там уже лежит что-то новенькое.",
+];
+pub const BUDDY_PHRASES_EN: &[&str] = &[
+    "We make a pretty good team by now, don't we?",
+    "I'm on your side, even when the build refuses to pass.",
+    "Good company! Just don't forget to stretch once in a while.",
+    "Always nice sharing a desktop with you.",
+    "Check the wardrobe — maybe there's something new to try on.",
+];
+
+pub const TRICK_RU: &[&str] = &[
+    "Опа — сальто!",
+    "Фокус-покус! Я на месте.",
+    "Лови жонглирование курсорами! Твой не трогаю, честно.",
+];
+pub const TRICK_EN: &[&str] = &[
+    "Ta-da — backflip!",
+    "Now you see me, now you don't!",
+    "Cursor juggling! Hands off your real one, I promise.",
+];
+
+pub const LEGEND_CELEBRATION_RU: &str = "С праздником! Спасибо, что мы столько времени вместе — ты легенда!";
+pub const LEGEND_CELEBRATION_EN: &str = "Happy celebration! Thanks for spending so much time together — you're a legend!";
+
 pub const CLEANING_RU: &[&str] = &[
     "Опять хлам выкинул? Ладно, подмету...",
     "Убираюсь за тобой. Как обычно.",

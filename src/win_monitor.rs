@@ -11,8 +11,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_ENUMERATE_SUB_KEYS, KEY_READ, KEY_WRITE,
-    REG_DWORD, REG_SZ,
+    RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_READ,
+    KEY_WRITE, REG_DWORD, REG_SZ,
 };
 use windows::Win32::UI::Shell::{
     SHFileOperationW, SHQueryUserNotificationState, ShellExecuteW, FOF_ALLOWUNDO,
@@ -688,11 +688,76 @@ pub fn activate_notification_app(primary_id: &str, app_name: &str) -> Result<boo
     Ok(false)
 }
 
-/// Opens Windows Settings → Accessibility → Keyboard via the `ms-settings:` system deeplink
-/// so the user can toggle "Use the Print screen key to open screen capture" with immediate effect.
+fn windows_current_build() -> u32 {
+    let subkey = to_wide("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion");
+    let value_name = to_wide("CurrentBuildNumber");
+    let mut hkey = HKEY::default();
+    let ok = unsafe {
+        RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(subkey.as_ptr()), 0, KEY_READ, &mut hkey).is_ok()
+    };
+    if !ok {
+        return 0;
+    }
+    let mut buf = [0u16; 32];
+    let mut cb = (buf.len() * 2) as u32;
+    let res = unsafe {
+        RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut cb),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if res.is_err() {
+        return 0;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len]).trim().parse().unwrap_or(0)
+}
+
+/// Detects the right Windows Settings `ms-settings:` URI hosting the Print Screen capture toggle.
+/// On Windows 11 24H2+ / 26H2, Microsoft moved the Print Screen toggle from
+/// `ms-settings:easeofaccess-keyboard` to `ms-settings:devices-keyboard` (Bluetooth & devices -> Keyboard).
+pub fn windows_keyboard_settings_uri() -> &'static str {
+    if let Some(windir) = std::env::var_os("WINDIR") {
+        let dir = PathBuf::from(windir).join("ImmersiveControlPanel").join("Settings");
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("xml")).unwrap_or(false) {
+                    if let Ok(raw) = std::fs::read_to_string(&path) {
+                        if let Some(pos) = raw.find("UsePrintScreenKeyForSnipping") {
+                            let start = pos.saturating_sub(400);
+                            let ctx = &raw[start..pos];
+                            if ctx.contains("SettingsPageDevicesKeyboard") {
+                                return "ms-settings:devices-keyboard";
+                            }
+                            if ctx.contains("SettingsPageEaseOfAccessKeyboard") {
+                                return "ms-settings:easeofaccess-keyboard";
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if windows_current_build() >= 26100 {
+        "ms-settings:devices-keyboard"
+    } else {
+        "ms-settings:easeofaccess-keyboard"
+    }
+}
+
+/// Opens the Windows Settings Keyboard page via `ms-settings:` so the user can toggle
+/// "Use the Print screen key to open screen capture" with immediate effect.
 pub fn open_windows_keyboard_settings() -> bool {
     let verb = to_wide("open");
-    let target = to_wide("ms-settings:easeofaccess-keyboard");
+    let target = to_wide(windows_keyboard_settings_uri());
     let res = unsafe {
         ShellExecuteW(
             HWND::default(),
@@ -905,5 +970,22 @@ pub fn foreground_covers_monitor() -> bool {
             String::from_utf16_lossy(&name[..len as usize]).as_str(),
             "Progman" | "WorkerW" | "Shell_TrayWnd"
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_keyboard_settings_uri_matches_host_os() {
+        let uri = windows_keyboard_settings_uri();
+        assert!(
+            uri == "ms-settings:devices-keyboard" || uri == "ms-settings:easeofaccess-keyboard",
+            "unexpected URI: {uri}"
+        );
+        if windows_current_build() >= 26100 {
+            assert_eq!(uri, "ms-settings:devices-keyboard");
+        }
     }
 }

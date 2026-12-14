@@ -46,14 +46,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
 
-use crate::achievements::ACHIEVEMENTS;
+use crate::achievements::{self, EquipSlot, BRANCHES, SECRETS};
 use crate::daily_stats::{
     avg_cpm, format_day_label, format_duration, DailyStatsData, DailyStatsStore,
 };
 use crate::events::{AppEvent, EventBus};
 use crate::i18n::{self, Lang};
 use crate::remote_display::RemoteServerHandle;
-use crate::skin_engine::{render_skin, CompiledSkin, CompanionMood, PixelStage, RenderState};
+use crate::skin_engine::{render_skin, CompiledSkin, CompanionMood, EquippedSlots, PixelStage, RenderState};
 use crate::skins::{load_all_skins, validate_skin_json, SkinRecord, SKIN_PROMPT};
 use crate::storage::{self, AchievementsData, AppSettings};
 use crate::sys_monitor::{self, SysMetricsPayload};
@@ -169,6 +169,7 @@ pub enum SettingsTab {
     Remote,
     Stats,
     Achievements,
+    Wardrobe,
     Updates,
 }
 
@@ -190,6 +191,7 @@ impl SettingsTab {
             "remote" => Self::Remote,
             "stats" => Self::Stats,
             "achievements" => Self::Achievements,
+            "wardrobe" => Self::Wardrobe,
             "updates" => Self::Updates,
             _ => Self::Skins,
         }
@@ -312,6 +314,10 @@ struct SettingsWindow {
     skins: Vec<SkinRecord>,
     skin_thumbs: HashMap<String, TextureHandle>,
     acc_thumbs: HashMap<String, TextureHandle>,
+    expanded_branch: Option<&'static str>,
+    wardrobe_compiled: Option<(String, CompiledSkin)>,
+    wardrobe_tex: Option<TextureHandle>,
+    wardrobe_stage: PixelStage,
     studio_json: String,
     studio_mood: CompanionMood,
     studio_compiled: Option<CompiledSkin>,
@@ -744,6 +750,10 @@ pub fn open_or_focus(
             skins,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
+            expanded_branch: None,
+            wardrobe_compiled: None,
+            wardrobe_tex: None,
+            wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
             studio_mood: CompanionMood::Neutral,
             studio_compiled,
@@ -760,7 +770,12 @@ pub fn open_or_focus(
             },
             last_metrics,
             recording_hotkey: RecordingHotkey::None,
-            update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
+            update_status: Arc::new(Mutex::new(UpdateUiStatus {
+                checking: false,
+                installing: false,
+                info: updater::cached_release_info(),
+                error: None,
+            })),
             toast: None,
             dirty: true,
         });
@@ -1889,7 +1904,7 @@ impl SettingsWindow {
         let compiled = CompiledSkin::compile(skin);
         let mut stage = PixelStage::new();
         let mut st = RenderState::default();
-        st.equipped_accessory = Some(acc_id.to_string());
+        st.equipped = EquippedSlots::single_item(acc_id);
         st.mood = CompanionMood::Happy;
         render_skin(&mut stage, &compiled, &st);
         let mut rgba = stage.to_rgba_scaled(62, 56);
@@ -2010,9 +2025,70 @@ impl SettingsWindow {
         ));
     }
 
+    fn update_wardrobe_preview(&mut self) {
+        let active_id = self.settings.active_skin_id.clone();
+        let needs_recompile = self
+            .wardrobe_compiled
+            .as_ref()
+            .map(|(id, _)| id != &active_id)
+            .unwrap_or(true);
+        if needs_recompile {
+            let skin = self
+                .skins
+                .iter()
+                .find(|s| s.id == active_id)
+                .or_else(|| self.skins.first())
+                .map(|r| r.skin.clone())
+                .unwrap_or_else(|| crate::skins::load_single_skin("clawd"));
+            self.wardrobe_compiled = Some((active_id, CompiledSkin::compile(skin)));
+        }
+        let Some((_, ref comp)) = self.wardrobe_compiled else {
+            return;
+        };
+        let t = self.start_time.elapsed().as_secs_f32();
+        let now_ms = (t * 1000.0) as u64;
+        let mut st = RenderState::default();
+        st.mood = CompanionMood::Happy;
+        st.vfx_time = t;
+        st.bob_y = ((t * 2.6).sin() * 2.0).round();
+        st.equipped = EquippedSlots::from_map(&self.achievements.equipped);
+        st.is_anniversary = achievements::is_anniversary_today(
+            &self.achievements,
+            &crate::daily_stats::local_date_key(),
+        );
+        let aura_is = |id: &str| st.equipped.aura.as_deref() == Some(id);
+        st.typing_intensity = if aura_is("aura_fire") { 0.8 } else { 0.0 };
+        st.audio_bands = if aura_is("aura_notes") { [0.25, 0.55, 0.4, 0.6, 0.3] } else { [0.0; 5] };
+        st.is_watching_task = false;
+        st.moon_phase = achievements::current_moon_phase();
+        st.activity = "idle".to_string();
+        let blink_mod = now_ms % 3600;
+        st.blink_stage = if (3380..3435).contains(&blink_mod) || (3505..3560).contains(&blink_mod) {
+            1
+        } else if (3435..3505).contains(&blink_mod) {
+            2
+        } else {
+            0
+        };
+        render_skin(&mut self.wardrobe_stage, comp, &st);
+        let rgba = self.wardrobe_stage.to_rgba_scaled(210, 184);
+        let img = ColorImage::from_rgba_unmultiplied([210, 184], &rgba);
+        self.wardrobe_tex = Some(self.ctx.load_texture(
+            "wardrobe_preview",
+            img,
+            TextureOptions::NEAREST,
+        ));
+    }
+
     fn needs_timer_frame(&mut self) -> bool {
+        let update_busy = self
+            .update_status
+            .lock()
+            .map(|g| g.checking || g.installing)
+            .unwrap_or(false);
         self.search.expire()
-            || matches!(self.tab, SettingsTab::Skins | SettingsTab::Studio)
+            || update_busy
+            || matches!(self.tab, SettingsTab::Skins | SettingsTab::Studio | SettingsTab::Wardrobe)
             || (matches!(self.tab, SettingsTab::Reminders | SettingsTab::Quick | SettingsTab::Memory)
                 && self.personal.refresh())
             || self.dirty
@@ -2025,6 +2101,8 @@ impl SettingsWindow {
         }
         if self.tab == SettingsTab::Studio {
             self.update_studio_preview();
+        } else if self.tab == SettingsTab::Wardrobe {
+            self.update_wardrobe_preview();
         }
 
         let dark = self.tab == SettingsTab::Quick || self.is_dark();
@@ -2243,7 +2321,10 @@ impl SettingsWindow {
                             ui.set_width(content_w);
                             ui.set_max_width(content_w);
                             match self.tab {
-                                SettingsTab::Skins | SettingsTab::Studio | SettingsTab::Achievements => self.ui_skins_tab(ui, pal, lang),
+                                SettingsTab::Skins
+                                | SettingsTab::Studio
+                                | SettingsTab::Achievements
+                                | SettingsTab::Wardrobe => self.ui_skins_tab(ui, pal, lang),
                                 SettingsTab::General => self.ui_general_tab(ui, pal, lang),
                                 SettingsTab::Smart => self.ui_smart_tab(ui, pal, lang),
                                 SettingsTab::Finder => {
@@ -2323,6 +2404,7 @@ impl SettingsWindow {
             for (tab, key) in [
                 (SettingsTab::Skins, K::Gallery),
                 (SettingsTab::Achievements, K::Accessories),
+                (SettingsTab::Wardrobe, K::Wardrobe),
                 (SettingsTab::Studio, K::Create),
             ] {
                 if personal::chip(ui, pal, key.text(lang), self.tab == tab).clicked() {
@@ -2333,6 +2415,7 @@ impl SettingsWindow {
         ui.add_space(14.);
         match self.tab {
             SettingsTab::Achievements => return self.ui_achievements_tab(ui, pal, lang),
+            SettingsTab::Wardrobe => return self.ui_wardrobe_tab(ui, pal, lang),
             SettingsTab::Studio => return self.ui_studio_tab(ui, pal, lang),
             _ => {}
         }
@@ -3527,6 +3610,27 @@ impl SettingsWindow {
                     0.05,
                     op_pct,
                 );
+                let delay_lbl = if self.settings.radial_hover_delay_ms == 0 {
+                    i18n::tr(lang, "Сразу", "Instant").to_string()
+                } else if lang == Lang::En {
+                    format!("{} ms", self.settings.radial_hover_delay_ms)
+                } else {
+                    format!("{} мс", self.settings.radial_hover_delay_ms)
+                };
+                self.search.anchor(ui, K::HoverDelay);
+                let mut delay_f = self.settings.radial_hover_delay_ms as f64;
+                if tg_slider_row_f64(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Задержка всплывающего меню", "Hover menu delay"),
+                    &mut delay_f,
+                    0.0..=1500.0,
+                    50.0,
+                    delay_lbl,
+                ) {
+                    self.settings.radial_hover_delay_ms = (delay_f.round() as u32).min(1500);
+                    changed = true;
+                }
 
                 self.search.anchor(ui, K::Eyes);
                 changed |= tg_switch_row(
@@ -4440,92 +4544,198 @@ impl SettingsWindow {
         if changed { self.commit_settings(); }
     }
 
+    fn commit_achievements(&mut self) {
+        achievements::sync_legacy_fields(&mut self.achievements);
+        let _ = storage::save_achievements(&self.achievements);
+        self.bus
+            .send(AppEvent::AchievementsUpdated(self.achievements.clone()));
+        self.dirty = true;
+    }
+
     // ========================================================================
-    // Accessories and achievements
+    // Achievements (rank header, 10 expandable branches, 12 secret cards)
     // ========================================================================
     fn ui_achievements_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
-        let mut equip_action: Option<Option<String>> = None;
+        let mut equip_item_id: Option<String> = None;
+        let mut unequip_slot_act: Option<EquipSlot> = None;
+        let mut open_wardrobe = false;
+        let mut enable_dock = false;
 
-        let has_equipped = self.achievements.equipped_accessory.is_some();
-        let mut unequip_all = false;
+        let pts = achievements::total_points(&self.achievements);
+        let rank = achievements::friendship_rank(&self.achievements);
+        let next_rank = rank.next();
+
+        // --- 1. Friendship Rank Banner ---
         tg_card(
             ui,
             pal,
-            K::Achievements.text(lang),
+            i18n::tr(lang, "Ранг дружбы", "Friendship Rank"),
             "",
             |ui| {
                 if tg_capsule_btn(
                     ui,
                     pal,
-                    i18n::tr(lang, "Без аксессуара", "No accessory"),
+                    i18n::tr(lang, "Гардероб →", "Wardrobe →"),
                     BtnKind::Secondary,
-                    has_equipped,
+                    true,
                 )
                 .clicked()
                 {
-                    unequip_all = true;
+                    open_wardrobe = true;
                 }
             },
+            |ui| {
+                let rank_col = match rank {
+                    achievements::FriendshipRank::Legend => Color32::from_rgb(251, 191, 36),
+                    achievements::FriendshipRank::BestFriend => Color32::from_rgb(192, 132, 252),
+                    achievements::FriendshipRank::Friend => pal.primary,
+                    achievements::FriendshipRank::Buddy => pal.success,
+                    _ => pal.ink,
+                };
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(rank.title(lang.as_str()))
+                            .size(18.0)
+                            .strong()
+                            .color(rank_col),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let pts_txt = if lang == Lang::En {
+                            format!("{pts} / {} pts", achievements::MAX_RANK_POINTS)
+                        } else {
+                            format!("{pts} / {} очк.", achievements::MAX_RANK_POINTS)
+                        };
+                        ui.label(RichText::new(pts_txt).size(13.0).strong().color(pal.ink_secondary));
+                    });
+                });
+                ui.add_space(6.0);
+
+                let (frac, next_line) = if let Some(nr) = next_rank {
+                    let cur_floor = rank.min_points();
+                    let span = (nr.min_points() - cur_floor).max(1) as f32;
+                    let f = ((pts.saturating_sub(cur_floor)) as f32 / span).clamp(0.0, 1.0);
+                    let rem = nr.min_points().saturating_sub(pts);
+                    let lbl = match lang {
+                        Lang::Ru => format!(
+                            "До ранга «{}» ещё {rem} очк. — откроет: {}",
+                            nr.title("ru"),
+                            nr.unlocks_desc("ru")
+                        ),
+                        Lang::En => format!(
+                            "{rem} pts to \"{}\" — unlocks: {}",
+                            nr.title("en"),
+                            nr.unlocks_desc("en")
+                        ),
+                    };
+                    (f, lbl)
+                } else {
+                    (
+                        1.0,
+                        match lang {
+                            Lang::Ru => format!("Максимальный ранг! Открыто: {}", rank.unlocks_desc("ru")),
+                            Lang::En => format!("Max rank reached! Unlocked: {}", rank.unlocks_desc("en")),
+                        },
+                    )
+                };
+
+                let (bar_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 8.0), Sense::hover());
+                ui.painter().rect_filled(
+                    bar_r,
+                    CornerRadius::same(4),
+                    Color32::from_rgba_unmultiplied(148, 163, 184, 56),
+                );
+                if frac > 0.0 {
+                    let fill_r = Rect::from_min_size(bar_r.min, Vec2::new((bar_r.width() * frac).max(8.0), 8.0));
+                    ui.painter().rect_filled(
+                        fill_r,
+                        CornerRadius::same(4),
+                        if next_rank.is_none() { Color32::from_rgb(251, 191, 36) } else { pal.primary },
+                    );
+                }
+                ui.add_space(6.0);
+                ui.add(
+                    egui::Label::new(RichText::new(next_line).size(12.0).color(pal.ink_secondary)).wrap(),
+                );
+                if rank != achievements::FriendshipRank::None && next_rank.is_some() {
+                    ui.add_space(2.0);
+                    let unlocked_now = match lang {
+                        Lang::Ru => format!("Уже открыто: {}", rank.unlocks_desc("ru")),
+                        Lang::En => format!("Unlocked: {}", rank.unlocks_desc("en")),
+                    };
+                    ui.add(
+                        egui::Label::new(RichText::new(unlocked_now).size(11.5).color(pal.ink_muted)).wrap(),
+                    );
+                }
+            },
+        );
+        ui.add_space(12.0);
+
+        // --- 2. 10 Achievement Branches ---
+        let unlocked_tiers: u32 = BRANCHES
+            .iter()
+            .map(|b| achievements::branch_level(&self.achievements, b.id) as u32)
+            .sum();
+        let branches_sub = if lang == Lang::En {
+            format!("{unlocked_tiers} / 48 tiers — click a card to expand all levels")
+        } else {
+            format!("{unlocked_tiers} / 48 уровней — нажми на карточку, чтобы раскрыть все ступени")
+        };
+
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Ветки достижений", "Achievement Branches"),
+            &branches_sub,
+            |_| {},
             |ui| {
                 let gap = 12.0;
                 let card_w = ((ui.available_width() - gap) * 0.5).max(180.0);
                 let inner_w = (card_w - 24.0).max(120.0);
                 let title_w = (inner_w - 62.0 - 10.0).max(80.0);
 
-                for (row_idx, pair) in ACHIEVEMENTS.chunks(2).enumerate() {
+                for (row_idx, pair) in BRANCHES.chunks(2).enumerate() {
                     if row_idx > 0 {
                         ui.add_space(gap);
                     }
-                    let row_has_unlocked = pair
-                        .iter()
-                        .any(|d| self.achievements.unlocked.iter().any(|u| u == d.id));
-                    let row_min_h = if row_has_unlocked { 194.0 } else { 142.0 };
+                    let mut toggle_expand: Option<&'static str> = None;
                     ui.horizontal_top(|ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         for (col_idx, def) in pair.iter().enumerate() {
                             if col_idx > 0 {
                                 ui.add_space(gap);
                             }
-                            let unlocked = self.achievements.unlocked.iter().any(|u| u == def.id);
-                            let equipped =
-                                self.achievements.equipped_accessory.as_deref() == Some(def.accessory);
-                            let tex = self.ensure_acc_thumb(def.accessory, unlocked);
-                            let cur = def.current(&self.achievements.stats).min(def.target);
-                            let frac = (cur as f32 / def.target.max(1) as f32).clamp(0.0, 1.0);
+                            let lvl = achievements::branch_level(&self.achievements, def.id);
+                            let maxed = lvl >= def.max_level();
+                            let next_tier = def.next_tier(lvl);
+                            let preview_tier = next_tier.unwrap_or_else(|| def.tiers.last().unwrap());
+                            let preview_item = achievements::item_by_id(preview_tier.reward);
+                            let tex = self.ensure_acc_thumb(preview_tier.reward, maxed);
+                            let is_expanded = self.expanded_branch == Some(def.id);
 
-                            let fill = if equipped {
-                                pal.accent_soft
-                            } else {
-                                pal.field_bg
-                            };
-                            let border = if equipped {
+                            let border = if is_expanded {
                                 Stroke::new(1.5, pal.primary)
-                            } else if unlocked {
+                            } else if lvl > 0 {
                                 Stroke::new(1.5, pal.primary.gamma_multiply(0.45))
                             } else {
                                 Stroke::new(1.5, pal.border)
                             };
 
-                            egui::Frame::NONE
-                                .fill(fill)
+                            let frame_resp = egui::Frame::NONE
+                                .fill(if is_expanded { pal.accent_soft } else { pal.field_bg })
                                 .stroke(border)
                                 .corner_radius(CornerRadius::same(12))
                                 .inner_margin(Margin::same(12))
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.x = 8.0;
                                     ui.set_width(inner_w);
-                                    ui.set_min_height(row_min_h);
+                                    ui.set_min_height(132.0);
                                     ui.vertical(|ui| {
                                         ui.horizontal(|ui| {
-                                            // Rounded dark preview box
-                                            let (pr, _) = ui.allocate_exact_size(
-                                                Vec2::new(62.0, 56.0),
-                                                Sense::hover(),
-                                            );
+                                            let (pr, _) = ui.allocate_exact_size(Vec2::new(62.0, 56.0), Sense::hover());
                                             ui.painter().rect_filled(
                                                 pr,
                                                 CornerRadius::same(10),
-                                                Color32::from_rgba_unmultiplied(15, 23, 42, 130),
+                                                Color32::from_rgba_unmultiplied(15, 23, 42, 145),
                                             );
                                             ui.painter().image(
                                                 tex.id(),
@@ -4538,131 +4748,408 @@ impl SettingsWindow {
                                                 Vec2::new(title_w, 56.0),
                                                 Layout::top_down(Align::LEFT),
                                                 |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
+                                                    ui.horizontal(|ui| {
+                                                        ui.label(
                                                             RichText::new(def.title(lang.as_str()))
                                                                 .size(13.5)
                                                                 .strong()
                                                                 .color(pal.ink),
-                                                        )
-                                                        .wrap(),
-                                                    );
+                                                        );
+                                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                            let tier_txt = achievements::Tier::from_level(lvl)
+                                                                .map(|t| t.label(lang.as_str()))
+                                                                .unwrap_or("—");
+                                                            let tier_col = achievements::Tier::from_level(lvl)
+                                                                .map(|t| {
+                                                                    let [r, g, b] = t.color_rgb();
+                                                                    Color32::from_rgb(r, g, b)
+                                                                })
+                                                                .unwrap_or(pal.ink_muted);
+                                                            ui.label(RichText::new(tier_txt).size(11.0).strong().color(tier_col));
+                                                        });
+                                                    });
+                                                    let prize_name = preview_item
+                                                        .map(|i| i.name(lang.as_str()))
+                                                        .unwrap_or(preview_tier.reward);
+                                                    let prize_lbl = if maxed {
+                                                        format!("★ {prize_name}")
+                                                    } else if lang == Lang::En {
+                                                        format!("Next: {prize_name}")
+                                                    } else {
+                                                        format!("Приз: {prize_name}")
+                                                    };
                                                     ui.add(
                                                         egui::Label::new(
-                                                            RichText::new(
-                                                                def.accessory_name(lang.as_str()),
-                                                            )
-                                                            .size(12.0)
-                                                            .color(pal.primary),
+                                                            RichText::new(prize_lbl).size(11.5).color(pal.primary),
                                                         )
                                                         .wrap(),
                                                     );
                                                 },
                                             );
                                         });
+                                        ui.add_space(8.0);
+
+                                        // 5-segment (or 3-segment for Night Owl) progress bar
+                                        let segs = def.tiers.len();
+                                        let seg_gap = 4.0;
+                                        let seg_w = ((inner_w - seg_gap * (segs.saturating_sub(1) as f32)) / segs as f32).max(12.0);
+                                        let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 7.0), Sense::hover());
+                                        for (si, td) in def.tiers.iter().enumerate() {
+                                            let sx = bar_rect.min.x + si as f32 * (seg_w + seg_gap);
+                                            let sr = Rect::from_min_size(Pos2::new(sx, bar_rect.min.y), Vec2::new(seg_w, 7.0));
+                                            ui.painter().rect_filled(
+                                                sr,
+                                                CornerRadius::same(3),
+                                                Color32::from_rgba_unmultiplied(148, 163, 184, 52),
+                                            );
+                                            let [r, g, b] = td.tier.color_rgb();
+                                            let col = Color32::from_rgb(r, g, b);
+                                            if lvl >= td.tier.level() {
+                                                ui.painter().rect_filled(sr, CornerRadius::same(3), col);
+                                            } else if lvl + 1 == td.tier.level() {
+                                                let cur = def.metric_for_tier(&self.achievements.stats, td.tier);
+                                                let f = (cur as f32 / td.target.max(1) as f32).clamp(0.0, 1.0);
+                                                if f > 0.01 {
+                                                    let fr = Rect::from_min_size(sr.min, Vec2::new((sr.width() * f).max(4.0), 7.0));
+                                                    ui.painter().rect_filled(fr, CornerRadius::same(3), col.gamma_multiply(0.85));
+                                                }
+                                            }
+                                        }
                                         ui.add_space(6.0);
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(inner_w, 34.0),
-                                            Layout::top_down(Align::LEFT),
-                                            |ui| {
-                                                ui.set_min_height(34.0);
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        RichText::new(def.desc(lang.as_str()))
-                                                            .size(12.0)
-                                                            .color(pal.ink_secondary),
+
+                                        // Progress & remaining row
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(def.format_progress(&self.achievements.stats, lvl, lang.as_str()))
+                                                    .size(11.5)
+                                                    .color(pal.ink_secondary),
+                                            );
+                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                let rem_txt = def
+                                                    .format_remaining(&self.achievements.stats, lvl, lang.as_str())
+                                                    .unwrap_or_else(|| {
+                                                        i18n::tr(lang, "Максимум ✓", "Maxed ✓").to_string()
+                                                    });
+                                                ui.label(
+                                                    RichText::new(rem_txt)
+                                                        .size(11.0)
+                                                        .color(if maxed { pal.success } else { pal.ink_muted }),
+                                                );
+                                            });
+                                        });
+
+                                        // Astronaut hint when taskbar dock is disabled
+                                        if def.id == "astronaut" && !self.settings.dock_to_taskbar {
+                                            ui.add_space(4.0);
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.label(
+                                                    RichText::new(i18n::tr(
+                                                        lang,
+                                                        "Полёт работает с прилипанием к панели задач.",
+                                                        "Throws require taskbar docking.",
+                                                    ))
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(251, 191, 36)),
+                                                );
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            RichText::new(i18n::tr(lang, "Включить", "Enable"))
+                                                                .size(11.0)
+                                                                .color(pal.primary),
+                                                        )
+                                                        .frame(false),
                                                     )
-                                                    .wrap(),
+                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                    .clicked()
+                                                {
+                                                    enable_dock = true;
+                                                }
+                                            });
+                                        }
+                                    });
+                                });
+                            let click = ui
+                                .interact(
+                                    frame_resp.response.rect,
+                                    ui.id().with(("branch_card", def.id)),
+                                    Sense::click(),
+                                )
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            if click.clicked() && !enable_dock {
+                                toggle_expand = Some(def.id);
+                            }
+                        }
+                    });
+
+                    if let Some(tid) = toggle_expand {
+                        self.expanded_branch = if self.expanded_branch == Some(tid) { None } else { Some(tid) };
+                    }
+
+                    // Expanded tier breakdown right below the row
+                    if let Some(exp_def) = pair.iter().find(|b| Some(b.id) == self.expanded_branch) {
+                        ui.add_space(8.0);
+                        let lvl = achievements::branch_level(&self.achievements, exp_def.id);
+                        egui::Frame::NONE
+                            .fill(pal.surface_sunken)
+                            .stroke(Stroke::new(1.0, pal.primary.gamma_multiply(0.5)))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(exp_def.title(lang.as_str()))
+                                            .size(13.5)
+                                            .strong()
+                                            .color(pal.ink),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("— {}", exp_def.desc(lang.as_str())))
+                                            .size(12.0)
+                                            .color(pal.ink_secondary),
+                                    );
+                                });
+                                ui.add_space(8.0);
+                                for td in exp_def.tiers {
+                                    let done = lvl >= td.tier.level();
+                                    let item = achievements::item_by_id(td.reward);
+                                    let equipped = item
+                                        .map(|it| achievements::equipped_in(&self.achievements, it.slot) == Some(it.id))
+                                        .unwrap_or(false);
+                                    let [r, g, b] = td.tier.color_rgb();
+                                    let tcol = Color32::from_rgb(r, g, b);
+                                    ui.horizontal(|ui| {
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(76.0, 22.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(td.tier.label(lang.as_str()))
+                                                        .size(12.0)
+                                                        .strong()
+                                                        .color(if done { tcol } else { pal.ink_muted }),
                                                 );
                                             },
                                         );
-                                        ui.add_space(6.0);
-
-                                        // Progress text + pill bar
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                RichText::new(def.format_progress(
-                                                    &self.achievements.stats,
-                                                    lang.as_str(),
-                                                ))
-                                                .size(11.5)
-                                                .color(pal.ink_secondary),
-                                            );
-                                            ui.with_layout(
-                                                Layout::right_to_left(Align::Center),
-                                                |ui| {
-                                                    ui.label(
-                                                        RichText::new(if unlocked {
-                                                            if equipped {
-                                                                i18n::tr(lang, "Надето", "Equipped")
-                                                            } else {
-                                                                "✓"
-                                                            }
-                                                        } else {
-                                                            i18n::tr(lang, "Закрыто", "Locked")
-                                                        })
-                                                        .size(11.5)
-                                                        .color(if unlocked {
-                                                            pal.success
-                                                        } else {
-                                                            pal.ink_muted
-                                                        }),
-                                                    );
-                                                },
-                                            );
-                                        });
-                                        let (bar_r, _) = ui.allocate_exact_size(
-                                            Vec2::new(inner_w, 6.0),
-                                            Sense::hover(),
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(92.0, 22.0),
+                                            Layout::left_to_right(Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(achievements::BranchDef::format_value(
+                                                        td.target,
+                                                        td.unit,
+                                                        lang.as_str(),
+                                                    ))
+                                                    .size(12.0)
+                                                    .color(pal.ink_secondary),
+                                                );
+                                            },
                                         );
-                                        ui.painter().rect_filled(
-                                            bar_r,
-                                            CornerRadius::same(3),
-                                            Color32::from_rgba_unmultiplied(148, 163, 184, 56),
+                                        let slot_lbl = item.map(|i| i.slot.label(lang.as_str())).unwrap_or("");
+                                        let name_lbl = item.map(|i| i.name(lang.as_str())).unwrap_or(td.reward);
+                                        ui.label(
+                                            RichText::new(format!("{name_lbl} ({slot_lbl})"))
+                                                .size(12.0)
+                                                .color(if done { pal.ink } else { pal.ink_muted }),
                                         );
-                                        if frac > 0.0 {
-                                            let fill_r = Rect::from_min_size(
-                                                bar_r.min,
-                                                Vec2::new((bar_r.width() * frac).max(6.0), 6.0),
-                                            );
-                                            ui.painter().rect_filled(
-                                                fill_r,
-                                                CornerRadius::same(3),
-                                                if unlocked {
-                                                    Color32::from_rgb(74, 222, 128)
-                                                } else {
-                                                    pal.primary
-                                                },
-                                            );
-                                        }
-
-                                        if unlocked {
-                                            ui.add_space(10.0);
-                                            let lbl = if equipped {
-                                                i18n::tr(lang, "Снять аксессуар", "Remove accessory")
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if done {
+                                                if let Some(it) = item {
+                                                    let btn_lbl = if equipped {
+                                                        i18n::tr(lang, "Снять", "Unequip")
+                                                    } else {
+                                                        i18n::tr(lang, "Надеть", "Equip")
+                                                    };
+                                                    if tg_capsule_btn(
+                                                        ui,
+                                                        pal,
+                                                        btn_lbl,
+                                                        if equipped { BtnKind::Secondary } else { BtnKind::Primary },
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        if equipped {
+                                                            unequip_slot_act = Some(it.slot);
+                                                        } else {
+                                                            equip_item_id = Some(it.id.to_string());
+                                                        }
+                                                    }
+                                                }
                                             } else {
-                                                i18n::tr(lang, "Надеть", "Equip")
-                                            };
-                                            if tg_capsule_btn(
-                                                ui,
-                                                pal,
-                                                lbl,
-                                                if equipped {
-                                                    BtnKind::Secondary
+                                                let pts_lbl = if lang == Lang::En {
+                                                    format!("+{} pts", td.tier.points())
                                                 } else {
-                                                    BtnKind::Primary
-                                                },
-                                                true,
-                                            )
-                                            .clicked()
-                                            {
-                                                equip_action = Some(if equipped {
-                                                    None
-                                                } else {
-                                                    Some(def.accessory.to_string())
-                                                });
+                                                    format!("+{} очк.", td.tier.points())
+                                                };
+                                                ui.label(RichText::new(pts_lbl).size(11.0).color(pal.ink_muted));
                                             }
+                                        });
+                                    });
+                                    ui.add_space(4.0);
+                                }
+                            });
+                    }
+                }
+            },
+        );
+        ui.add_space(12.0);
+
+        // --- 3. 12 Secret Achievements ---
+        let unlocked_secrets = SECRETS
+            .iter()
+            .filter(|s| achievements::has_secret(&self.achievements, s.id))
+            .count();
+        let sec_sub = format!("{unlocked_secrets} / {}", SECRETS.len());
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Секретные достижения", "Secret Achievements"),
+            &sec_sub,
+            |_| {},
+            |ui| {
+                let gap = 10.0;
+                let card_w = ((ui.available_width() - gap) * 0.5).max(180.0);
+                let inner_w = (card_w - 20.0).max(120.0);
+                let text_w = (inner_w - 52.0 - 10.0).max(80.0);
+
+                for (r_idx, pair) in SECRETS.chunks(2).enumerate() {
+                    if r_idx > 0 {
+                        ui.add_space(gap);
+                    }
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 0.0;
+                        for (c_idx, sec) in pair.iter().enumerate() {
+                            if c_idx > 0 {
+                                ui.add_space(gap);
+                            }
+                            let unlocked = achievements::has_secret(&self.achievements, sec.id);
+                            let item = achievements::item_by_id(sec.reward);
+                            let equipped = item
+                                .map(|it| achievements::equipped_in(&self.achievements, it.slot) == Some(it.id))
+                                .unwrap_or(false);
+                            let tex_opt = if unlocked {
+                                Some(self.ensure_acc_thumb(sec.reward, true))
+                            } else {
+                                None
+                            };
+
+                            egui::Frame::NONE
+                                .fill(if equipped { pal.accent_soft } else { pal.field_bg })
+                                .stroke(Stroke::new(
+                                    1.2,
+                                    if equipped {
+                                        pal.primary
+                                    } else if unlocked {
+                                        pal.primary.gamma_multiply(0.45)
+                                    } else {
+                                        pal.border
+                                    },
+                                ))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width(inner_w);
+                                    ui.set_min_height(72.0);
+                                    ui.horizontal(|ui| {
+                                        let (pr, _) = ui.allocate_exact_size(Vec2::new(52.0, 48.0), Sense::hover());
+                                        ui.painter().rect_filled(
+                                            pr,
+                                            CornerRadius::same(10),
+                                            Color32::from_rgba_unmultiplied(15, 23, 42, 150),
+                                        );
+                                        if let Some(tex) = tex_opt {
+                                            ui.painter().image(
+                                                tex.id(),
+                                                pr,
+                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            ui.painter().text(
+                                                pr.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                "???",
+                                                egui::FontId::proportional(14.0),
+                                                pal.ink_muted,
+                                            );
                                         }
+                                        ui.add_space(4.0);
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(text_w, 64.0),
+                                            Layout::top_down(Align::LEFT),
+                                            |ui| {
+                                                if unlocked {
+                                                    ui.label(
+                                                        RichText::new(sec.title(lang.as_str()))
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(pal.ink),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(sec.desc(lang.as_str()))
+                                                                .size(11.0)
+                                                                .color(pal.ink_secondary),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                    if let Some(it) = item {
+                                                        ui.add_space(2.0);
+                                                        ui.horizontal(|ui| {
+                                                            ui.label(
+                                                                RichText::new(it.name(lang.as_str()))
+                                                                    .size(11.0)
+                                                                    .color(pal.primary),
+                                                            );
+                                                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                                                let lbl = if equipped {
+                                                                    i18n::tr(lang, "Снять", "Remove")
+                                                                } else {
+                                                                    i18n::tr(lang, "Надеть", "Equip")
+                                                                };
+                                                                if ui
+                                                                    .add(
+                                                                        egui::Button::new(
+                                                                            RichText::new(lbl)
+                                                                                .size(11.0)
+                                                                                .color(if equipped { pal.ink_secondary } else { pal.primary }),
+                                                                        )
+                                                                        .frame(false),
+                                                                    )
+                                                                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                                                    .clicked()
+                                                                {
+                                                                    if equipped {
+                                                                        unequip_slot_act = Some(it.slot);
+                                                                    } else {
+                                                                        equip_item_id = Some(it.id.to_string());
+                                                                    }
+                                                                }
+                                                            });
+                                                        });
+                                                    }
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new("???")
+                                                            .size(13.0)
+                                                            .strong()
+                                                            .color(pal.ink_muted),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!("«{}»", sec.hint(lang.as_str())))
+                                                                .size(11.5)
+                                                                .italics()
+                                                                .color(pal.ink_secondary),
+                                                        )
+                                                        .wrap(),
+                                                    );
+                                                }
+                                            },
+                                        );
                                     });
                                 });
                         }
@@ -4671,16 +5158,218 @@ impl SettingsWindow {
             },
         );
 
-        if unequip_all {
-            equip_action = Some(None);
+        if enable_dock {
+            self.settings.dock_to_taskbar = true;
+            self.commit_settings();
         }
-        if let Some(next_acc) = equip_action {
-            self.achievements.equipped_accessory = next_acc;
-            let _ = storage::save_achievements(&self.achievements);
-            self.bus
-                .send(AppEvent::AchievementsUpdated(self.achievements.clone()));
+        if let Some(slot) = unequip_slot_act {
+            achievements::unequip_slot(&mut self.achievements, slot);
+            self.commit_achievements();
         }
+        if let Some(id) = equip_item_id {
+            let _ = achievements::equip_item(&mut self.achievements, &id);
+            self.commit_achievements();
+        }
+        if open_wardrobe {
+            self.navigate(SettingsTab::Wardrobe, None);
+        }
+    }
 
+    // ========================================================================
+    // Wardrobe (live pet preview on left + 6 equipment slots on right)
+    // ========================================================================
+    fn ui_wardrobe_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        let mut do_unequip_all = false;
+        let mut do_random = false;
+        let mut equip_action: Option<(EquipSlot, Option<String>)> = None;
+
+        let any_equipped = !self.achievements.equipped.is_empty();
+        let total_unlocked = achievements::ITEMS
+            .iter()
+            .filter(|it| achievements::is_item_unlocked(&self.achievements, it.id))
+            .count();
+        let sub = if lang == Lang::En {
+            format!("Unlocked {total_unlocked} / {} items", achievements::ITEMS.len())
+        } else {
+            format!("Открыто вещей: {total_unlocked} / {}", achievements::ITEMS.len())
+        };
+
+        tg_card(
+            ui,
+            pal,
+            K::Wardrobe.text(lang),
+            &sub,
+            |ui| {
+                ui.horizontal(|ui| {
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Случайный образ", "Random outfit"),
+                        BtnKind::Secondary,
+                        total_unlocked > 0,
+                    )
+                    .clicked()
+                    {
+                        do_random = true;
+                    }
+                    ui.add_space(6.0);
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Снять всё", "Unequip all"),
+                        BtnKind::Secondary,
+                        any_equipped,
+                    )
+                    .clicked()
+                    {
+                        do_unequip_all = true;
+                    }
+                });
+            },
+            |ui| {
+                let total_w = ui.available_width();
+                let left_w = 226.0_f32.min(total_w * 0.36);
+                let right_w = (total_w - left_w - 16.0).max(200.0);
+
+                ui.horizontal_top(|ui| {
+                    // Left column: live pet preview + active slot summary
+                    ui.vertical(|ui| {
+                        ui.set_width(left_w);
+                        let (pr, _) = ui.allocate_exact_size(Vec2::new(left_w, 196.0), Sense::hover());
+                        ui.painter().rect_filled(
+                            pr,
+                            CornerRadius::same(14),
+                            Color32::from_rgba_unmultiplied(15, 23, 42, 180),
+                        );
+                        ui.painter().rect_stroke(
+                            pr,
+                            CornerRadius::same(14),
+                            Stroke::new(1.0, pal.border),
+                            StrokeKind::Inside,
+                        );
+                        if let Some(ref tex) = self.wardrobe_tex {
+                            let img_r = Rect::from_center_size(pr.center(), Vec2::new(210.0_f32.min(left_w - 8.0), 184.0));
+                            ui.painter().image(
+                                tex.id(),
+                                img_r,
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        ui.add_space(10.0);
+                        egui::Frame::NONE
+                            .fill(pal.field_bg)
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(10))
+                            .show(ui, |ui| {
+                                ui.set_width(left_w - 20.0);
+                                for &slot in &EquipSlot::ALL {
+                                    let eq_name = achievements::equipped_in(&self.achievements, slot)
+                                        .and_then(achievements::item_by_id)
+                                        .map(|i| i.name(lang.as_str()));
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(format!("{}:", slot.label(lang.as_str())))
+                                                .size(11.5)
+                                                .color(pal.ink_muted),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new(
+                                                    eq_name.unwrap_or_else(|| i18n::tr(lang, "Пусто", "Empty")),
+                                                )
+                                                .size(11.5)
+                                                .color(if eq_name.is_some() { pal.ink } else { pal.ink_muted }),
+                                            );
+                                        });
+                                    });
+                                }
+                            });
+                    });
+
+                    ui.add_space(16.0);
+
+                    // Right column: 6 slots with "Empty" + all unlocked items
+                    ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        for (s_idx, &slot) in EquipSlot::ALL.iter().enumerate() {
+                            if s_idx > 0 {
+                                ui.add_space(10.0);
+                            }
+                            let current = achievements::equipped_in(&self.achievements, slot).map(str::to_string);
+                            let unlocked = achievements::unlocked_items_for_slot(&self.achievements, slot);
+
+                            egui::Frame::NONE
+                                .fill(pal.field_bg)
+                                .stroke(Stroke::new(1.0, pal.border))
+                                .corner_radius(CornerRadius::same(12))
+                                .inner_margin(Margin::same(10))
+                                .show(ui, |ui| {
+                                    ui.set_width((right_w - 20.0).max(160.0));
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(slot.label(lang.as_str()))
+                                                .size(13.0)
+                                                .strong()
+                                                .color(pal.ink),
+                                        );
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            let cnt_lbl = if unlocked.is_empty() {
+                                                i18n::tr(lang, "Пока закрыто", "None unlocked").to_string()
+                                            } else {
+                                                format!("{}", unlocked.len())
+                                            };
+                                            ui.label(RichText::new(cnt_lbl).size(11.5).color(pal.ink_muted));
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        let is_empty = current.is_none();
+                                        if personal::chip(
+                                            ui,
+                                            pal,
+                                            i18n::tr(lang, "Пусто", "Empty"),
+                                            is_empty,
+                                        )
+                                        .clicked()
+                                            && !is_empty
+                                        {
+                                            equip_action = Some((slot, None));
+                                        }
+                                        for it in unlocked {
+                                            let active = current.as_deref() == Some(it.id);
+                                            if personal::chip(ui, pal, it.name(lang.as_str()), active).clicked() {
+                                                equip_action = Some((
+                                                    slot,
+                                                    if active { None } else { Some(it.id.to_string()) },
+                                                ));
+                                            }
+                                        }
+                                    });
+                                });
+                        }
+                    });
+                });
+            },
+        );
+
+        if do_unequip_all {
+            achievements::unequip_all(&mut self.achievements);
+            self.commit_achievements();
+        } else if do_random {
+            let seed = i18n::rand_u64();
+            let _ = achievements::randomize_outfit(&mut self.achievements, seed);
+            self.commit_achievements();
+        } else if let Some((slot, next_id)) = equip_action {
+            match next_id {
+                Some(id) => {
+                    let _ = achievements::equip_item(&mut self.achievements, &id);
+                }
+                None => achievements::unequip_slot(&mut self.achievements, slot),
+            }
+            self.commit_achievements();
+        }
     }
 
     fn ui_smart_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
@@ -4875,9 +5564,9 @@ impl SettingsWindow {
                         ui.add(
                             egui::Label::new(
                                 RichText::new(format!(
-                                    "{} v{}",
+                                    "{}: {}",
                                     i18n::tr(lang, "Доступна новая версия", "New version available"),
-                                    info.latest_version
+                                    info.title
                                 ))
                                 .color(pal.accent)
                                 .strong(),
@@ -4900,6 +5589,28 @@ impl SettingsWindow {
                 }
             },
         );
+
+        if let Some(ref info) = status.info {
+            let notes = info.notes.trim();
+            if !notes.is_empty() {
+                ui.add_space(12.0);
+                let header = if info.title.is_empty() {
+                    format!("v{}", info.latest_version)
+                } else {
+                    info.title.clone()
+                };
+                tg_card(
+                    ui,
+                    pal,
+                    &header,
+                    i18n::tr(lang, "Описание релиза с GitHub", "GitHub Release Notes"),
+                    |_| {},
+                    |ui| {
+                        render_release_notes_markdown(ui, pal, notes);
+                    },
+                );
+            }
+        }
 
         if changed {
             self.commit_settings();
@@ -5952,6 +6663,168 @@ fn read_clipboard_text_simple() -> Option<String> {
     }
 }
 
+fn markdown_inline_job(text: &str, pal: Palette, size: f32, default_color: Color32) -> egui::text::LayoutJob {
+    use egui::{FontId, TextFormat};
+    let mut job = egui::text::LayoutJob::default();
+    let normal_fmt = TextFormat {
+        font_id: FontId::proportional(size),
+        color: default_color,
+        ..Default::default()
+    };
+    let bold_fmt = TextFormat {
+        font_id: FontId::proportional(size),
+        color: pal.ink,
+        ..Default::default()
+    };
+    let code_fmt = TextFormat {
+        font_id: FontId::monospace((size - 0.5).max(10.5)),
+        color: pal.accent,
+        background: pal.field_bg,
+        ..Default::default()
+    };
+    let link_fmt = TextFormat {
+        font_id: FontId::proportional(size),
+        color: pal.primary,
+        underline: Stroke::new(1.0, pal.primary),
+        ..Default::default()
+    };
+
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+    let flush_plain = |job: &mut egui::text::LayoutJob, s: &str| {
+        if !s.is_empty() {
+            job.append(s, 0.0, normal_fmt.clone());
+        }
+    };
+
+    while i < bytes.len() {
+        // Bold: **text**
+        if bytes[i..].starts_with(b"**") {
+            if let Some(rel_end) = text[i + 2..].find("**") {
+                flush_plain(&mut job, &text[plain_start..i]);
+                let inner = &text[i + 2..i + 2 + rel_end];
+                if !inner.is_empty() {
+                    job.append(inner, 0.0, bold_fmt.clone());
+                }
+                i = i + 2 + rel_end + 2;
+                plain_start = i;
+                continue;
+            }
+        }
+        // Inline code: `code`
+        if bytes[i] == b'`' {
+            if let Some(rel_end) = text[i + 1..].find('`') {
+                flush_plain(&mut job, &text[plain_start..i]);
+                let inner = &text[i + 1..i + 1 + rel_end];
+                if !inner.is_empty() {
+                    job.append(&format!(" {inner} "), 0.0, code_fmt.clone());
+                }
+                i = i + 1 + rel_end + 1;
+                plain_start = i;
+                continue;
+            }
+        }
+        // Markdown link: [label](url)
+        if bytes[i] == b'[' {
+            if let Some(mid) = text[i + 1..].find("](") {
+                let after_mid = i + 1 + mid + 2;
+                if let Some(end) = text[after_mid..].find(')') {
+                    flush_plain(&mut job, &text[plain_start..i]);
+                    let label = &text[i + 1..i + 1 + mid];
+                    if !label.is_empty() {
+                        job.append(label, 0.0, link_fmt.clone());
+                    }
+                    i = after_mid + end + 1;
+                    plain_start = i;
+                    continue;
+                }
+            }
+        }
+        // Advance one UTF-8 char
+        let ch_len = text[i..].chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+        i += ch_len;
+    }
+    flush_plain(&mut job, &text[plain_start..]);
+    job
+}
+
+fn render_release_notes_markdown(ui: &mut egui::Ui, pal: Palette, notes: &str) {
+    let mut prev_blank = true;
+    for raw_line in notes.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            if !prev_blank {
+                ui.add_space(6.0);
+                prev_blank = true;
+            }
+            continue;
+        }
+        prev_blank = false;
+
+        // Horizontal rule
+        if trimmed == "---" || trimmed == "***" || trimmed == "___" {
+            ui.add_space(6.0);
+            let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+            ui.painter().rect_filled(sep_r, 0.0, pal.border);
+            ui.add_space(6.0);
+            continue;
+        }
+
+        // Headings (# / ## / ###)
+        if let Some(h) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    RichText::new(h.trim())
+                        .size(14.0)
+                        .strong()
+                        .color(pal.ink),
+                )
+                .wrap(),
+            );
+            ui.add_space(3.0);
+            continue;
+        }
+
+        // Blockquote (> ...)
+        if let Some(q) = trimmed.strip_prefix("> ") {
+            let job = markdown_inline_job(q.trim(), pal, 12.0, pal.ink_muted);
+            egui::Frame::NONE
+                .fill(pal.surface_sunken)
+                .corner_radius(CornerRadius::same(8))
+                .inner_margin(Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.set_width((ui.available_width() - 4.0).max(120.0));
+                    ui.add(egui::Label::new(job).wrap());
+                });
+            ui.add_space(4.0);
+            continue;
+        }
+
+        // Bullet list (- ... / * ...)
+        if let Some(item) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+            let job = markdown_inline_job(item.trim(), pal, 12.5, pal.ink_secondary);
+            ui.horizontal_top(|ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("•").size(12.5).color(pal.accent));
+                ui.add(egui::Label::new(job).wrap());
+            });
+            ui.add_space(3.0);
+            continue;
+        }
+
+        // Regular paragraph line
+        let job = markdown_inline_job(trimmed, pal, 12.5, pal.ink_secondary);
+        ui.add(egui::Label::new(job).wrap());
+        ui.add_space(2.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5999,12 +6872,12 @@ mod tests {
         let skins = load_all_skins();
         let studio_compiled = skins.first().map(|r| CompiledSkin::compile(r.skin.clone()));
         let mut achievements = AchievementsData::default();
-        if let Some(first) = ACHIEVEMENTS.first() {
-            achievements.unlocked.push(first.id.to_string());
-            achievements.equipped_accessory = Some(first.accessory.to_string());
+        if let Some(first) = BRANCHES.first() {
+            achievements.levels.insert(first.id.to_string(), 1);
+            achievements::equip_item(&mut achievements, first.tiers[0].reward);
         }
-        if let Some(second) = ACHIEVEMENTS.get(1) {
-            achievements.unlocked.push(second.id.to_string());
+        if let Some(second) = BRANCHES.get(1) {
+            achievements.levels.insert(second.id.to_string(), 1);
         }
 
         let mut win = SettingsWindow {
@@ -6041,6 +6914,10 @@ mod tests {
             skins,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
+            expanded_branch: None,
+            wardrobe_compiled: None,
+            wardrobe_tex: None,
+            wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
             studio_mood: CompanionMood::Neutral,
             studio_compiled,
@@ -6053,7 +6930,22 @@ mod tests {
             local_drives: vec!["C:".to_string(), "D:".to_string()],
             last_metrics: None,
             recording_hotkey: RecordingHotkey::None,
-            update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
+            update_status: Arc::new(Mutex::new(UpdateUiStatus {
+                checking: false,
+                installing: false,
+                info: Some(UpdateInfo {
+                    current_version: env!("CARGO_PKG_VERSION").to_string(),
+                    latest_version: "2.4.0".to_string(),
+                    title: "Pixel Pal v2.4.0 — Смауг".to_string(),
+                    has_update: true,
+                    download_url: Some("https://github.com/vaban-ru/pixel-pal/releases/download/v2.4.0/pixel-pal.exe".to_string()),
+                    #[cfg(target_os = "macos")]
+                    digest: None,
+                    release_url: "https://github.com/vaban-ru/pixel-pal/releases/tag/v2.4.0".to_string(),
+                    notes: "## Что нового\n\n- **Многоуровневые ачивки** — 10 веток (48 уровней) и 12 секретных достижений.\n- **Гардероб на 6 слотов** — вещи надеваются вместе и работают с любым скином (`attach`).\n- **11 реактивных аур** — реагируют на музыку, печать, ИИ, уборку и показывают реальную фазу луны.\n\n> Подсказка: задержка меню при наведении настраивается в разделе «Внешний вид и поведение».\n\n---\n[Privacy policy](https://github.com/vaban-ru/pixel-pal/blob/main/PRIVACY.md)".to_string(),
+                }),
+                error: None,
+            })),
             toast: None,
             dirty: true,
         };
@@ -6075,6 +6967,7 @@ mod tests {
             ("quick", SettingsTab::Quick),
             ("08_stats", SettingsTab::Stats),
             ("09_achievements", SettingsTab::Achievements),
+            ("09b_wardrobe", SettingsTab::Wardrobe),
             ("10_updates", SettingsTab::Updates),
         ];
 

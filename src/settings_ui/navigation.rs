@@ -15,13 +15,13 @@ const GROUPS: &[(K, &[Page])] = &[
                 tab: SettingsTab::Skins,
                 icon: NavIcon::Skins,
                 key: K::Skins,
-                targets: &[K::Achievements, K::Studio],
+                targets: &[K::Achievements, K::Wardrobe, K::Studio],
             },
             Page {
                 tab: SettingsTab::System,
                 icon: NavIcon::System,
                 key: K::System,
-                targets: &[K::Size, K::Opacity, K::Eyes, K::Dock, K::Hide, K::Center],
+                targets: &[K::Size, K::Opacity, K::HoverDelay, K::Eyes, K::Dock, K::Hide, K::Center],
             },
             Page {
                 tab: SettingsTab::Memory,
@@ -230,6 +230,7 @@ fn results(query: &str) -> Vec<(SettingsTab, K)> {
                     let tab = match key {
                         K::Studio => SettingsTab::Studio,
                         K::Achievements => SettingsTab::Achievements,
+                        K::Wardrobe => SettingsTab::Wardrobe,
                         _ => page.tab,
                     };
                     hits.push((tab, key));
@@ -389,7 +390,7 @@ impl SettingsWindow {
                     .any(|p| p.key == key);
                 self.navigate(
                     tab,
-                    (!page && !matches!(key, K::Achievements | K::Studio)).then_some(key),
+                    (!page && !matches!(key, K::Achievements | K::Wardrobe | K::Studio)).then_some(key),
                 );
             }
             return;
@@ -413,7 +414,7 @@ impl SettingsWindow {
                             || (page.tab == SettingsTab::Skins
                                 && matches!(
                                     self.tab,
-                                    SettingsTab::Studio | SettingsTab::Achievements
+                                    SettingsTab::Studio | SettingsTab::Achievements | SettingsTab::Wardrobe
                                 ));
                         let icon = if active && self.tab == SettingsTab::Achievements {
                             NavIcon::Achievements

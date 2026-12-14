@@ -605,7 +605,7 @@ pub static DEFAULT_ACTIVITY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> 
                     ("r", "propRed"),
                     ("c", "propCyan"),
                 ],
-                [19, 19],
+                [19, 16],
                 &[(
                     "on",
                     pad_rows(
@@ -643,7 +643,7 @@ pub static DEFAULT_ACTIVITY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> 
                     ("w", "propWhite"),
                     ("g", "propGoldHi"),
                 ],
-                [22, 23],
+                [22, 18],
                 &[(
                     "on",
                     pad_rows(
@@ -714,7 +714,7 @@ pub static DEFAULT_ACTIVITY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> 
                     ("r", "propRed"),
                     ("y", "propGold"),
                 ],
-                [23, 25],
+                [23, 20],
                 &[(
                     "on",
                     pad_rows(

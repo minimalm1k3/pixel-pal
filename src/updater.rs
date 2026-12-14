@@ -6,6 +6,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::{LazyLock, Mutex};
 
 use crate::events::EventBus;
 #[cfg(windows)]
@@ -14,10 +15,17 @@ use crate::events::AppEvent;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RELEASES_LATEST_API: &str = "https://api.github.com/repos/vaban-ru/pixel-pal/releases/latest";
 
+static LAST_RELEASE_INFO: LazyLock<Mutex<Option<UpdateInfo>>> = LazyLock::new(|| Mutex::new(None));
+
+pub fn cached_release_info() -> Option<UpdateInfo> {
+    LAST_RELEASE_INFO.lock().ok().and_then(|g| g.clone())
+}
+
 #[derive(Clone, Debug)]
 pub struct UpdateInfo {
     pub current_version: String,
     pub latest_version: String,
+    pub title: String,
     pub has_update: bool,
     pub download_url: Option<String>,
     #[cfg(target_os = "macos")]
@@ -37,6 +45,8 @@ struct GhAsset {
 #[derive(Deserialize)]
 struct GhRelease {
     tag_name: String,
+    #[serde(default)]
+    name: String,
     html_url: String,
     #[serde(default)]
     body: String,
@@ -88,6 +98,11 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
 
     let current_version = env!("CARGO_PKG_VERSION").to_string();
     let latest_version = release.tag_name.trim_start_matches('v').to_string();
+    let title = if release.name.trim().is_empty() {
+        format!("Pixel Pal v{latest_version}")
+    } else {
+        release.name.trim().to_string()
+    };
     let has_update = parse_semver(&latest_version) > parse_semver(&current_version);
 
     let asset = release
@@ -98,16 +113,21 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
     let digest = asset.as_ref().and_then(|a| a.digest.clone());
     let download_url = asset.map(|a| a.browser_download_url);
 
-    Ok(UpdateInfo {
+    let info = UpdateInfo {
         current_version,
         latest_version,
+        title,
         has_update,
         download_url,
         #[cfg(target_os = "macos")]
         digest,
         release_url: release.html_url,
         notes: release.body,
-    })
+    };
+    if let Ok(mut g) = LAST_RELEASE_INFO.lock() {
+        *g = Some(info.clone());
+    }
+    Ok(info)
 }
 
 #[cfg(windows)]

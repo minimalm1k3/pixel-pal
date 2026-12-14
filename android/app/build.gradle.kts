@@ -12,8 +12,8 @@ android {
         applicationId = "ru.vaban.pixelpal"
         minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "2.3.1"
+        versionCode = 6
+        versionName = "2.4.0"
 
         vectorDrawables {
             useSupportLibrary = true

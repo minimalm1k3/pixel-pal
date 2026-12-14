@@ -31,6 +31,7 @@ On Windows, settings, custom characters, achievements, activity statistics, remi
 - **Notifications, media and active windows:** read on your computer so the character can react to them.
 - **Clipboard:** used for the clipboard history and helper. The history is kept in memory and disappears when the app closes.
 - **Screenshots:** go to your clipboard or to a file you choose.
+- **Achievements & wardrobe:** progress counters (active days, time in apps/music/AI editors, breaks, cleanups, background tasks, best typing speed, throws, screenshots, first/last active dates, unlocked tiers, secrets and equipped wardrobe items) stay strictly local in `achievements.json`. Visual effects such as the moon phase are calculated locally with no internet requests.
 
 ## Questions
 
@@ -69,6 +70,7 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 - **Уведомления, медиа и активные окна:** читаются на вашем компьютере, чтобы персонаж на них реагировал.
 - **Буфер обмена:** используется для истории и подсказок. История хранится в оперативной памяти и пропадает при закрытии приложения.
 - **Скриншоты:** попадают в буфер обмена или в выбранный вами файл.
+- **Достижения и гардероб:** счётчики прогресса (дни вместе, время в программах/музыке/ИИ-редакторах, перерывы, уборки, фоновые задачи, лучшая скорость печати, броски, скриншоты, даты первой и последней активности, открытые уровни, секретные ачивки и надетые вещи) хранятся только локально в `achievements.json`. Визуальные эффекты, включая фазу луны, вычисляются локально без обращения в интернет.
 
 ## Вопросы
 

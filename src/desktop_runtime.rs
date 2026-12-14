@@ -72,8 +72,10 @@ pub fn spawn_activity_monitor(bus: EventBus) {
 impl CompanionState {
     pub fn frame_interval(&self, finder_fast: bool, radial_progress: f32) -> u32 {
         let glow_anim = self.file_drag_over || (self.drop_glow > 0.001 && self.drop_glow < 0.999);
+        let radial_pending = self.hovered_pet && !self.is_radial_active() && self.hover_pet_since.is_some();
         let radial_anim = (self.is_radial_active() && radial_progress < 0.999)
-            || (!self.is_radial_active() && radial_progress > 0.001);
+            || (!self.is_radial_active() && radial_progress > 0.001)
+            || radial_pending;
         let desired_ms = if self.flying {
             10
         } else if finder_fast || self.dragging || self.gravity_dropping || glow_anim || radial_anim
@@ -85,6 +87,7 @@ impl CompanionState {
         } else if self.talk_until.is_some()
             || self.beat_bounce > 0.1
             || self.break_escalated
+            || self.active_trick.is_some()
             || self.idle_scene != skin_engine::IdleSceneKind::None
         {
             33

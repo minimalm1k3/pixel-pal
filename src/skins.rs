@@ -77,6 +77,19 @@ pub struct SkinLayout {
     pub mouth_offset: Option<[i32; 2]>,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SkinAttach {
+    #[serde(default)]
+    pub head: Option<[i32; 2]>,
+    #[serde(default)]
+    pub neck: Option<[i32; 2]>,
+    #[serde(default)]
+    pub hand: Option<[i32; 2]>,
+    #[serde(default)]
+    pub back: Option<[i32; 2]>,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SkinJson {
     #[serde(default)]
@@ -103,6 +116,8 @@ pub struct SkinJson {
     pub accessory: Option<String>,
     #[serde(default)]
     pub layout: Option<SkinLayout>,
+    #[serde(default)]
+    pub attach: Option<SkinAttach>,
 }
 
 #[derive(Clone)]
@@ -413,6 +428,41 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
         }
     }
 
+    if let Some(attach_val) = obj.get("attach") {
+        if !attach_val.is_null() {
+            match attach_val.as_object() {
+                None => errors.push("Поле \"attach\" должно быть объектом { head, neck, hand, back }.".to_string()),
+                Some(aobj) => {
+                    for (k, v) in aobj {
+                        if !matches!(k.as_str(), "head" | "neck" | "hand" | "back") {
+                            warnings.push(format!("Поле \"attach.{k}\" неизвестно (поддерживаются head, neck, hand, back)."));
+                            continue;
+                        }
+                        if v.is_null() {
+                            continue;
+                        }
+                        let valid_pair = v.as_array().and_then(|arr| {
+                            if arr.len() == 2 {
+                                Some((arr[0].as_i64()?, arr[1].as_i64()?))
+                            } else {
+                                None
+                            }
+                        });
+                        match valid_pair {
+                            Some((x, y)) if (-90..=90).contains(&x) && (-90..=90).contains(&y) => {}
+                            Some((x, y)) => errors.push(format!(
+                                "Поле \"attach.{k}\": координаты [{x}, {y}] выходят за допустимый диапазон [-90, 90]."
+                            )),
+                            None => errors.push(format!(
+                                "Поле \"attach.{k}\" должно быть массивом из двух целых чисел [x, y]."
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     let skin = if errors.is_empty() {
         serde_json::from_value::<SkinJson>(patched_val.clone()).ok()
     } else {
@@ -460,6 +510,8 @@ Read my message and any attached images, then return ONE valid JSON file that dr
   - open-eye frames: { "pupil": "auto", "box": [x0, y0, x1, y1] }, where "box" is the area the pupil CENTER may move in, in "eyeL" sprite pixels. Keep it small enough that the "L" pupil stays inside the eye (and below the eyelid for "half", "angry", "sad").
   - frames without a pupil ("shut", "happy", "heart", "star", "glitch"): { "pupil": null }.
 - Mouth: "mouth" sprite with frames: "neutral" (required), "happy", "grin", "frown", "flat", "small", "o", "talkA", "talkB".
+- Optional "attach" object to fine-tune accessory slot anchors (relative to head center `(0, 0)`, coordinates in `[-90, 90]`):
+  `"attach": { "head": [0, -36], "neck": [0, 24], "hand": [52, 22], "back": [0, 4] }` (any field may be omitted; Pixel Pal computes defaults from the silhouette automatically).
 - If you draw "headphones", also add top-level "headphones": "headphones", otherwise they are never shown.
 - Name the main body color "body" and its highlight "hi" in "colors": Pixel Pal tints the paws on the keyboard and other props with them.
 - Palette "colors": up to 14 colors in "#RRGGBB". Every character except "." in any sprite MUST exist in that sprite's "keys" and map to "colors".
@@ -502,6 +554,30 @@ mod tests {
             assert!(res.valid, "{id}: {:?}", res.errors);
             assert_eq!(res.skin.expect("valid skin must parse").id, id);
         }
+    }
+
+    #[test]
+    fn attach_block_validates_correctly() {
+        let clawd = BUILTIN_SKIN_SOURCES[0].1;
+        let mut v: serde_json::Value = serde_json::from_str(clawd).unwrap();
+        v.as_object_mut().unwrap().insert(
+            "attach".into(),
+            serde_json::json!({ "head": [0, -38], "neck": [0, 26], "hand": [54, 24], "back": [0, 6] }),
+        );
+        let ok = validate_skin_json(&v.to_string());
+        assert!(ok.valid, "{:?}", ok.errors);
+        let attach = ok.skin.unwrap().attach.unwrap();
+        assert_eq!(attach.head, Some([0, -38]));
+        assert_eq!(attach.neck, Some([0, 26]));
+        assert_eq!(attach.hand, Some([54, 24]));
+        assert_eq!(attach.back, Some([0, 6]));
+
+        v.as_object_mut().unwrap().insert(
+            "attach".into(),
+            serde_json::json!({ "head": [200, 0] }),
+        );
+        let bad = validate_skin_json(&v.to_string());
+        assert!(!bad.valid);
     }
 
     #[test]

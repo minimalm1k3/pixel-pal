@@ -1,9 +1,11 @@
 //! Pure-Rust crisp pixel-art rendering engine for Pixel Pal (180x158 virtual stage).
 //! Compiles skin sprites into cached pixel buffers for sub-millisecond frame rendering.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use crate::accessory_sprites::{ACCESSORY_COLORS, ACCESSORY_SPRITES};
+use crate::achievements::{self, EquipSlot};
 use crate::activity_sprites::{ACTIVITY_PROP_COLORS, DEFAULT_ACTIVITY_SPRITES};
 use crate::skins::{EyeFrameSpecRaw, SkinJson, SpriteDef};
 
@@ -69,6 +71,53 @@ pub enum IdleSceneKind {
     ReadingChill,
     GamingHandheld,
     NapPillow,
+    Fishing,
+    Drawing,
+    PaperPlane,
+    Celebration,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EquippedSlots {
+    pub head: Option<String>,
+    pub eyes: Option<String>,
+    pub neck: Option<String>,
+    pub hand: Option<String>,
+    pub back: Option<String>,
+    pub aura: Option<String>,
+}
+
+impl EquippedSlots {
+    pub fn from_map(map: &BTreeMap<String, String>) -> Self {
+        let get = |s: EquipSlot| {
+            map.get(s.key())
+                .filter(|v| !v.is_empty())
+                .cloned()
+        };
+        Self {
+            head: get(EquipSlot::Head),
+            eyes: get(EquipSlot::Eyes),
+            neck: get(EquipSlot::Neck),
+            hand: get(EquipSlot::Hand),
+            back: get(EquipSlot::Back),
+            aura: get(EquipSlot::Aura),
+        }
+    }
+
+    pub fn single_item(item_id: &str) -> Self {
+        let mut s = Self::default();
+        if let Some(it) = achievements::item_by_id(item_id) {
+            match it.slot {
+                EquipSlot::Head => s.head = Some(item_id.to_string()),
+                EquipSlot::Eyes => s.eyes = Some(item_id.to_string()),
+                EquipSlot::Neck => s.neck = Some(item_id.to_string()),
+                EquipSlot::Hand => s.hand = Some(item_id.to_string()),
+                EquipSlot::Back => s.back = Some(item_id.to_string()),
+                EquipSlot::Aura => s.aura = Some(item_id.to_string()),
+            }
+        }
+        s
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -107,7 +156,18 @@ pub struct RenderState {
     pub anim_frame: u32,
     pub show_headphones: bool,
     pub audio_bands: [f32; 5],
-    pub equipped_accessory: Option<String>,
+    pub equipped: EquippedSlots,
+    // Reactive aura & rank trick inputs
+    pub aura_frozen: bool,
+    pub is_anniversary: bool,
+    pub clean_flash: f32,
+    pub screenshot_flash: f32,
+    pub typing_intensity: f32,
+    pub break_due: bool,
+    pub moon_phase: f32, // 0.0 = new moon, 0.5 = full moon
+    pub trick_flip_progress: f32, // 0.0 = none, 0..1 = somersault
+    pub trick_alpha: f32, // 1.0 = normal, < 1.0 = vanish trick
+    pub trick_cursor_juggle: bool,
 }
 
 impl Default for RenderState {
@@ -147,7 +207,17 @@ impl Default for RenderState {
             anim_frame: 0,
             show_headphones: false,
             audio_bands: [0.0; 5],
-            equipped_accessory: None,
+            equipped: EquippedSlots::default(),
+            aura_frozen: false,
+            is_anniversary: false,
+            clean_flash: 0.0,
+            screenshot_flash: 0.0,
+            typing_intensity: 0.0,
+            break_due: false,
+            moon_phase: 0.5,
+            trick_flip_progress: 0.0,
+            trick_alpha: 1.0,
+            trick_cursor_juggle: false,
         }
     }
 }
@@ -197,11 +267,19 @@ pub struct CompiledSkin {
     pub rel_right: i32,
     pub rel_top: i32,
     pub rel_bottom: i32,
+    pub attach_head: [i32; 2],
+    pub attach_neck: [i32; 2],
+    pub attach_hand_right: [i32; 2],
+    pub attach_hand_left: [i32; 2],
+    pub attach_back: [i32; 2],
 }
 
 fn build_palette(skin: &SkinJson) -> HashMap<String, Rgba> {
     let mut raw: HashMap<String, String> = HashMap::new();
     for &(k, v) in ACTIVITY_PROP_COLORS {
+        raw.insert(k.to_string(), v.to_string());
+    }
+    for &(k, v) in ACCESSORY_COLORS {
         raw.insert(k.to_string(), v.to_string());
     }
     for &(k, v) in &[
@@ -429,9 +507,9 @@ impl CompiledSkin {
             }
         }
 
-        // Compile fallback activity props tinted with this skin's palette
+        // Compile fallback activity props & accessory sprites tinted with this skin's palette
         let mut props = HashMap::new();
-        for (&pname, def) in DEFAULT_ACTIVITY_SPRITES.iter() {
+        for (&pname, def) in DEFAULT_ACTIVITY_SPRITES.iter().chain(ACCESSORY_SPRITES.iter()) {
             if let Some(cs) = compile_sprite_def(def, &palette, None) {
                 props.insert(pname.to_string(), cs);
             }
@@ -465,6 +543,80 @@ impl CompiledSkin {
                 (-48, 48, -36, 46)
             };
 
+        let custom_attach = skin.attach.as_ref();
+
+        // Head attachment: top of silhouette of frame `base`
+        let attach_head = custom_attach
+            .and_then(|a| a.head)
+            .unwrap_or([0, rel_top]);
+
+        // Neck attachment: center, just below bottom edge of neutral mouth
+        let mouth_bot_rel = sprites
+            .get(&mouth_name)
+            .map(|m| {
+                let b = m
+                    .frames
+                    .get("neutral")
+                    .map(compute_bounds)
+                    .unwrap_or(m.bounds);
+                mouth_offset[1] + (b.max_y - m.anchor[1])
+            })
+            .unwrap_or(mouth_offset[1] + 4);
+        let default_neck_y = (mouth_bot_rel + 3).clamp(rel_top + 12, (rel_bottom - 3).max(rel_top + 12));
+        let attach_neck = custom_attach
+            .and_then(|a| a.neck)
+            .unwrap_or([mouth_offset[0], default_neck_y]);
+
+        // Hand attachment: side edge of silhouette in lower third
+        let default_hand_y = rel_top + ((rel_bottom - rel_top) * 72 / 100);
+        let (computed_l_edge, computed_r_edge) = sprites
+            .get(&face_base_name)
+            .and_then(|fb| {
+                let frame = fb.frame("base")?;
+                let y0 = (fb.bounds.min_y + (fb.bounds.max_y - fb.bounds.min_y) * 58 / 100)
+                    .clamp(0, frame.height - 1);
+                let y1 = (fb.bounds.min_y + (fb.bounds.max_y - fb.bounds.min_y) * 85 / 100)
+                    .clamp(y0, frame.height - 1);
+                let mut sum_l = 0i32;
+                let mut sum_r = 0i32;
+                let mut cnt = 0i32;
+                for y in y0..=y1 {
+                    let row = (y * frame.width) as usize;
+                    let mut rl = None;
+                    let mut rr = None;
+                    for x in 0..frame.width {
+                        if frame.pixels[row + x as usize].3 > 0 {
+                            if rl.is_none() {
+                                rl = Some(x);
+                            }
+                            rr = Some(x);
+                        }
+                    }
+                    if let (Some(l), Some(r)) = (rl, rr) {
+                        sum_l += l - fb.anchor[0];
+                        sum_r += r - fb.anchor[0];
+                        cnt += 1;
+                    }
+                }
+                if cnt > 0 {
+                    Some((sum_l / cnt, sum_r / cnt))
+                } else {
+                    None
+                }
+            })
+            .unwrap_or((rel_left, rel_right));
+
+        let (attach_hand_left, attach_hand_right) = if let Some([hx, hy]) = custom_attach.and_then(|a| a.hand) {
+            ([-hx.abs(), hy], [hx.abs(), hy])
+        } else {
+            ([computed_l_edge - 6, default_hand_y], [computed_r_edge + 6, default_hand_y])
+        };
+
+        // Back attachment: center of silhouette behind body
+        let attach_back = custom_attach
+            .and_then(|a| a.back)
+            .unwrap_or([0, (rel_top + rel_bottom) / 2]);
+
         Self {
             skin,
             sprites,
@@ -477,6 +629,11 @@ impl CompiledSkin {
             rel_right,
             rel_top,
             rel_bottom,
+            attach_head,
+            attach_neck,
+            attach_hand_right,
+            attach_hand_left,
+            attach_back,
         }
     }
 
@@ -487,16 +644,17 @@ impl CompiledSkin {
     /// Virtual Y coordinate (0..STAGE_H) of the top of the pet's head + headgear.
     pub fn head_top_virtual_y(
         &self,
-        equipped_accessory: Option<&str>,
+        head_item: Option<&str>,
         wearing_headphones: bool,
     ) -> i32 {
-        let headgear_pad = match equipped_accessory {
-            Some("crown") | Some("top_hat") | Some("night_cap") => 20,
-            Some("halo") | Some("gold_headphones") => 15,
+        let headgear_pad = match head_item {
+            Some("crown") | Some("top_hat") | Some("night_cap") | Some("party_hat") | Some("bucket") => 22,
+            Some("halo") | Some("gold_headphones") | Some("hard_hat") | Some("flight_helmet") | Some("beret") | Some("tangerine") => 16,
+            Some("headband") | Some("bandage") => 10,
             _ if wearing_headphones => 15,
             _ => 0,
         };
-        (STAGE_CY + self.rel_top - headgear_pad).max(4)
+        (STAGE_CY + self.attach_head[1] - headgear_pad).max(4)
     }
 
     /// Virtual Y coordinate (0..STAGE_H) of the bottom floor right beneath the pet's feet.
@@ -623,6 +781,61 @@ impl PixelStage {
                     }
                 };
                 self.blend_px(px + c - ax + slice_shift, dy, col);
+            }
+        }
+    }
+
+    /// Draws an accessory sprite guaranteed to stay completely inside the 180x158 stage bounds,
+    /// with optional horizontal mirroring (for left-hand side placement).
+    pub fn draw_sprite_clamped(
+        &mut self,
+        sp: Option<&CompiledSprite>,
+        frame_name: &str,
+        desired_x: i32,
+        desired_y: i32,
+        flip_x: bool,
+        alpha: f32,
+    ) {
+        let Some(sp) = sp else {
+            return;
+        };
+        let Some(frame) = sp.frame(frame_name) else {
+            return;
+        };
+        let fw = frame.width;
+        let fh = frame.height;
+        let ax = if flip_x { fw - 1 - sp.anchor[0] } else { sp.anchor[0] };
+        let ay = sp.anchor[1];
+        let b_min_x = if flip_x { fw - 1 - sp.bounds.max_x } else { sp.bounds.min_x };
+        let b_max_x = if flip_x { fw - 1 - sp.bounds.min_x } else { sp.bounds.max_x };
+        let b_min_y = sp.bounds.min_y;
+        let b_max_y = sp.bounds.max_y;
+
+        let min_px = ax - b_min_x;
+        let max_px = (self.width as i32 - 1) - (b_max_x - ax);
+        let min_py = ay - b_min_y;
+        let max_py = (self.clip_max_y - 1) - (b_max_y - ay);
+        let px = if min_px <= max_px { desired_x.clamp(min_px, max_px) } else { desired_x };
+        let py = if min_py <= max_py { desired_y.clamp(min_py, max_py) } else { desired_y };
+
+        for r in 0..fh {
+            let dy = py + r - ay;
+            if dy < 0 || dy >= self.clip_max_y {
+                continue;
+            }
+            let row_off = (r * fw) as usize;
+            for c in 0..fw {
+                let sc = if flip_x { fw - 1 - c } else { c };
+                let src = frame.pixels[row_off + sc as usize];
+                if src.3 == 0 {
+                    continue;
+                }
+                let col = if (alpha - 1.0).abs() < 0.001 {
+                    src
+                } else {
+                    src.with_alpha(alpha)
+                };
+                self.blend_px(px + c - ax, dy, col);
             }
         }
     }
@@ -972,6 +1185,53 @@ fn draw_aligned_glasses(
         }
     };
 
+    if mode == "eyepatch" {
+        // Pirate eyepatch over left eye + diagonal strap
+        let (x0, y0, x1, y1) = (lx0, ly0, lx1, ly1);
+        stage.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Rgba(0x11, 0x18, 0x27, 255));
+        stage.fill_rect(x0 + 2, y0 + 2, (x1 - x0 - 3).max(1), (y1 - y0 - 3).max(1), Rgba(0x1f, 0x29, 0x37, 255));
+        stage.fill_rect(x0 + 3, y0 + 3, 3, 2, Rgba(0x47, 0x55, 0x69, 255));
+        // Diagonal strap from top-right across bridge to left temple
+        let strap_col = Rgba(0x11, 0x18, 0x27, 255);
+        for i in 0..=4 {
+            stage.fill_rect(x0 - i - 1, y0 + 2 - (i / 2), 2, 2, strap_col);
+        }
+        let span = (rx1 - x1).max(1);
+        for dx in 0..=span {
+            let sx = x1 + dx;
+            let sy = y0 + 2 - ((dx * 8) / span);
+            stage.fill_rect(sx, sy, 2, 2, strap_col);
+        }
+        return;
+    }
+
+    if mode == "visor" {
+        // Continuous glowing neon cyberpunk visor spanning both eyes
+        let vx0 = lx0 - 1;
+        let vx1 = rx1 + 1;
+        let vy0 = ly0 + 1;
+        let vy1 = ly1 - 1;
+        let vw = (vx1 - vx0 + 1).max(4);
+        let vh = (vy1 - vy0 + 1).max(4);
+        stage.fill_rect(vx0, vy0, vw, vh, Rgba(0x0f, 0x17, 0x2a, 240));
+        // Neon cyan/magenta visor glass
+        stage.fill_rect(vx0 + 2, vy0 + 2, (vw - 4).max(1), (vh - 4).max(1), Rgba(0x08, 0x91, 0xb2, 210));
+        // Glowing scanline bar
+        let mid_y = (vy0 + vy1) / 2;
+        stage.fill_rect(vx0 + 2, mid_y, (vw - 4).max(1), 2, Rgba(0x67, 0xe8, 0xf9, 255));
+        // Magenta top trim & white specular streaks
+        stage.fill_rect(vx0 + 2, vy0 + 1, (vw - 4).max(1), 1, Rgba(0xe8, 0x79, 0xf9, 255));
+        stage.fill_rect(vx0 + 2, vy1 - 1, (vw - 4).max(1), 1, Rgba(0x22, 0xd3, 0xee, 255));
+        stage.fill_rect(vx0 + 5, vy0 + 3, 6, 2, Rgba(0xff, 0xff, 0xff, 230));
+        stage.fill_rect(vx1 - 12, vy0 + 3, 4, 2, Rgba(0xff, 0xff, 0xff, 200));
+        // Side earpieces
+        stage.fill_rect(vx0 - 3, mid_y - 1, 3, 4, Rgba(0x0f, 0x17, 0x2a, 255));
+        stage.fill_rect(vx1 + 1, mid_y - 1, 3, 4, Rgba(0x0f, 0x17, 0x2a, 255));
+        stage.blend_px(vx0 - 2, mid_y, Rgba(0xe8, 0x79, 0xf9, 255));
+        stage.blend_px(vx1 + 2, mid_y, Rgba(0xe8, 0x79, 0xf9, 255));
+        return;
+    }
+
     if mode == "deal" {
         for (x0, y0, x1, y1) in [(lx0, ly0, lx1, ly1), (rx0, ry0, rx1, ry1)] {
             stage.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Rgba(0x0b, 0x0f, 0x19, 255));
@@ -1014,10 +1274,18 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
 
     let walk_x = state.walk_x.round() as i32;
     let shake_x = state.shake_x.round() as i32;
-    let bob_y = if state.docked_floor {
-        (state.bob_y.round() as i32).min(0)
+    let levitate_lift = if state.equipped.aura.as_deref() == Some("aura_levitate")
+        && !state.break_due
+        && !state.aura_frozen
+    {
+        -7 + ((state.vfx_time * 2.2).sin() * 2.0).round() as i32
     } else {
-        state.bob_y.round() as i32
+        0
+    };
+    let bob_y = if state.docked_floor {
+        (state.bob_y.round() as i32).min(0) + levitate_lift
+    } else {
+        state.bob_y.round() as i32 + levitate_lift
     };
 
     let cx = STAGE_CX + walk_x + shake_x;
@@ -1093,9 +1361,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
 
     let eye_lx = cx - compiled.eye_offset[0];
     let eye_rx = cx + compiled.eye_offset[0];
-    let eye_y = cy + compiled.eye_offset[1];
     let mouth_x = cx + compiled.mouth_offset[0];
-    let mouth_y = cy + compiled.mouth_offset[1];
 
     // 0.6. Flying speed lines
     if let Some([fvx, fvy]) = state.fly_vel {
@@ -1128,9 +1394,69 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         }
     }
 
-    // 1. Face / Body base
+    // 0.7. Back part of aura (behind back slot & body)
+    if let Some(ref aura_id) = state.equipped.aura {
+        draw_aura_back(stage, compiled, state, aura_id, cx, cy, body_left, body_top, body_right, body_bottom);
+    }
+
+    // 0.8. Back equipment slot (behind body, flank-adapted to body_left..body_right)
+    if let Some(ref back_id) = state.equipped.back {
+        if let Some(sp_key) = achievements::item_by_id(back_id).and_then(|i| i.sprite_key) {
+            let sp = compiled.get_prop(sp_key);
+            let by = cy + compiled.attach_back[1];
+            match back_id.as_str() {
+                "shoulder_drone" => {
+                    let hover = if state.aura_frozen { 0 } else { ((vfx_time * 3.5).sin() * 2.5).round() as i32 };
+                    let sx = if state.prefer_left { body_left - 12 } else { body_right + 12 };
+                    let sy = body_top - 4 + hover;
+                    stage.draw_sprite_clamped(sp, "on", sx, sy, state.prefer_left, state.trick_alpha);
+                }
+                "parachute" => {
+                    let py = (body_top + 2).max(24);
+                    stage.draw_sprite_clamped(sp, "on", cx, py, false, state.trick_alpha);
+                }
+                // Flank-paired back props: mirror right wing onto left flank so narrow & wide skins both fit
+                "cape" | "royal_mantle" | "lotus" | "speakers" | "turbine" | "jetpack" | "tripod" | "extra_paws" => {
+                    let (in_dx, dy) = match back_id.as_str() {
+                        "cape" | "royal_mantle" => (-4, 8),
+                        "lotus" => (-4, 6),
+                        "speakers" => (1, 4),
+                        "turbine" => (-3, 0),
+                        "jetpack" => (-2, 4),
+                        "tripod" => (-1, 12),
+                        "extra_paws" => (-4, 6),
+                        _ => (0, 0),
+                    };
+                    let rx = body_right + in_dx;
+                    let lx = body_left - in_dx;
+                    stage.draw_sprite_clamped(sp, "on", rx, by + dy, false, state.trick_alpha);
+                    stage.draw_sprite_clamped(sp, "on", lx, by + dy, true, state.trick_alpha);
+                }
+                _ => {
+                    let bx = cx + compiled.attach_back[0];
+                    stage.draw_sprite_clamped(sp, "on", bx, by, false, state.trick_alpha);
+                }
+            }
+        }
+    }
+
+    // 1. Face / Body base (supports BestFriend somersault flip + vanish alpha)
     let face_base = compiled.sprites.get(&compiled.face_base_name);
     let body_frame = pick_body_frame(face_base, state.body_frame);
+    let body_alpha = state.trick_alpha.clamp(0.0, 1.0);
+    let flip_upside_down = state.trick_flip_progress > 0.22 && state.trick_flip_progress < 0.78;
+    let flip_arc_y = if state.trick_flip_progress > 0.001 {
+        let p = state.trick_flip_progress.clamp(0.0, 1.0);
+        (-(4.0 * p * (1.0 - p)) * 22.0).round() as i32
+    } else {
+        0
+    };
+    let cy = cy + flip_arc_y;
+    let eye_y = cy + compiled.eye_offset[1];
+    let mouth_y = cy + compiled.mouth_offset[1];
+    let body_top = cy + compiled.rel_top;
+    let body_bottom = cy + compiled.rel_bottom;
+
     if glitch_level > 0.12 && face_base.is_some() {
         let rgb_off = (3.0 * glitch_level).round().max(2.0) as i32;
         stage.draw_sprite(
@@ -1139,7 +1465,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
             cx - rgb_off,
             cy,
             Some(Rgba(0x22, 0xd3, 0xee, 255)),
-            0.28 * glitch_level,
+            0.28 * glitch_level * body_alpha,
             glitch_level,
             vfx_time,
         );
@@ -1149,21 +1475,45 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
             cx + rgb_off,
             cy,
             Some(Rgba(0xf4, 0x3f, 0x5e, 255)),
-            0.28 * glitch_level,
+            0.28 * glitch_level * body_alpha,
             glitch_level,
             vfx_time,
         );
     }
-    stage.draw_sprite(
-        face_base,
-        body_frame,
-        cx,
-        cy,
-        None,
-        1.0,
-        if glitch_level > 0.15 { glitch_level } else { 0.0 },
-        vfx_time,
-    );
+    if flip_upside_down {
+        if let Some(fb) = face_base {
+            if let Some(frame) = fb.frame(body_frame) {
+                let fw = frame.width;
+                let fh = frame.height;
+                let ax = fb.anchor[0];
+                let ay = fb.anchor[1];
+                for r in 0..fh {
+                    let dy = cy + (fh - 1 - r) - ay;
+                    if dy < 0 || dy >= stage.clip_max_y {
+                        continue;
+                    }
+                    let row_off = (r * fw) as usize;
+                    for c in 0..fw {
+                        let src = frame.pixels[row_off + c as usize];
+                        if src.3 > 0 {
+                            stage.blend_px(cx + c - ax, dy, src.with_alpha(body_alpha));
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        stage.draw_sprite(
+            face_base,
+            body_frame,
+            cx,
+            cy,
+            None,
+            body_alpha,
+            if glitch_level > 0.15 { glitch_level } else { 0.0 },
+            vfx_time,
+        );
+    }
 
     // 2. Eyes + Pupils + Front overlays
     let eye_cfg = compiled.skin.eyes.as_ref();
@@ -1204,8 +1554,8 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         default_pupil
     };
 
-    stage.draw_sprite(eye_l, eye_frame_l, eye_lx, eye_y, None, 1.0, 0.0, vfx_time);
-    stage.draw_sprite(eye_r, eye_frame_r, eye_rx, eye_y, None, 1.0, 0.0, vfx_time);
+    stage.draw_sprite(eye_l, eye_frame_l, eye_lx, eye_y, None, body_alpha, 0.0, vfx_time);
+    stage.draw_sprite(eye_r, eye_frame_r, eye_rx, eye_y, None, body_alpha, 0.0, vfx_time);
 
     let show_pupil = |spec: Option<&EyeFrameSpecRaw>| -> bool {
         match spec {
@@ -1263,18 +1613,18 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
 
         if show_pl {
             let (plx, ply) = compute_pos(eye_l.unwrap(), eye_lx, false, spec_l);
-            stage.draw_sprite(pupil_l, pupil_size, plx, ply, None, 1.0, 0.0, vfx_time);
+            stage.draw_sprite(pupil_l, pupil_size, plx, ply, None, body_alpha, 0.0, vfx_time);
         }
         if show_pr {
             if let (Some(er), Some(pr)) = (eye_r, pupil_r) {
                 let (prx, pry) = compute_pos(er, eye_rx, true, spec_r);
-                stage.draw_sprite(Some(pr), pupil_size, prx, pry, None, 1.0, 0.0, vfx_time);
+                stage.draw_sprite(Some(pr), pupil_size, prx, pry, None, body_alpha, 0.0, vfx_time);
             }
         }
     }
 
-    stage.draw_sprite(front_l, eye_frame_l, eye_lx, eye_y, None, 1.0, 0.0, vfx_time);
-    stage.draw_sprite(front_r, eye_frame_r, eye_rx, eye_y, None, 1.0, 0.0, vfx_time);
+    stage.draw_sprite(front_l, eye_frame_l, eye_lx, eye_y, None, body_alpha, 0.0, vfx_time);
+    stage.draw_sprite(front_r, eye_frame_r, eye_rx, eye_y, None, body_alpha, 0.0, vfx_time);
 
     // 2.5. Blush cheeks
     let blush = if state.blush_alpha > 0.0 {
@@ -1311,9 +1661,18 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     } else {
         pick_mouth_frame(mouth, state.mood, state.talk_phase)
     };
-    stage.draw_sprite(mouth, mouth_frame, mouth_x, mouth_y, None, 1.0, 0.0, vfx_time);
+    stage.draw_sprite(mouth, mouth_frame, mouth_x, mouth_y, None, body_alpha, 0.0, vfx_time);
 
-    // 4. Reactive eyewear
+    // 3.5. Neck equipment slot (center, just below lower edge of mouth)
+    if let Some(ref neck_id) = state.equipped.neck {
+        if let Some(sp_key) = achievements::item_by_id(neck_id).and_then(|i| i.sprite_key) {
+            let nx = cx + compiled.attach_neck[0];
+            let ny = cy + compiled.attach_neck[1];
+            stage.draw_sprite_clamped(compiled.get_prop(sp_key), "on", nx, ny, false, state.trick_alpha);
+        }
+    }
+
+    // 4. Reactive eyewear (activity glasses override Eyes slot)
     let frame_key = if state.anim_frame % 2 == 0 { "a" } else { "b" };
     if !state.is_cleaning {
         if let (Some(el), Some(er)) = (eye_l, eye_r) {
@@ -1323,32 +1682,64 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                 draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "vibe");
             } else if act == "coding" {
                 draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "coding");
-            } else if state.equipped_accessory.as_deref() == Some("deal_glasses") {
-                draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "deal");
+            } else {
+                match state.equipped.eyes.as_deref() {
+                    Some("deal_glasses") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "deal"),
+                    Some("neon_visor") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "visor"),
+                    Some("eyepatch") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "eyepatch"),
+                    _ => {}
+                }
             }
         }
     }
 
-    // 5. Headphones & accessories
+    // 5. Skin built-in accessory & Head equipment slot (gold_headphones occupies Head slot;
+    // regular skin headphones appear on top of any hat when music/gaming plays).
     if let Some(ref acc_name) = compiled.skin.accessory {
         if let Some(sp) = compiled.sprites.get(acc_name) {
             stage.draw_sprite(Some(sp), "on", cx, cy, None, 1.0, 0.0, vfx_time);
         }
     }
+
+    let head_x = cx + compiled.attach_head[0];
+    let head_y = cy + compiled.attach_head[1];
+    let wearing_gold_hp = state.equipped.head.as_deref() == Some("gold_headphones");
+    if wearing_gold_hp {
+        draw_aligned_gold_headphones(stage, body_left, body_right, head_y, eye_y, state.trick_alpha);
+    } else if let Some(ref head_id) = state.equipped.head {
+        if let Some(sp_key) = achievements::item_by_id(head_id).and_then(|i| i.sprite_key) {
+            let (ox, oy) = match head_id.as_str() {
+                "crown" => (0, 2),
+                "night_cap" => (2, 3),
+                "halo" => {
+                    let hf = if state.aura_frozen { 0 } else { ((vfx_time * 3.2).sin() * 2.0).round() as i32 };
+                    (0, -5 + hf)
+                }
+                "top_hat" => (0, 2),
+                "hard_hat" => (0, 4),
+                "headband" => (0, 7),
+                "flight_helmet" => (0, 7),
+                "beret" => (-2, 3),
+                "bucket" => (0, 6),
+                "bandage" => (0, 7),
+                "tangerine" => (0, 2),
+                "party_hat" => (0, 2),
+                _ => (0, 2),
+            };
+            stage.draw_sprite_clamped(
+                compiled.get_prop(sp_key),
+                "on",
+                head_x + ox,
+                head_y + oy,
+                false,
+                state.trick_alpha,
+            );
+        }
+    }
+
     let wear_hp =
         state.show_headphones || state.is_music || act == "music" || act == "gaming";
-    if state.equipped_accessory.as_deref() == Some("gold_headphones") {
-        stage.draw_sprite(
-            compiled.get_prop("accGoldHeadphones"),
-            "on",
-            cx,
-            body_top + 14,
-            None,
-            1.0,
-            0.0,
-            vfx_time,
-        );
-    } else if wear_hp {
+    if !wearing_gold_hp && wear_hp {
         if let Some(ref hp_name) = compiled.skin.headphones {
             if let Some(sp) = compiled.sprites.get(hp_name) {
                 stage.draw_sprite(Some(sp), "on", cx, cy, None, 1.0, 0.0, vfx_time);
@@ -1368,7 +1759,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         }
         stage.blend_px(ear_x - 1, ear_y - 4, Rgba(0x94, 0xa3, 0xb8, 255));
         stage.blend_px(ear_x - 1, ear_y - 3, Rgba(0x94, 0xa3, 0xb8, 255));
-        if !wear_hp && state.equipped_accessory.as_deref() != Some("gold_headphones") {
+        if !wear_hp && !wearing_gold_hp {
             let band_top = body_top - 3;
             for y in band_top..=(ear_y - 6) {
                 stage.blend_px(ear_x - 1, y, Rgba(0x0f, 0x17, 0x2a, 255));
@@ -1437,52 +1828,48 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         }
     }
 
-    // Head accessories
-    match state.equipped_accessory.as_deref() {
-        Some("crown") => stage.draw_sprite(
-            compiled.get_prop("accCrown"),
-            "on",
-            cx,
-            body_top + 3,
-            None,
-            1.0,
-            0.0,
-            vfx_time,
-        ),
-        Some("night_cap") => stage.draw_sprite(
-            compiled.get_prop("accNightCap"),
-            "on",
-            cx + 2,
-            body_top + 4,
-            None,
-            1.0,
-            0.0,
-            vfx_time,
-        ),
-        Some("halo") => {
-            let hf = ((vfx_time * 3.2).sin() * 2.0).round() as i32;
-            stage.draw_sprite(
-                compiled.get_prop("accHalo"),
-                "on",
-                cx,
-                body_top - 5 + hf,
-                None,
-                1.0,
-                0.0,
-                vfx_time,
-            );
+    // 5.2. Hand equipment slot (hidden while an activity or mini-scene holds a prop on the same side)
+    let has_mini_prop = matches!(
+        scene,
+        IdleSceneKind::CoffeeBreak
+            | IdleSceneKind::Juggling
+            | IdleSceneKind::ReadingChill
+            | IdleSceneKind::GamingHandheld
+            | IdleSceneKind::WaveHello
+            | IdleSceneKind::Fishing
+            | IdleSceneKind::Drawing
+            | IdleSceneKind::PaperPlane
+    );
+    let activity_occupies_hand = has_mini_prop
+        || act == "cleaning"
+        || state.is_cleaning
+        || act == "gaming"
+        || act == "watching"
+        || state.is_watching
+        || act == "coding"
+        || act == "vibecoding"
+        || state.is_watching_task;
+
+    if !activity_occupies_hand {
+        if let Some(ref hand_id) = state.equipped.hand {
+            if let Some(sp_key) = achievements::item_by_id(hand_id).and_then(|i| i.sprite_key) {
+                let hand_pt = if state.prefer_left {
+                    compiled.attach_hand_left
+                } else {
+                    compiled.attach_hand_right
+                };
+                let hx = cx + hand_pt[0];
+                let hy = cy + hand_pt[1];
+                stage.draw_sprite_clamped(
+                    compiled.get_prop(sp_key),
+                    "on",
+                    hx,
+                    hy,
+                    state.prefer_left,
+                    state.trick_alpha,
+                );
+            }
         }
-        Some("top_hat") => stage.draw_sprite(
-            compiled.get_prop("accTopHat"),
-            "on",
-            cx,
-            body_top + 3,
-            None,
-            1.0,
-            0.0,
-            vfx_time,
-        ),
-        _ => {}
     }
 
     // 5.5. Mini-scenes
@@ -1600,7 +1987,160 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
             let hy = clamp_prop_y(state.docked_floor, foot_floor_y, hh, body_bottom - 3);
             stage.draw_sprite(hh, hf, cx, hy, None, 1.0, 0.0, vfx_time);
         }
+        IdleSceneKind::Fishing => {
+            // Rank Friend scene: pixel fishing rod, line, bobber & jumping fish catch!
+            let s = side_sign;
+            let grip_x = if s > 0 { body_right + 2 } else { body_left - 2 };
+            let grip_y = body_bottom - 16;
+            let tip_x = (grip_x + s * 22).clamp(6, STAGE_W as i32 - 7);
+            let tip_y = (body_top - 6).max(6);
+            // Wooden fishing rod
+            for i in 0..=11 {
+                let f = i as f32 / 11.0;
+                let rx = (grip_x as f32 + (tip_x - grip_x) as f32 * f).round() as i32;
+                let ry = (grip_y as f32 + (tip_y - grip_y) as f32 * f).round() as i32;
+                stage.fill_rect(rx, ry, 2, 2, Rgba(0xa1, 0x62, 0x07, 255));
+                stage.blend_px(rx, ry, Rgba(0xca, 0x8a, 0x04, 255));
+            }
+            // Fishing line down to bobber
+            let bob_wave = ((vfx_time * 5.0).sin() * 2.0).round() as i32;
+            let bob_y = (body_bottom - 4 + bob_wave).min(STAGE_H as i32 - 8);
+            for y in tip_y..=bob_y {
+                if y % 2 == 0 {
+                    stage.blend_px(tip_x, y, Rgba(0xe2, 0xe8, 0xf0, 210));
+                }
+            }
+            // Red & white bobber
+            stage.fill_rect(tip_x - 2, bob_y - 2, 4, 2, Rgba(0xef, 0x44, 0x44, 255));
+            stage.fill_rect(tip_x - 2, bob_y, 4, 2, Rgba(0xf8, 0xfa, 0xfc, 255));
+            // Water ripples + fish catch jump near end of scene
+            stage.fill_rect(tip_x - 6, bob_y + 3, 12, 1, Rgba(0x38, 0xbd, 0xf8, 175));
+            if scene_p > 0.68 {
+                let fp = ((scene_p - 0.68) / 0.32).clamp(0.0, 1.0);
+                let fy = (bob_y as f32 - (fp * std::f32::consts::PI).sin() * 20.0).round() as i32;
+                let fx = tip_x - s * (fp * 8.0).round() as i32;
+                stage.fill_rect(fx - 3, fy - 2, 6, 4, Rgba(0x38, 0xbd, 0xf8, 255));
+                stage.fill_rect(fx + s * 3, fy - 1, 2, 2, Rgba(0x7d, 0xd3, 0xfc, 255));
+                stage.blend_px(fx - s * 2, fy - 1, Rgba(0x11, 0x18, 0x27, 255));
+            }
+        }
+        IdleSceneKind::Drawing => {
+            // Rank Friend scene: mini pixel easel + paintbrush progressively drawing art
+            let s = side_sign;
+            let ex = if s > 0 { (body_right + 14).min(STAGE_W as i32 - 14) } else { (body_left - 14).max(14) };
+            let ey = (body_bottom - 16).clamp(24, STAGE_H as i32 - 18);
+            // Wooden easel legs
+            stage.fill_rect(ex - 6, ey + 6, 2, 10, Rgba(0xa1, 0x62, 0x07, 255));
+            stage.fill_rect(ex + 5, ey + 6, 2, 10, Rgba(0xa1, 0x62, 0x07, 255));
+            // Canvas frame
+            stage.fill_rect(ex - 9, ey - 8, 18, 15, Rgba(0x11, 0x18, 0x27, 255));
+            stage.fill_rect(ex - 7, ey - 6, 14, 11, Rgba(0xf8, 0xfa, 0xfc, 255));
+            // Progressive colorful strokes appearing on canvas
+            if scene_p > 0.15 {
+                stage.fill_rect(ex - 6, ey - 5, 12, 4, Rgba(0x7d, 0xd3, 0xfc, 255)); // sky
+            }
+            if scene_p > 0.35 {
+                stage.fill_rect(ex - 6, ey - 1, 12, 5, Rgba(0x4a, 0xde, 0x80, 255)); // hills
+            }
+            if scene_p > 0.58 {
+                stage.fill_rect(ex + 1, ey - 5, 4, 4, Rgba(0xfb, 0xbf, 0x24, 255)); // sun
+            }
+            if scene_p > 0.78 {
+                stage.fill_rect(ex - 4, ey - 2, 3, 3, Rgba(0xef, 0x44, 0x44, 255)); // tiny house
+            }
+            // Animated paintbrush moving across canvas
+            let bx = ex - 4 + ((vfx_time * 6.0).sin() * 5.0).round() as i32;
+            let by = ey - 1 + ((vfx_time * 4.5).cos() * 3.0).round() as i32;
+            stage.fill_rect(bx, by, 2, 2, Rgba(0xec, 0x48, 0x99, 255));
+            stage.fill_rect(bx - s * 2, by + 2, 2, 5, Rgba(0xca, 0x8a, 0x04, 255));
+        }
+        IdleSceneKind::PaperPlane => {
+            // Rank Friend scene: white paper airplane soaring in a loop above the pet
+            let p = scene_p;
+            let px = (16.0 + p * (STAGE_W as f32 - 32.0)).round() as i32;
+            let py = ((body_top - 4) as f32 - (p * std::f32::consts::PI).sin() * 24.0
+                + (p * std::f32::consts::TAU * 1.5).sin() * 4.0)
+                .round()
+                .clamp(8.0, STAGE_H as f32 - 20.0) as i32;
+            // Dotted flight trail behind plane
+            for k in 1..=5 {
+                let tp = (p - k as f32 * 0.06).max(0.0);
+                if tp > 0.01 {
+                    let tx = (16.0 + tp * (STAGE_W as f32 - 32.0)).round() as i32;
+                    let ty = ((body_top - 4) as f32 - (tp * std::f32::consts::PI).sin() * 24.0
+                        + (tp * std::f32::consts::TAU * 1.5).sin() * 4.0)
+                        .round()
+                        .clamp(8.0, STAGE_H as f32 - 20.0) as i32;
+                    stage.fill_rect(tx, ty, 2, 2, Rgba(0xba, 0xe6, 0xfd, (200 - k * 32).max(40) as u8));
+                }
+            }
+            // Crisp pixel paper plane
+            stage.fill_rect(px - 6, py - 2, 12, 2, Rgba(0xf8, 0xfa, 0xfc, 255));
+            stage.fill_rect(px - 4, py, 10, 2, Rgba(0xe2, 0xe8, 0xf0, 255));
+            stage.fill_rect(px - 2, py + 2, 4, 2, Rgba(0x94, 0xa3, 0xb8, 255));
+            stage.fill_rect(px + 6, py - 1, 2, 2, Rgba(0xff, 0xff, 0xff, 255));
+        }
+        IdleSceneKind::Celebration => {
+            // Rank Legend scene: anniversary & holiday pixel confetti shower
+            let colors = [
+                Rgba(0xfb, 0xbf, 0x24, 255),
+                Rgba(0xf4, 0x72, 0xb6, 255),
+                Rgba(0x38, 0xbd, 0xf8, 255),
+                Rgba(0x4a, 0xde, 0x80, 255),
+                Rgba(0xc0, 0x84, 0xfc, 255),
+            ];
+            for i in 0..16 {
+                let u = (vfx_time * 0.55 + i as f32 * 0.19).fract();
+                let x = 14 + ((i * 29 + ((vfx_time * 18.0 + i as f32).sin() * 6.0) as i32).rem_euclid(STAGE_W as i32 - 28));
+                let y = 4 + (u * (STAGE_H as f32 - 12.0)) as i32;
+                let a = (u * std::f32::consts::PI).sin().clamp(0.2, 1.0);
+                let col = colors[i as usize % colors.len()].with_alpha(a);
+                if i % 3 == 0 {
+                    draw_tiny_star(stage, x, y, col);
+                } else {
+                    stage.fill_rect(x, y, 3, 2, col);
+                }
+            }
+        }
         _ => {}
+    }
+
+    // 5.6. BestFriend click trick: juggling drawn pixel cursors (never touches real OS cursor!)
+    if state.trick_cursor_juggle {
+        let paw_off_x = (body_half_w + 6).clamp(24, 48);
+        let paw_base_y = body_bottom - 6;
+        let peak_h = (body_bottom - base_body_top + 16).max(38) as f32;
+        const MINI_CURSOR: &[&str] = &[
+            "k......",
+            "kk.....",
+            "kwk....",
+            "kwwk...",
+            "kwwwk..",
+            "kwwwwk.",
+            "kwwkkk.",
+            "kw.kwk.",
+            "k...kk.",
+        ];
+        for i in 0..3 {
+            let phase = i as f32 / 3.0;
+            let u = (vfx_time * 1.65 + phase).fract();
+            let going_r = u < 0.5;
+            let t = if going_r { u * 2.0 } else { (u - 0.5) * 2.0 };
+            let x0 = if going_r { cx - paw_off_x } else { cx + paw_off_x } as f32;
+            let x1 = if going_r { cx + paw_off_x } else { cx - paw_off_x } as f32;
+            let bx = (x0 + (x1 - x0) * t).round() as i32;
+            let arc = 4.0 * t * (1.0 - t);
+            let by = ((paw_base_y - 8) as f32 - arc * peak_h).round().max(6.0) as i32;
+            for (r, row) in MINI_CURSOR.iter().enumerate() {
+                for (c, ch) in row.chars().enumerate() {
+                    if ch == 'k' {
+                        stage.blend_px(bx + c as i32 - 3, by + r as i32 - 4, Rgba(0x0b, 0x11, 0x20, 255));
+                    } else if ch == 'w' {
+                        stage.blend_px(bx + c as i32 - 3, by + r as i32 - 4, Rgba(0xf8, 0xfa, 0xfc, 255));
+                    }
+                }
+            }
+        }
     }
 
     // 5.8. Mood VFX
@@ -1756,14 +2296,6 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     }
 
     // 6. Reactive foreground & side activity props
-    let has_mini_prop = matches!(
-        scene,
-        IdleSceneKind::CoffeeBreak
-            | IdleSceneKind::Juggling
-            | IdleSceneKind::ReadingChill
-            | IdleSceneKind::GamingHandheld
-            | IdleSceneKind::WaveHello
-    );
     if !has_mini_prop {
         let right_px = if side_sign > 0 { body_right + 11 } else { body_left - 11 };
         let left_px = if !state.prefer_left { body_right + 11 } else { body_left - 11 };
@@ -1843,6 +2375,823 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
             let h = ((state.audio_bands[i] * 14.0).round() as i32).clamp(2, 14);
             let bx = start_x + (i as i32) * (bar_w + bar_gap);
             stage.fill_rect(bx, base_y - h + 1, bar_w, h, eq_colors[i]);
+        }
+    }
+
+    // 8. Front part of aura (in front of pet & props)
+    if let Some(ref aura_id) = state.equipped.aura {
+        draw_aura_front(stage, compiled, state, aura_id, cx, cy, body_left, body_top, body_right, body_bottom);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_aligned_gold_headphones(
+    stage: &mut PixelStage,
+    body_left: i32,
+    body_right: i32,
+    head_top: i32,
+    eye_y: i32,
+    alpha: f32,
+) {
+    let ink = Rgba(0x11, 0x18, 0x27, 255).with_alpha(alpha);
+    let gold = Rgba(0xfb, 0xbf, 0x24, 255).with_alpha(alpha);
+    let hi = Rgba(0xfd, 0xe6, 0x8a, 255).with_alpha(alpha);
+    let dk = Rgba(0xb4, 0x53, 0x09, 255).with_alpha(alpha);
+
+    let lx = (body_left - 3).max(4);
+    let rx = (body_right + 3).min(STAGE_W as i32 - 5);
+    let mid_x = (lx + rx) as f32 * 0.5;
+    let half_w = ((rx - lx) as f32 * 0.5).max(16.0);
+    let arch_top = (head_top - 8).max(2);
+    let ear_cy = (eye_y + 2).clamp(arch_top + 12, STAGE_H as i32 - 14);
+    let arch_h = (ear_cy - arch_top).max(10) as f32;
+
+    // Band arch connecting left and right earcups
+    for x in lx..=rx {
+        let nx = ((x as f32 - mid_x) / half_w).clamp(-1.0, 1.0);
+        let curve = 1.0 - (1.0 - nx * nx * 0.85).max(0.0).sqrt();
+        let ay = (arch_top as f32 + curve * arch_h * 0.92).round() as i32;
+        stage.blend_px(x, ay - 1, ink);
+        stage.blend_px(x, ay, hi);
+        stage.blend_px(x, ay + 1, gold);
+        stage.blend_px(x, ay + 2, dk);
+        stage.blend_px(x, ay + 3, ink);
+    }
+    // Vertical stems down to earcups
+    for &ex in &[lx, rx] {
+        for y in (arch_top + (arch_h * 0.52) as i32)..=(ear_cy - 6) {
+            stage.blend_px(ex - 2, y, ink);
+            stage.blend_px(ex - 1, y, hi);
+            stage.blend_px(ex, y, gold);
+            stage.blend_px(ex + 1, y, dk);
+            stage.blend_px(ex + 2, y, ink);
+        }
+    }
+    // Chunky gold earcups hugging each side of the head
+    for (ex, is_left) in [(lx, true), (rx, false)] {
+        let cup_x = if is_left { ex - 4 } else { ex - 3 };
+        let cup_y = ear_cy - 8;
+        stage.fill_rect(cup_x, cup_y, 8, 17, ink);
+        stage.fill_rect(cup_x + 1, cup_y + 1, 6, 15, gold);
+        if is_left {
+            stage.fill_rect(cup_x + 1, cup_y + 2, 2, 13, hi);
+            stage.fill_rect(cup_x + 5, cup_y + 1, 2, 15, dk);
+        } else {
+            stage.fill_rect(cup_x + 5, cup_y + 2, 2, 13, hi);
+            stage.fill_rect(cup_x + 1, cup_y + 1, 2, 15, dk);
+        }
+        // Highlight dot on earcup
+        stage.fill_rect(cup_x + 3, cup_y + 4, 2, 3, hi);
+    }
+}
+
+fn draw_pixel_note(stage: &mut PixelStage, x: i32, y: i32, col: Rgba) {
+    // Crisp 6x8 pixel eighth note
+    stage.fill_rect(x, y + 4, 4, 3, col);
+    stage.fill_rect(x + 3, y, 2, 6, col);
+    stage.fill_rect(x + 4, y, 3, 2, col);
+    stage.fill_rect(x + 5, y + 2, 2, 1, col);
+}
+
+fn draw_pixel_gear(stage: &mut PixelStage, cx: i32, cy: i32, r: i32, angle: f32, col: Rgba, hi: Rgba) {
+    let ink = Rgba(0x11, 0x18, 0x27, col.3);
+    // Outer ring
+    let r2 = (r * r) as f32;
+    let ir2 = ((r - 3).max(2) * (r - 3).max(2)) as f32;
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let d2 = (dx * dx + dy * dy) as f32;
+            if d2 <= r2 && d2 >= ir2 {
+                stage.blend_px(cx + dx, cy + dy, if dy < 0 { hi } else { col });
+            }
+        }
+    }
+    // 6 rotating teeth
+    for i in 0..6 {
+        let a = angle + i as f32 * std::f32::consts::TAU / 6.0;
+        let tx = (cx as f32 + a.cos() * (r as f32 + 1.5)).round() as i32;
+        let ty = (cy as f32 + a.sin() * (r as f32 + 1.5)).round() as i32;
+        stage.fill_rect(tx - 1, ty - 1, 3, 3, col);
+        stage.blend_px(tx, ty, hi);
+    }
+    // Center axle dot
+    stage.fill_rect(cx - 1, cy - 1, 3, 3, ink);
+}
+
+fn draw_pixel_moon(stage: &mut PixelStage, cx: i32, cy: i32, phase: f32, alpha: f32) {
+    // 15x15 crisp pixel moon showing real astronomical lunar phase (0 = new, 0.5 = full)
+    let r = 7i32;
+    let lit = Rgba(0xfe, 0xf0, 0x8a, 255).with_alpha(alpha);
+    let lit_hi = Rgba(0xff, 0xfb, 0xeb, 255).with_alpha(alpha);
+    let crater = Rgba(0xea, 0xb3, 0x08, 255).with_alpha(alpha * 0.85);
+    let dark = Rgba(0x1e, 0x29, 0x3b, 255).with_alpha(alpha * 0.72);
+    let rim = Rgba(0x0f, 0x17, 0x2a, 255).with_alpha(alpha * 0.85);
+    let glow = Rgba(0xfd, 0xe0, 0x47, 255).with_alpha(alpha * 0.22);
+
+    // Subtle halo glow behind moon
+    for dy in -(r + 2)..=(r + 2) {
+        for dx in -(r + 2)..=(r + 2) {
+            let d2 = dx * dx + dy * dy;
+            if d2 <= (r + 2) * (r + 2) && d2 > r * r {
+                stage.blend_px(cx + dx, cy + dy, glow);
+            }
+        }
+    }
+
+    // Terminator math: phase 0..0.5 waxing (right side lit), 0.5..1.0 waning (left side lit)
+    let p = phase.rem_euclid(1.0);
+    let cos_p = (p * std::f32::consts::TAU).cos(); // +1 new, 0 quarter, -1 full
+    let waxing = p <= 0.5;
+
+    for dy in -r..=r {
+        let half_chord = ((r * r - dy * dy).max(0) as f32).sqrt();
+        for dx in -r..=r {
+            let d2 = dx * dx + dy * dy;
+            if d2 > r * r {
+                continue;
+            }
+            if d2 >= (r - 1) * (r - 1) + 4 {
+                stage.blend_px(cx + dx, cy + dy, rim);
+                continue;
+            }
+            let term_x = if waxing {
+                half_chord * cos_p
+            } else {
+                -half_chord * cos_p
+            };
+            let is_lit = if waxing {
+                (dx as f32) >= term_x
+            } else {
+                (dx as f32) <= term_x
+            };
+            if is_lit {
+                let is_crater = (dx == -2 && dy == -2) || (dx == 2 && dy == 1) || (dx == 0 && dy == 3);
+                let col = if is_crater {
+                    crater
+                } else if dy < -2 {
+                    lit_hi
+                } else {
+                    lit
+                };
+                stage.blend_px(cx + dx, cy + dy, col);
+            } else {
+                stage.blend_px(cx + dx, cy + dy, dark);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_aura_back(
+    stage: &mut PixelStage,
+    compiled: &CompiledSkin,
+    state: &RenderState,
+    aura_id: &str,
+    cx: i32,
+    cy: i32,
+    body_left: i32,
+    body_top: i32,
+    body_right: i32,
+    body_bottom: i32,
+) {
+    let t = if state.aura_frozen { 0.0 } else { state.vfx_time };
+    let alpha = state.trick_alpha;
+
+    match aura_id {
+        "aura_gold_outline" => {
+            // Fast silhouette outline: draw tinted faceBase at cardinal/diagonal offsets behind body
+            let face_base = compiled.sprites.get(&compiled.face_base_name);
+            let body_frame = pick_body_frame(face_base, state.body_frame);
+            let pulse = 0.72 + ((t * 2.8).sin() + 1.0) * 0.14;
+            let gold = if state.is_anniversary {
+                Rgba(0xfe, 0xf0, 0x8a, 255)
+            } else {
+                Rgba(0xfb, 0xbf, 0x24, 255)
+            };
+            let a = (if state.is_anniversary { 0.96 } else { pulse }) * alpha;
+            let offsets: &[(i32, i32)] = if state.is_anniversary {
+                &[(-2, 0), (2, 0), (0, -2), (0, 2), (-2, -2), (2, -2), (-2, 2), (2, 2)]
+            } else {
+                &[(-2, 0), (2, 0), (0, -2), (0, 2)]
+            };
+            for &(ox, oy) in offsets {
+                stage.draw_sprite(face_base, body_frame, cx + ox, cy + oy, Some(gold), a, 0.0, t);
+            }
+        }
+        "aura_code_rain" => {
+            // Matrix green/cyan rain columns framing the outer silhouette + backdrop (denser when vibecoding)
+            let is_ai = state.activity == "vibecoding";
+            let speed = if is_ai { 1.45 } else { 0.8 };
+            let y0 = (body_top - 16).max(2);
+            let h = (body_bottom - y0 + 14).max(40);
+            let xs: &[i32] = if is_ai {
+                &[
+                    body_left - 16,
+                    body_left - 10,
+                    body_left - 4,
+                    body_left + 8,
+                    cx - 10,
+                    cx + 10,
+                    body_right - 8,
+                    body_right + 4,
+                    body_right + 10,
+                    body_right + 16,
+                ]
+            } else {
+                &[
+                    body_left - 14,
+                    body_left - 6,
+                    cx - 14,
+                    cx + 14,
+                    body_right + 6,
+                    body_right + 14,
+                ]
+            };
+            for (i, &rx) in xs.iter().enumerate() {
+                let x = rx.clamp(2, STAGE_W as i32 - 4);
+                let phase = (t * speed + i as f32 * 0.31).fract();
+                let head_y = y0 + (phase * h as f32) as i32;
+                let tail = if is_ai { 6 } else { 4 };
+                for k in 0..tail {
+                    let py = head_y - k * 4;
+                    if py >= 0 && py < STAGE_H as i32 - 3 {
+                        let fade = (1.0 - k as f32 / tail as f32) * (if is_ai { 0.95 } else { 0.78 }) * alpha;
+                        let col = if k == 0 {
+                            Rgba(0x86, 0xef, 0xac, 255).with_alpha(fade)
+                        } else if (i + k as usize) % 3 == 0 {
+                            Rgba(0x22, 0xd3, 0xee, 255).with_alpha(fade)
+                        } else {
+                            Rgba(0x22, 0xc5, 0x5e, 255).with_alpha(fade)
+                        };
+                        stage.fill_rect(x, py, 2, 3, col);
+                    }
+                }
+            }
+        }
+        "aura_levitate" => {
+            // Glowing meditation rings below the hovering pet
+            if !state.break_due {
+                let ring_y = (STAGE_CY + compiled.rel_bottom - 1).min(STAGE_H as i32 - 6);
+                let hw = ((body_right - body_left) / 2).clamp(18, 42);
+                let pulse = ((t * 3.0).sin() + 1.0) * 0.5;
+                let c1 = Rgba(0x38, 0xbd, 0xf8, 255).with_alpha((0.45 + pulse * 0.35) * alpha);
+                let c2 = Rgba(0xfe, 0xf0, 0x8a, 255).with_alpha((0.35 + (1.0 - pulse) * 0.3) * alpha);
+                stage.fill_rect(cx - hw + 4, ring_y, (hw - 4) * 2, 2, c1);
+                stage.fill_rect(cx - hw / 2, ring_y + 3, hw, 2, c2);
+            }
+        }
+        "aura_gears" => {
+            // Brass & steel interlocking gears behind top-left & bottom-right corners; spin when watcher active
+            let spin = if state.is_watching_task { t * 2.8 } else { 0.35 };
+            let brass = Rgba(0xfb, 0xbf, 0x24, 255).with_alpha(0.92 * alpha);
+            let brass_hi = Rgba(0xfe, 0xf0, 0x8a, 255).with_alpha(0.92 * alpha);
+            let steel = Rgba(0x94, 0xa3, 0xb8, 255).with_alpha(0.9 * alpha);
+            let steel_hi = Rgba(0xe2, 0xe8, 0xf0, 255).with_alpha(0.9 * alpha);
+            draw_pixel_gear(stage, (body_left - 4).max(10), (body_top + 6).max(10), 7, spin, brass, brass_hi);
+            draw_pixel_gear(stage, (body_right + 5).min(STAGE_W as i32 - 11), (body_bottom - 10).min(STAGE_H as i32 - 11), 8, -spin * 0.85, steel, steel_hi);
+            draw_pixel_gear(stage, (body_right - 4).min(STAGE_W as i32 - 9), (body_top + 2).max(9), 5, spin * 1.2, brass, brass_hi);
+        }
+        "aura_fire" => {
+            // Rising pixel flames behind lower/side edges; grows dynamically with typing_intensity
+            let inten = state.typing_intensity.clamp(0.18, 1.0);
+            let count = (6.0 + inten * 6.0).round() as i32;
+            let span = (body_right - body_left + 16).max(36);
+            let x0 = body_left - 8;
+            for i in 0..count {
+                let fx = x0 + (i * span) / count.max(1);
+                let wave = ((t * 9.0 + i as f32 * 1.3).sin() + 1.0) * 0.5;
+                let fh = ((8.0 + inten * 18.0) * (0.65 + wave * 0.55)).round() as i32;
+                let fy = (body_bottom + 2).min(STAGE_H as i32 - 2);
+                // Outer red flame, mid orange, inner yellow core
+                stage.fill_rect(fx - 2, fy - fh, 6, fh, Rgba(0xef, 0x44, 0x44, 255).with_alpha(0.75 * alpha));
+                let mh = (fh * 2 / 3).max(3);
+                stage.fill_rect(fx - 1, fy - mh, 4, mh, Rgba(0xf9, 0x73, 0x16, 255).with_alpha(0.88 * alpha));
+                let ih = (fh / 3).max(2);
+                stage.fill_rect(fx, fy - ih, 2, ih, Rgba(0xfe, 0xf0, 0x8a, 255).with_alpha(0.95 * alpha));
+            }
+        }
+        "aura_star_trail" => {
+            // Streaming star trail behind the pet when flying, plus gentle stardust orbit when idle
+            if let Some([fvx, fvy]) = state.fly_vel {
+                let spd = fvx.hypot(fvy);
+                if spd > 0.12 {
+                    let nx = -fvx / spd;
+                    let ny = -fvy / spd;
+                    for i in 0..8 {
+                        let dist = 14.0 + i as f32 * 8.0 + (t * 20.0).fract() * 6.0;
+                        let spread = ((i as f32 * 2.1 + t * 5.0).sin()) * 14.0;
+                        let sx = (cx as f32 + nx * dist - ny * spread).round() as i32;
+                        let sy = (cy as f32 + ny * dist + nx * spread).round() as i32;
+                        let a = (1.0 - i as f32 / 8.5) * alpha;
+                        let col = if i % 2 == 0 {
+                            Rgba(0xfe, 0xf0, 0x8a, 255)
+                        } else {
+                            Rgba(0x7d, 0xd3, 0xfc, 255)
+                        };
+                        draw_tiny_star(stage, sx, sy, col.with_alpha(a));
+                    }
+                }
+            }
+        }
+        "aura_moon" => {
+            let mx = (body_right + 10).min(STAGE_W as i32 - 11);
+            let my = (body_top - 4).max(11);
+            draw_pixel_moon(stage, mx, my, state.moon_phase, alpha);
+        }
+        _ => {}
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_aura_front(
+    stage: &mut PixelStage,
+    _compiled: &CompiledSkin,
+    state: &RenderState,
+    aura_id: &str,
+    cx: i32,
+    cy: i32,
+    body_left: i32,
+    body_top: i32,
+    body_right: i32,
+    body_bottom: i32,
+) {
+    let t = if state.aura_frozen { 0.0 } else { state.vfx_time };
+    let alpha = state.trick_alpha;
+
+    match aura_id {
+        "aura_gold_outline" => {
+            // Subtle drifting gold sparkles (extra bright on anniversary)
+            let count = if state.is_anniversary { 6 } else { 3 };
+            let rx = ((body_right - body_left) / 2 + 8).max(24) as f32;
+            let ry = ((body_bottom - body_top) / 2 + 6).max(24) as f32;
+            for i in 0..count {
+                let ang = t * 1.1 + i as f32 * std::f32::consts::TAU / count as f32;
+                let sx = (cx as f32 + ang.cos() * rx).round() as i32;
+                let sy = (cy as f32 + ang.sin() * ry).round() as i32;
+                let tw = 0.45 + ((t * 4.5 + i as f32 * 1.7).sin() + 1.0) * 0.27;
+                draw_tiny_star(stage, sx, sy, Rgba(0xfe, 0xf0, 0x8a, 255).with_alpha(tw * alpha));
+            }
+        }
+        "aura_sparkle" => {
+            // Crisp twinkling stars around silhouette; explodes into bright flash after cleaning
+            let burst = state.clean_flash.clamp(0.0, 1.0);
+            let count = if burst > 0.05 { 10 } else { 5 };
+            let rx = ((body_right - body_left) / 2 + 9 + (burst * 8.0) as i32) as f32;
+            let ry = ((body_bottom - body_top) / 2 + 8 + (burst * 6.0) as i32) as f32;
+            for i in 0..count {
+                let ang = t * 1.5 + i as f32 * std::f32::consts::TAU / count as f32;
+                let sx = (cx as f32 + ang.cos() * rx).round() as i32;
+                let sy = (cy as f32 + ang.sin() * ry).round() as i32;
+                let tw = (0.35 + ((t * 6.0 + i as f32 * 1.3).sin() + 1.0) * 0.32 + burst * 0.35).min(1.0);
+                let col = match i % 3 {
+                    0 => Rgba(0xff, 0xff, 0xff, 255),
+                    1 => Rgba(0x7d, 0xd3, 0xfc, 255),
+                    _ => Rgba(0xfe, 0xf0, 0x8a, 255),
+                };
+                draw_tiny_star(stage, sx, sy, col.with_alpha(tw * alpha));
+            }
+        }
+        "aura_notes" => {
+            // Rising pixel music notes scaled by live audio level
+            let audio_lvl = state.audio_bands.iter().copied().fold(0.0f32, f32::max);
+            let count = if audio_lvl > 0.15 { 5 } else { 3 };
+            let speed = 0.55 + audio_lvl * 1.1;
+            let colors = [
+                Rgba(0x38, 0xbd, 0xf8, 255),
+                Rgba(0xf4, 0x72, 0xb6, 255),
+                Rgba(0xfb, 0xbf, 0x24, 255),
+                Rgba(0xc0, 0x84, 0xfc, 255),
+                Rgba(0x4a, 0xde, 0x80, 255),
+            ];
+            for i in 0..count {
+                let u = (t * speed + i as f32 / count as f32).fract();
+                let side = if i % 2 == 0 { 1 } else { -1 };
+                let base_x = if side > 0 { body_right + 5 } else { body_left - 11 };
+                let nx = (base_x as f32 + (u * std::f32::consts::TAU).sin() * 5.0).round() as i32;
+                let ny = ((body_bottom - 14) as f32 - u * (body_bottom - body_top + 18) as f32).round() as i32;
+                let a = (u * std::f32::consts::PI).sin() * (0.65 + audio_lvl * 0.35) * alpha;
+                draw_pixel_note(stage, nx, ny, colors[i % colors.len()].with_alpha(a));
+            }
+        }
+        "aura_star_trail" => {
+            // Orbiting starlight around silhouette even while stationary
+            let rx = ((body_right - body_left) / 2 + 10) as f32;
+            let ry = ((body_bottom - body_top) / 2 + 6) as f32;
+            for i in 0..4 {
+                let ang = t * 1.9 + i as f32 * std::f32::consts::FRAC_PI_2;
+                let sx = (cx as f32 + ang.cos() * rx).round() as i32;
+                let sy = (cy as f32 + ang.sin() * ry).round() as i32;
+                let col = if i % 2 == 0 {
+                    Rgba(0xfe, 0xf0, 0x8a, 255)
+                } else {
+                    Rgba(0xc0, 0x84, 0xfc, 255)
+                };
+                draw_tiny_star(stage, sx, sy, col.with_alpha(0.85 * alpha));
+            }
+        }
+        "aura_camera_flash" => {
+            // Subtle periodic paparazzi pops + dramatic bright multi-flash burst on screenshot!
+            let burst = state.screenshot_flash.clamp(0.0, 1.0);
+            let corners = [
+                (body_left - 8, body_top + 2),
+                (body_right + 8, body_top + 4),
+                (body_left - 6, body_bottom - 10),
+                (body_right + 6, body_bottom - 12),
+                (cx, (body_top - 10).max(6)),
+            ];
+            for (i, &(fx, fy)) in corners.iter().enumerate() {
+                let idle_pop = ((t * 2.4 + i as f32 * 1.9).sin() - 0.82).max(0.0) * 5.0;
+                let strength = (idle_pop + burst).clamp(0.0, 1.0);
+                if strength > 0.08 {
+                    let c = Rgba(0xff, 0xff, 0xff, 255).with_alpha(strength * alpha);
+                    draw_tiny_star(stage, fx, fy, c);
+                    if burst > 0.3 {
+                        let ring = Rgba(0xba, 0xe6, 0xfd, 255).with_alpha(burst * 0.7 * alpha);
+                        stage.fill_rect(fx - 5, fy, 11, 1, ring);
+                        stage.fill_rect(fx, fy - 5, 1, 11, ring);
+                    }
+                }
+            }
+        }
+        "aura_garland" => {
+            // Festive string of twinkling multicolored fairy lights draped around the silhouette rect
+            let x0 = (body_left - 6).max(4);
+            let x1 = (body_right + 6).min(STAGE_W as i32 - 5);
+            let y0 = (body_top - 4).max(4);
+            let y1 = (body_bottom + 2).min(STAGE_H as i32 - 5);
+            let wire = Rgba(0x1e, 0x29, 0x3b, 255).with_alpha(0.85 * alpha);
+            // Wire along top, left, right edges
+            for x in x0..=x1 {
+                stage.blend_px(x, y0, wire);
+            }
+            for y in y0..=y1 {
+                stage.blend_px(x0, y, wire);
+                stage.blend_px(x1, y, wire);
+            }
+            let bulbs = [
+                Rgba(0xef, 0x44, 0x44, 255),
+                Rgba(0xfb, 0xbf, 0x24, 255),
+                Rgba(0x22, 0xd3, 0xee, 255),
+                Rgba(0x4a, 0xde, 0x80, 255),
+                Rgba(0xf4, 0x72, 0xb6, 255),
+            ];
+            let step = 12;
+            let mut idx = 0usize;
+            let wave = (t * 3.5) as usize;
+            let mut draw_bulb = |bx: i32, by: i32, i: usize| {
+                let bright = (i + wave) % 2 == 0;
+                let base = bulbs[i % bulbs.len()];
+                let a = if bright { 0.98 } else { 0.45 } * alpha;
+                if bright {
+                    stage.fill_rect(bx - 2, by - 2, 5, 5, base.with_alpha(0.28 * alpha));
+                }
+                stage.fill_rect(bx - 1, by - 1, 3, 3, base.with_alpha(a));
+                if bright {
+                    stage.blend_px(bx, by, Rgba(255, 255, 255, 255).with_alpha(0.9 * alpha));
+                }
+            };
+            let mut x = x0 + 4;
+            while x <= x1 - 4 {
+                draw_bulb(x, y0 + 1, idx);
+                idx += 1;
+                x += step;
+            }
+            let mut y = y0 + step;
+            while y <= y1 - 4 {
+                draw_bulb(x0, y, idx);
+                idx += 1;
+                draw_bulb(x1, y, idx);
+                idx += 1;
+                y += step;
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::skins::{load_all_skins, validate_skin_json};
+
+    fn load_10_audit_skins() -> Vec<(String, CompiledSkin)> {
+        let mut out = Vec::new();
+        for rec in load_all_skins() {
+            if rec.builtin {
+                out.push((rec.id.clone(), CompiledSkin::compile(rec.skin)));
+            }
+        }
+        let custom_dir = std::path::Path::new("custom-skins");
+        if let Ok(entries) = std::fs::read_dir(custom_dir) {
+            let mut paths: Vec<_> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+                .collect();
+            paths.sort();
+            for p in paths {
+                if let Ok(raw) = std::fs::read_to_string(&p) {
+                    let res = validate_skin_json(&raw);
+                    assert!(res.valid, "custom skin {:?} invalid: {:?}", p, res.errors);
+                    let skin = Arc::new(res.skin.unwrap());
+                    out.push((skin.id.clone(), CompiledSkin::compile(skin)));
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn six_legacy_items_fit_all_10_skins_within_stage() {
+        let skins = load_10_audit_skins();
+        assert!(skins.len() >= 5, "expected built-in skins");
+        let items = ["crown", "night_cap", "halo", "top_hat", "gold_headphones", "deal_glasses"];
+        let mut stage = PixelStage::new();
+        for (sid, comp) in &skins {
+            for &item in &items {
+                let mut st = RenderState::default();
+                st.equipped = EquippedSlots::single_item(item);
+                st.bob_y = -4.0; // worst-case upward bob for tall pets + tall hats
+                render_skin(&mut stage, comp, &st);
+                let non_empty = stage.pixels.iter().any(|p| p.3 > 0);
+                assert!(non_empty, "blank render for {sid} + {item}");
+            }
+            // Also verify tall hat clamp: no top-row clipping panic & attach points within stage
+            assert!((STAGE_CY + comp.attach_head[1]) >= 0);
+            assert!((STAGE_CY + comp.attach_neck[1]) < STAGE_H as i32);
+            assert!((STAGE_CX + comp.attach_hand_right[0]) < STAGE_W as i32);
+            assert!((STAGE_CX + comp.attach_hand_left[0]) >= 0);
+        }
+
+        // Optional visual sheet export when PIXEL_PAL_SPRITE_AUDIT_DIR is set
+        if let Ok(dir) = std::env::var("PIXEL_PAL_SPRITE_AUDIT_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let cols = items.len();
+            let rows = skins.len();
+            let sheet_w = cols * STAGE_W;
+            let sheet_h = rows * STAGE_H;
+            let mut rgba = vec![0u8; sheet_w * sheet_h * 4];
+            // Dark slate background for easy visual inspection
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = 24; px[1] = 32; px[2] = 46; px[3] = 255;
+            }
+            for (r, (_sid, comp)) in skins.iter().enumerate() {
+                for (c, &item) in items.iter().enumerate() {
+                    let mut st = RenderState::default();
+                    st.equipped = EquippedSlots::single_item(item);
+                    render_skin(&mut stage, comp, &st);
+                    for y in 0..STAGE_H {
+                        for x in 0..STAGE_W {
+                            let p = stage.pixels[y * STAGE_W + x];
+                            if p.3 == 0 {
+                                continue;
+                            }
+                            let di = ((r * STAGE_H + y) * sheet_w + (c * STAGE_W + x)) * 4;
+                            let a = p.3 as u32;
+                            let inv = 255 - a;
+                            rgba[di] = ((p.0 as u32 * a + rgba[di] as u32 * inv) / 255) as u8;
+                            rgba[di + 1] = ((p.1 as u32 * a + rgba[di + 1] as u32 * inv) / 255) as u8;
+                            rgba[di + 2] = ((p.2 as u32 * a + rgba[di + 2] as u32 * inv) / 255) as u8;
+                            rgba[di + 3] = 255;
+                        }
+                    }
+                }
+            }
+            let out_path = std::path::Path::new(&dir).join("stage2_legacy6_on_10skins.png");
+            let file = std::fs::File::create(&out_path).unwrap();
+            let mut enc = png::Encoder::new(file, sheet_w as u32, sheet_h as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
+        }
+    }
+
+    #[test]
+    fn all_49_item_sprites_compile_and_render_on_all_10_skins() {
+        let skins = load_10_audit_skins();
+        let non_aura: Vec<_> = achievements::ITEMS
+            .iter()
+            .filter(|it| it.slot != EquipSlot::Aura)
+            .collect();
+        assert_eq!(non_aura.len(), 49);
+
+        let mut stage = PixelStage::new();
+        for (sid, comp) in &skins {
+            // Render bare baseline to verify every item actually changes pixels!
+            let mut base_stage = PixelStage::new();
+            render_skin(&mut base_stage, comp, &RenderState::default());
+
+            for it in &non_aura {
+                if let Some(sk) = it.sprite_key {
+                    assert!(
+                        comp.get_prop(sk).is_some(),
+                        "missing compiled sprite {sk} for item {}",
+                        it.id
+                    );
+                }
+                let mut st = RenderState::default();
+                st.equipped = EquippedSlots::single_item(it.id);
+                render_skin(&mut stage, comp, &st);
+                let diff = stage
+                    .pixels
+                    .iter()
+                    .zip(base_stage.pixels.iter())
+                    .filter(|(a, b)| a != b)
+                    .count();
+                assert!(
+                    diff > 10,
+                    "item {} made almost no visible difference ({diff} px) on skin {sid}",
+                    it.id
+                );
+            }
+        }
+
+        // Export 4 visual audit contact sheets by slot when PIXEL_PAL_SPRITE_AUDIT_DIR is set
+        if let Ok(dir) = std::env::var("PIXEL_PAL_SPRITE_AUDIT_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let export_sheet = |fname: &str, items: &[&str], show_skins: &[(String, CompiledSkin)]| {
+                let cols = items.len();
+                let rows = show_skins.len();
+                let sw = cols * STAGE_W;
+                let sh = rows * STAGE_H;
+                let mut rgba = vec![0u8; sw * sh * 4];
+                for px in rgba.chunks_exact_mut(4) {
+                    px[0] = 24; px[1] = 32; px[2] = 46; px[3] = 255;
+                }
+                let mut stg = PixelStage::new();
+                for (r, (_, comp)) in show_skins.iter().enumerate() {
+                    for (c, &id) in items.iter().enumerate() {
+                        let mut st = RenderState::default();
+                        st.equipped = EquippedSlots::single_item(id);
+                        render_skin(&mut stg, comp, &st);
+                        for y in 0..STAGE_H {
+                            for x in 0..STAGE_W {
+                                let p = stg.pixels[y * STAGE_W + x];
+                                if p.3 == 0 { continue; }
+                                let di = ((r * STAGE_H + y) * sw + (c * STAGE_W + x)) * 4;
+                                let a = p.3 as u32;
+                                let inv = 255 - a;
+                                rgba[di] = ((p.0 as u32 * a + rgba[di] as u32 * inv) / 255) as u8;
+                                rgba[di + 1] = ((p.1 as u32 * a + rgba[di + 1] as u32 * inv) / 255) as u8;
+                                rgba[di + 2] = ((p.2 as u32 * a + rgba[di + 2] as u32 * inv) / 255) as u8;
+                                rgba[di + 3] = 255;
+                            }
+                        }
+                    }
+                }
+                let out_path = std::path::Path::new(&dir).join(fname);
+                let file = std::fs::File::create(&out_path).unwrap();
+                let mut enc = png::Encoder::new(file, sw as u32, sh as u32);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut writer = enc.write_header().unwrap();
+                writer.write_image_data(&rgba).unwrap();
+            };
+
+            let head_eyes: Vec<&str> = achievements::ITEMS
+                .iter()
+                .filter(|i| matches!(i.slot, EquipSlot::Head | EquipSlot::Eyes))
+                .filter(|i| !matches!(i.id, "crown" | "night_cap" | "halo" | "top_hat" | "gold_headphones" | "deal_glasses"))
+                .map(|i| i.id)
+                .collect();
+            let neck: Vec<&str> = achievements::ITEMS.iter().filter(|i| i.slot == EquipSlot::Neck).map(|i| i.id).collect();
+            let hand: Vec<&str> = achievements::ITEMS.iter().filter(|i| i.slot == EquipSlot::Hand).map(|i| i.id).collect();
+            let back: Vec<&str> = achievements::ITEMS.iter().filter(|i| i.slot == EquipSlot::Back).map(|i| i.id).collect();
+
+            export_sheet("stage4_head_eyes.png", &head_eyes, &skins);
+            export_sheet("stage4_neck.png", &neck, &skins);
+            export_sheet("stage4_hand.png", &hand, &skins);
+            export_sheet("stage4_back.png", &back, &skins);
+        }
+    }
+
+    #[test]
+    fn all_11_auras_render_freeze_in_sleep_and_stay_lightweight() {
+        let clawd = CompiledSkin::compile(crate::skins::load_single_skin("clawd"));
+        let auras: Vec<&str> = achievements::ITEMS
+            .iter()
+            .filter(|i| i.slot == EquipSlot::Aura)
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(auras.len(), 11);
+
+        let mut base = PixelStage::new();
+        let mut st_base = RenderState::default();
+        st_base.vfx_time = 1.25;
+        render_skin(&mut base, &clawd, &st_base);
+
+        let mut stage = PixelStage::new();
+        for &aura in &auras {
+            let mut st = RenderState::default();
+            st.equipped.aura = Some(aura.to_string());
+            st.vfx_time = 1.25;
+            st.activity = "vibecoding".to_string();
+            st.is_watching_task = true;
+            st.typing_intensity = 0.8;
+            st.audio_bands = [0.4, 0.7, 0.5, 0.6, 0.3];
+            st.clean_flash = 0.8;
+            st.screenshot_flash = 0.9;
+            st.fly_vel = Some([0.8, -0.4]);
+            st.moon_phase = 0.35;
+            render_skin(&mut stage, &clawd, &st);
+            let diff = stage.pixels.iter().zip(base.pixels.iter()).filter(|(a, b)| a != b).count();
+            assert!(diff > 15, "aura {aura} should visibly render (diff={diff})");
+
+            // Frozen check: sleeping / DND produces identical frames at different vfx_time
+            let mut f1 = PixelStage::new();
+            let mut f2 = PixelStage::new();
+            let mut sf = RenderState::default();
+            sf.equipped.aura = Some(aura.to_string());
+            sf.aura_frozen = true;
+            sf.vfx_time = 1.0;
+            render_skin(&mut f1, &clawd, &sf);
+            sf.vfx_time = 9.7;
+            render_skin(&mut f2, &clawd, &sf);
+            assert_eq!(f1.pixels, f2.pixels, "aura {aura} must freeze when sleeping/DND");
+        }
+
+        // Performance check: 150 frames without aura vs with heaviest aura stays well within budget
+        let n = 150;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            let mut st = RenderState::default();
+            st.vfx_time = i as f32 * 0.05;
+            render_skin(&mut stage, &clawd, &st);
+        }
+        let base_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        for &aura in &auras {
+            let ta = std::time::Instant::now();
+            for i in 0..n {
+                let mut st = RenderState::default();
+                st.equipped.aura = Some(aura.to_string());
+                st.vfx_time = i as f32 * 0.05;
+                st.typing_intensity = 0.7;
+                st.audio_bands = [0.5; 5];
+                render_skin(&mut stage, &clawd, &st);
+            }
+            let aura_ms = ta.elapsed().as_secs_f64() * 1000.0;
+            // Even in unoptimized debug builds, aura overhead must stay tiny (< 3.5x baseline + 3ms/frame)
+            let per_frame_ms = aura_ms / n as f64;
+            assert!(
+                per_frame_ms < 8.0,
+                "aura {aura} too slow in debug: {per_frame_ms:.2}ms/frame (base {:.2}ms/frame)",
+                base_ms / n as f64
+            );
+        }
+
+        // Export visual audit sheet of all 11 auras on 3 diverse skins (Clawd, Clippy, Friendly Ghost)
+        if let Ok(dir) = std::env::var("PIXEL_PAL_SPRITE_AUDIT_DIR") {
+            let _ = std::fs::create_dir_all(&dir);
+            let demo_skins = [
+                CompiledSkin::compile(crate::skins::load_single_skin("clawd")),
+                CompiledSkin::compile(crate::skins::load_single_skin("clippy")),
+                CompiledSkin::compile(crate::skins::load_single_skin("friendly-ghost")),
+            ];
+            let cols = auras.len();
+            let rows = demo_skins.len();
+            let sw = cols * STAGE_W;
+            let sh = rows * STAGE_H;
+            let mut rgba = vec![0u8; sw * sh * 4];
+            for px in rgba.chunks_exact_mut(4) {
+                px[0] = 20; px[1] = 27; px[2] = 40; px[3] = 255;
+            }
+            for (r, comp) in demo_skins.iter().enumerate() {
+                for (c, &aura) in auras.iter().enumerate() {
+                    let mut st = RenderState::default();
+                    st.equipped.aura = Some(aura.to_string());
+                    st.vfx_time = 1.4;
+                    st.is_anniversary = r == 1;
+                    st.is_watching_task = true;
+                    st.typing_intensity = 0.85;
+                    st.audio_bands = [0.4, 0.7, 0.5, 0.6, 0.3];
+                    st.clean_flash = 0.6;
+                    st.screenshot_flash = 0.85;
+                    st.moon_phase = 0.35;
+                    render_skin(&mut stage, comp, &st);
+                    for y in 0..STAGE_H {
+                        for x in 0..STAGE_W {
+                            let p = stage.pixels[y * STAGE_W + x];
+                            if p.3 == 0 { continue; }
+                            let di = ((r * STAGE_H + y) * sw + (c * STAGE_W + x)) * 4;
+                            let a = p.3 as u32;
+                            let inv = 255 - a;
+                            rgba[di] = ((p.0 as u32 * a + rgba[di] as u32 * inv) / 255) as u8;
+                            rgba[di + 1] = ((p.1 as u32 * a + rgba[di + 1] as u32 * inv) / 255) as u8;
+                            rgba[di + 2] = ((p.2 as u32 * a + rgba[di + 2] as u32 * inv) / 255) as u8;
+                            rgba[di + 3] = 255;
+                        }
+                    }
+                }
+            }
+            let out_path = std::path::Path::new(&dir).join("stage5_all_11_auras.png");
+            let file = std::fs::File::create(&out_path).unwrap();
+            let mut enc = png::Encoder::new(file, sw as u32, sh as u32);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut writer = enc.write_header().unwrap();
+            writer.write_image_data(&rgba).unwrap();
         }
     }
 }

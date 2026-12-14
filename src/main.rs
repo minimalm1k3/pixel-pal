@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(dead_code)]
 
+mod accessory_sprites;
 mod achievements;
 mod activity;
 mod activity_sprites;
@@ -1786,10 +1787,21 @@ unsafe extern "system" fn main_wnd_proc(
                 let now_stage = over_pet || over_mp;
                 if now_stage {
                     app.companion.hover_leave_at = None;
-                    app.companion.hovered_pet = over_pet;
+                    app.companion.set_hovered_pet(over_pet);
                     app.companion.hovered_ui = over_mp;
-                } else if prev_stage && !app.companion.hovered_radial && app.companion.hover_leave_at.is_none() {
-                    app.companion.hover_leave_at = Some(Instant::now() + Duration::from_millis(280));
+                    if over_pet && !app.companion.is_radial_active() {
+                        app.adjust_timer_rate();
+                    }
+                } else if prev_stage && !app.companion.hovered_radial {
+                    if prev_radial || app.companion.hovered_ui {
+                        if app.companion.hover_leave_at.is_none() {
+                            app.companion.hover_leave_at = Some(Instant::now() + Duration::from_millis(280));
+                        }
+                    } else {
+                        app.companion.set_hovered_pet(false);
+                        app.companion.hovered_ui = false;
+                        app.companion.hover_leave_at = None;
+                    }
                 }
 
                 let action_changed = top_hit != app.last_hovered_action;
@@ -1831,8 +1843,14 @@ unsafe extern "system" fn main_wnd_proc(
                     if (app.companion.hovered_pet || app.companion.hovered_ui)
                         && !app.companion.hovered_radial
                     {
-                        app.companion.hover_leave_at =
-                            Some(Instant::now() + Duration::from_millis(280));
+                        if app.companion.is_radial_active() || app.companion.hovered_ui {
+                            app.companion.hover_leave_at =
+                                Some(Instant::now() + Duration::from_millis(280));
+                        } else {
+                            app.companion.set_hovered_pet(false);
+                            app.companion.hovered_ui = false;
+                            app.companion.hover_leave_at = None;
+                        }
                     }
                     let had_action = app.last_hovered_action.take().is_some();
                     if had_action
@@ -1868,7 +1886,7 @@ unsafe extern "system" fn main_wnd_proc(
 
                 if !app.companion.drag_moved {
                     app.companion.radial_suppressed = true;
-                    app.companion.hovered_pet = false;
+                    app.companion.set_hovered_pet(false);
                     app.companion.hovered_radial = false;
                     app.companion.hover_leave_at = None;
                     app.hide_radial_immediate();

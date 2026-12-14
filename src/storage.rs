@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -152,6 +153,8 @@ pub struct AppSettings {
     pub scale: f64,
     #[serde(default = "default_one")]
     pub opacity: f64,
+    #[serde(default = "default_radial_hover_delay_ms")]
+    pub radial_hover_delay_ms: u32,
     #[serde(default = "default_true")]
     pub follow_cursor: bool,
     #[serde(default = "default_true")]
@@ -234,6 +237,9 @@ fn default_skin_id() -> String {
 fn default_one() -> f64 {
     1.0
 }
+fn default_radial_hover_delay_ms() -> u32 {
+    250
+}
 fn default_break_interval() -> u32 {
     45
 }
@@ -283,6 +289,7 @@ impl Default for AppSettings {
             active_skin_id: default_skin_id(),
             scale: 1.0,
             opacity: 1.0,
+            radial_hover_delay_ms: default_radial_hover_delay_ms(),
             follow_cursor: true,
             hide_in_fullscreen: true,
             dock_to_taskbar: false,
@@ -331,6 +338,7 @@ impl AppSettings {
     pub fn clamp_fields(&mut self) {
         self.scale = self.scale.clamp(0.5, 2.5);
         self.opacity = self.opacity.clamp(0.25, 1.0);
+        self.radial_hover_delay_ms = self.radial_hover_delay_ms.min(1500);
         self.break_interval_min = self.break_interval_min.clamp(1, 240);
         self.idle_reset_min = self.idle_reset_min.clamp(1, 30);
         self.escalate_after_min = self.escalate_after_min.clamp(1, 60);
@@ -378,34 +386,54 @@ pub struct CustomSkinEntry {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
 pub struct AchievementStats {
-    #[serde(default)]
     pub night_work_sec: u64,
-    #[serde(default)]
     pub music_sec: u64,
-    #[serde(default)]
     pub clean_count: u64,
-    #[serde(default)]
     pub vibe_sec: u64,
-    #[serde(default)]
     pub breaks_taken: u64,
-    #[serde(default)]
     pub total_active_sec: u64,
-    #[serde(default)]
     pub drops_eaten: u64,
-    #[serde(default)]
     pub watches_completed: u64,
+    pub days_together: u64,
+    pub throws: u64,
+    pub screenshots: u64,
+    pub best_cpm: u32,
+    pub breaks_in_row: u32,
+    pub punishments_seen: Vec<String>,
+    pub last_active_date: Option<String>,
+    pub first_date: Option<String>,
+    pub multi_task_sec: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", default)]
+pub struct DailyAchTracker {
+    pub date: String,
+    pub active_sec: u64,
+    pub day_credited: bool,
+    pub pokes: u32,
+    pub vibe_sec: u64,
+    pub music_sec: u64,
+    pub night_work_sec: u64,
+    pub breaks_taken: u64,
+    pub clean_count: u64,
+    pub watches_completed: u64,
+    pub throws: u64,
+    pub screenshots: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct AchievementsData {
-    #[serde(default)]
+    pub schema_version: u32,
     pub stats: AchievementStats,
-    #[serde(default)]
+    pub levels: BTreeMap<String, u8>,
+    pub secrets: Vec<String>,
+    pub equipped: BTreeMap<String, String>,
+    pub today: DailyAchTracker,
     pub unlocked: Vec<String>,
-    #[serde(default)]
     pub equipped_accessory: Option<String>,
 }
 
@@ -554,7 +582,15 @@ pub fn save_achievements(data: &AchievementsData) -> Result<(), String> {
     let dir = data_dir()?;
     let path = dir.join("achievements.json");
     let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-    fs::write(path, json).map_err(|e| e.to_string())?;
+    let tmp = dir.join("achievements.json.tmp");
+    if fs::write(&tmp, &json).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            fs::write(&path, &json).map_err(|e| e.to_string())?;
+        }
+    } else {
+        fs::write(&path, &json).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
