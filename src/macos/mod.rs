@@ -1,7 +1,7 @@
 use std::ffi::{c_char, CStr};
 extern "C" {
     fn pal_string(key: i32) -> *mut c_char;
-    fn free(ptr: *mut c_char);
+    fn free(ptr: *mut std::ffi::c_void);
     fn pal_count(kind: i32) -> u32;
     fn pal_run();
 }
@@ -12,7 +12,7 @@ pub fn string(key: i32) -> String {
             return String::new();
         }
         let s = CStr::from_ptr(p).to_string_lossy().into_owned();
-        free(p);
+        free(p.cast());
         s
     }
 }

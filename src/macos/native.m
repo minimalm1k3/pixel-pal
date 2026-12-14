@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <QuartzCore/QuartzCore.h>
+#import <CoreText/CoreText.h>
 #import <unistd.h>
 #import <CoreAudio/CoreAudio.h>
 #import <IOKit/ps/IOPowerSources.h>
@@ -8,10 +9,6 @@
 
 static NSString *string(const void *p, size_t n) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
-}
-static NSColor *color(uint32_t c) {
-    return [NSColor colorWithSRGBRed:(c>>24)/255. green:((c>>16)&255)/255.
-        blue:((c>>8)&255)/255. alpha:(c&255)/255.];
 }
 static CGContextRef bitmap(void *pixels,int w,int h) {
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
@@ -75,21 +72,37 @@ void pal_bitmap(CGContextRef c,void *data,uint32_t sw,uint32_t sh,float x,float 
 typedef struct {float size; int weight,align; bool center,wrap,mono;} Format;
 void pal_text(CGContextRef c,const void *p,size_t n,const Format *f,float x,float y,float w,float h,uint32_t rgba,float *size) {
     @autoreleasepool {
-        NSFontWeight wt=f->weight==2?NSFontWeightBold:f->weight?NSFontWeightSemibold:NSFontWeightRegular;
-        NSFont *font=f->mono?[NSFont monospacedSystemFontOfSize:f->size weight:wt]:[NSFont systemFontOfSize:f->size weight:wt];
-        NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
-        style.alignment=f->align==1?NSTextAlignmentCenter:f->align==2?NSTextAlignmentRight:NSTextAlignmentLeft;
-        style.lineBreakMode=f->wrap?NSLineBreakByWordWrapping:NSLineBreakByTruncatingTail;
-        NSDictionary *attrs=@{NSFontAttributeName:font,NSParagraphStyleAttributeName:style,NSForegroundColorAttributeName:color(rgba)};
-        NSString *s=string(p,n);
-        NSStringDrawingOptions opts=NSStringDrawingUsesLineFragmentOrigin|NSStringDrawingUsesFontLeading;
-        NSRect bounds=[s boundingRectWithSize:NSMakeSize(w,h) options:opts attributes:attrs];
-        if (size) {size[0]=ceil(bounds.size.width);size[1]=ceil(bounds.size.height);return;}
-        if (f->center) y+=MAX(0,(h-ceil(bounds.size.height))/2);
-        [NSGraphicsContext saveGraphicsState];
-        NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithCGContext:c flipped:YES];
-        [s drawWithRect:NSMakeRect(x,y,w,h) options:opts attributes:attrs];
-        [NSGraphicsContext restoreGraphicsState];
+        if (w<=0 || h<=0 || n==0) {if(size){size[0]=0;size[1]=0;}return;}
+        CTFontRef font=CTFontCreateWithName(f->mono?
+            (f->weight?CFSTR("Menlo-Bold"):CFSTR("Menlo-Regular")):
+            (f->weight?CFSTR("HelveticaNeue-Bold"):CFSTR("HelveticaNeue")), f->size, NULL);
+        CTTextAlignment align=f->align==1?kCTTextAlignmentCenter:f->align==2?kCTTextAlignmentRight:kCTTextAlignmentLeft;
+        CTLineBreakMode mode=f->wrap?kCTLineBreakByWordWrapping:kCTLineBreakByTruncatingTail;
+        CTParagraphStyleSetting options[]={
+            {kCTParagraphStyleSpecifierAlignment,sizeof(align),&align},
+            {kCTParagraphStyleSpecifierLineBreakMode,sizeof(mode),&mode}
+        };
+        CTParagraphStyleRef style=CTParagraphStyleCreate(options,2);
+        CGColorRef fg=CGColorCreateSRGB((rgba>>24)/255.,((rgba>>16)&255)/255.,((rgba>>8)&255)/255.,(rgba&255)/255.);
+        NSDictionary *attrs=@{(__bridge NSString*)kCTFontAttributeName:(__bridge id)font,
+            (__bridge NSString*)kCTParagraphStyleAttributeName:(__bridge id)style,
+            (__bridge NSString*)kCTForegroundColorAttributeName:(__bridge id)fg};
+        NSAttributedString *text=[[NSAttributedString alloc] initWithString:string(p,n) attributes:attrs];
+        CTFramesetterRef fs=CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+        CGSize fit=CTFramesetterSuggestFrameSizeWithConstraints(fs,CFRangeMake(0,0),NULL,CGSizeMake(w,CGFLOAT_MAX),NULL);
+        if(size){size[0]=ceil(fit.width);size[1]=MIN(h,ceil(fit.height));}
+        else {
+            CGContextSaveGState(c); CGContextClipToRect(c,CGRectMake(x,y,w,h));
+            if(f->center)y+=MAX(0,(h-ceil(fit.height))/2);
+            CGFloat height=MAX(h,ceil(fit.height)+2);
+            CGContextTranslateCTM(c,x,y+height);CGContextScaleCTM(c,1,-1);
+            CGContextSetTextMatrix(c,CGAffineTransformIdentity);
+            CGPathRef path=CGPathCreateWithRect(CGRectMake(0,0,w,height),NULL);
+            CTFrameRef frame=CTFramesetterCreateFrame(fs,CFRangeMake(0,0),path,NULL);
+            CTFrameDraw(frame,c);
+            CFRelease(frame);CGPathRelease(path);CGContextRestoreGState(c);
+        }
+        CFRelease(fs);CGColorRelease(fg);CFRelease(style);CFRelease(font);
     }
 }
 static NSSound *chime;
@@ -292,7 +305,7 @@ static NSPanel *overlays[4];
 static NSWindow *panels[3];
 static NSStatusItem *statusItem;
 static EventHotKeyRef keys[4];
-static const int codes[]={
+static const uint32_t codes[]={
 65,83,68,70,72,71,90,88,67,86,0,66,81,87,69,82,89,84,49,50,51,52,54,53,187,57,55,189,56,48,221,79,
 85,219,73,80,13,76,74,222,75,186,220,188,191,78,77,190,9,32,192,8,0,27,0,0,0,0,0,0,0,0,0,0,
 128,110,0,106,0,107,0,0,0,0,0,111,13,0,109,129,130,0,96,97,98,99,100,101,102,103,0,104,105,0,0,0,0,0,
@@ -302,9 +315,9 @@ bool pal_bind(int id,uint32_t mods,uint32_t vk){
     int i=id-1001;if(i<0||i>3)return false;
     EventHotKeyRef next=NULL;
     if(vk){
-        int k=0;
-        while(k<sizeof(codes)/sizeof(int)&&codes[k]!=vk)k++;
-        if(k==sizeof(codes)/sizeof(int))return false;
+        size_t k=0;
+        while(k<sizeof(codes)/sizeof(codes[0])&&codes[k]!=vk)k++;
+        if(k==sizeof(codes)/sizeof(codes[0]))return false;
         EventHotKeyID hot={'PPal',(UInt32)id};
         if(RegisterEventHotKey(k,mods,hot,GetApplicationEventTarget(),0,&next))return false;
     }
@@ -312,6 +325,7 @@ bool pal_bind(int id,uint32_t mods,uint32_t vk){
     keys[i]=next;return true;
 }
 static OSStatus shortcut(EventHandlerCallRef handler,EventRef e,void *user) {
+    (void)handler; (void)user;
     EventHotKeyID key;
     if(GetEventParameter(e,kEventParamDirectObject,typeEventHotKeyID,NULL,sizeof(key),NULL,&key))return eventNotHandledErr;
     rust_event(10,key.id,0);return noErr;
@@ -343,7 +357,7 @@ uint32_t pal_mods(void) {return (uint32_t)(NSEvent.modifierFlags>>16);}
 - (void)key:(NSEvent*)e kind:(int)kind {
     if(self.panel<0)return;
     const char *s=e.characters.UTF8String;
-    rust_panel(self.panel,kind,0,0,e.keyCode<sizeof(codes)/sizeof(int)?codes[e.keyCode]:0,s,s?strlen(s):0);
+    rust_panel(self.panel,kind,0,0,e.keyCode<sizeof(codes)/sizeof(codes[0])?codes[e.keyCode]:0,s,s?strlen(s):0);
 }
 - (void)keyDown:(NSEvent*)e{[self key:e kind:5];}
 - (void)keyUp:(NSEvent*)e{[self key:e kind:6];}
