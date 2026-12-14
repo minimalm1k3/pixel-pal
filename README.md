@@ -141,4 +141,4 @@ To build the Android companion app (`android/`), open it in Android Studio or ru
 
 ## License
 
-MIT
+[MIT](LICENSE)

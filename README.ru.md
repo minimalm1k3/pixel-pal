@@ -141,4 +141,4 @@ cargo build --release   # сборка target/release/pixel-pal.exe
 
 ## Лицензия
 
-MIT
+[MIT](LICENSE)
