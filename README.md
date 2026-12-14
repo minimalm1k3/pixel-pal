@@ -22,20 +22,6 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 
 ---
 
-## Windows 2.2.2
-
-Settings are now grouped by category. Press **Ctrl + F** in Settings, search in English or Russian, and select a result to jump to the matching control. Drop files onto the pet to copy paths, compress images or resize them. File actions and quick reminders now match Pixel Hub. Quick actions stay hidden while the Hub is open so they no longer intercept clicks.
-
-## Windows 2.2.1
-
-If another app uses **Alt + Shift + R**, Pixel Pal tries **Ctrl + Alt + Shift + R** and then other available shortcuts. Check the active combination in Settings → Reminders. Click it to record a shortcut or pick a preset. Esc cancels. Conflicts leave your working shortcut intact. Activity history and daily memory summaries are kept indefinitely. Statistics defaults to the last 30 days. Select 7 days, a calendar month, quarter, year, custom range or all time. Totals include both dates.
-
-## New in 2.2.0 — I remember you
-
-- **Memory** is opt-in. Enable it in Settings to let your pal learn your schedule, routines, favorite apps and music. Open “What I know about you” to see the evidence, forget individual facts, exclude apps or clear all memories. The default limit is one personal comment per day.
-- **Reminders** open above your pal. Click the alarm in the pet menu, choose “Remind me” from the tray or press **Alt + Shift + R**. Try “in 20 minutes check the oven” or “tomorrow at 10 meeting”, or select a delay. Check the preview and press Enter. Manage upcoming and missed reminders in Settings. Games, calls, fullscreen apps and Do Not Disturb defer delivery. Mark a reminder done or snooze it for 5 or 15 minutes on Windows or the paired Android display.
-- **Find my cursor** by shaking the mouse. Your pal grabs a flashlight and a ring lights up around the pointer. Adjust sensitivity, duration, color and the optional shortcut in Display & System.
-
 ## What it can do
 
 ### It reacts to what you're doing
@@ -59,6 +45,9 @@ If another app uses **Alt + Shift + R**, Pixel Pal tries **Ctrl + Alt + Shift + 
 
 ### It helps you out
 
+- **Memory** is opt-in. Enable it in Settings to let your pal learn your schedule, routines, favorite apps and music. Open “What I know about you” to see the evidence, forget individual facts, exclude apps or clear all memories. The default limit is one personal comment per day.
+- **Reminders** open above your pal. Click the alarm in the pet menu, choose “Remind me” from the tray or press **Alt + Shift + R**. Try “in 20 minutes check the oven” or “tomorrow at 10 meeting”, or select a delay. Check the preview and press Enter. Manage upcoming and missed reminders in Settings. Games, calls, fullscreen apps and Do Not Disturb defer delivery. Mark a reminder done or snooze it for 5 or 15 minutes on Windows or the paired Android display.
+- **Find my cursor** by shaking the mouse. Your pal grabs a flashlight and a ring lights up around the pointer. Adjust sensitivity, duration, color and the optional shortcut in Display & System.
 - **Screenshots.** Press a hotkey (Alt + Shift + S by default), select an area or click to take the whole monitor. Then draw arrows, lines and freehand, add text, black out or pixelate private bits, and copy with Ctrl+C or save to a file. You can set your own hotkeys.
 - **PC Monitor.** An optional pixel-art HUD above the pet showing live CPU, RAM, GPU, VRAM, disk I/O and free space, network speed, battery and uptime. Click-through and hides automatically whenever a speech bubble appears.
 - **Break reminders.** It counts the time you actually spend at the PC and nudges you to stand up and stretch. Gently at first, then more insistently.
@@ -72,6 +61,7 @@ If another app uses **Alt + Shift + R**, Pixel Pal tries **Ctrl + Alt + Shift + 
 
 ### Make it yours
 
+- Press **Ctrl + F** in Settings to find a control in English or Russian.
 - Pick one of the built-in characters, or create your own (see below).
 - Stand it right on top of the taskbar, or put it anywhere on the screen. Resize it with Ctrl + mouse wheel.
 - Russian and English, light and dark themes, Do Not Disturb mode, start with Windows, auto-hide in fullscreen games and videos.
