@@ -310,7 +310,10 @@ impl SettingsWindow {
         );
         let edited = field.changed();
         self.search.repaint |= edited || field.gained_focus() || field.lost_focus();
-        if ui.input_mut(|i| i.consume_key(Modifiers::CTRL, Key::F)) {
+        if ui.input_mut(|i| {
+            i.consume_key(Modifiers::CTRL, Key::F)
+                || (cfg!(target_os = "macos") && i.consume_key(Modifiers::COMMAND, Key::F))
+        }) {
             field.request_focus();
             self.search.repaint = true;
         }

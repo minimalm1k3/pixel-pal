@@ -750,6 +750,11 @@ pub fn open_or_focus(
         win.personal.focus = true;
         win.sync_preview_flag();
         win.render_frame();
+        #[cfg(target_os = "macos")]
+        {
+            // The first timer tick uploads the framebuffer to the new AppKit layer.
+            win.dirty = true;
+        }
 
         slot.with(|c| {
             *c.borrow_mut() = Some(win);
@@ -1944,6 +1949,15 @@ impl SettingsWindow {
             img,
             TextureOptions::NEAREST,
         ));
+    }
+
+    fn needs_timer_frame(&mut self) -> bool {
+        self.search.expire()
+            || matches!(self.tab, SettingsTab::Skins | SettingsTab::Studio)
+            || (matches!(self.tab, SettingsTab::Reminders | SettingsTab::Quick | SettingsTab::Memory)
+                && self.personal.refresh())
+            || self.dirty
+            || self.toast.is_some()
     }
 
     fn render_frame(&mut self) {
@@ -5362,6 +5376,10 @@ fn format_hotkey_display(raw: &str) -> String {
             let p = part.trim();
             if p.eq_ignore_ascii_case("Control") || p.eq_ignore_ascii_case("CommandOrControl") {
                 "Ctrl"
+            } else if cfg!(target_os = "macos") && p.eq_ignore_ascii_case("Alt") {
+                "Option"
+            } else if cfg!(target_os = "macos") && p.eq_ignore_ascii_case("Win") {
+                "Cmd"
             } else if p.eq_ignore_ascii_case("PrintScreen") {
                 "PrtSc"
             } else if let Some(rest) = p.strip_prefix("Key") {
@@ -5489,14 +5507,7 @@ unsafe fn panel_proc(
                 slot.with(|c| {
                     if let Ok(mut guard) = c.try_borrow_mut() {
                         if let Some(win) = guard.as_mut() {
-                            if win.search.expire() || matches!(win.tab, SettingsTab::Skins | SettingsTab::Studio)
-                                || (matches!(
-                                    win.tab,
-                                    SettingsTab::Reminders | SettingsTab::Quick | SettingsTab::Memory
-                                ) && win.personal.refresh())
-                                || win.dirty
-                                || win.toast.is_some()
-                            {
+                            if win.needs_timer_frame() {
                                 win.dirty = true;
                                 let _ = InvalidateRect(hwnd, None, false);
                             }
@@ -5999,7 +6010,6 @@ mod tests {
             }
         }
 
-        #[cfg(windows)]
         if let Some(ref dir) = out_dir {
             let save_png = |win: &SettingsWindow, fname: &str| {
                 let (w, h) = (win.width, win.height);
@@ -6173,7 +6183,7 @@ mod tests {
                         save_png(&win,&format!("clicked_{name}_{theme}.png"));
                         if name=="reminders" {
                             assert!(win.recording_hotkey==RecordingHotkey::Reminder);
-                            if theme=="dark" {
+                            if cfg!(windows) && theme=="dark" {
                                 assert!(win.handle_hotkey_record(0x87));
                                 assert!(win.recording_hotkey==RecordingHotkey::None);
                                 let saved = storage::load_settings().reminder_hotkey;

@@ -31,8 +31,8 @@ extern "C" fn rust_panel(id: i32, kind: i32, x: f32, y: f32, key: u32, p: *const
                 if id == 0 {
                     win.preview_flag.store(false, Ordering::Relaxed);
                     let mut s = win.shared_settings.lock().unwrap();
-                    s.settings_win_w = Some(win.width as u32);
-                    s.settings_win_h = Some(win.height as u32);
+                    s.settings_win_w = Some((win.width as f32 / win.dpi_scale).round() as u32);
+                    s.settings_win_h = Some((win.height as f32 / win.dpi_scale).round() as u32);
                     let _ = storage::save_settings_file(&s);
                     win.bus.send(AppEvent::SettingsUpdated(s.clone()));
                 }
@@ -44,11 +44,20 @@ extern "C" fn rust_panel(id: i32, kind: i32, x: f32, y: f32, key: u32, p: *const
         let pos = Pos2::new(x, y);
         match kind {
             0 => {
-                let (w, h) = (x as usize, y as usize);
+                // AppKit sends pointer positions and window bounds in points.
+                // Keep the software framebuffer at the current display's pixel density.
+                let scale = if x.max(y) <= 4096. && x * y <= 4_000_000. {
+                    key.clamp(1, 2) as f32
+                } else {
+                    1.
+                };
+                let (w, h) = ((x * scale).round() as usize, (y * scale).round() as usize);
                 if w == 0 || h == 0 || w > 8192 || h > 8192 {
                     return;
                 }
-                if (w, h) != (win.width, win.height) {
+                if (w, h, scale) != (win.width, win.height, win.dpi_scale) {
+                    win.dirty = true;
+                    win.dpi_scale = scale;
                     win.width = w;
                     win.height = h;
                     win.fb.resize(w * h, [0; 4]);
@@ -57,6 +66,13 @@ extern "C" fn rust_panel(id: i32, kind: i32, x: f32, y: f32, key: u32, p: *const
                     let current = win.shared_settings.lock().unwrap();
                     win.settings.pos_x = current.pos_x;
                     win.settings.pos_y = current.pos_y;
+                }
+                if !win.needs_timer_frame()
+                    && win.pending_events.is_empty()
+                    && !win.ctx.has_requested_repaint()
+                    && win.tab != SettingsTab::Updates
+                {
+                    return;
                 }
                 win.render_frame();
                 unsafe { pal_panel_frame(id, win.fb.as_ptr().cast(), w, h) }

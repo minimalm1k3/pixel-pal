@@ -743,8 +743,15 @@ static void scheduleAnimation(void) {
           if (!overlays[0].visible || !overlays[0].contentView.layer.contents || !panels[0].visible ||
               !panels[0].contentView.layer.contents)
               exit(2);
-          [panels[0] close];
-          [NSApp terminate:nil];
+          rust_event(10, 12, 0);
+          dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (!panels[0].visible || !panels[1].visible || !panels[1].contentView.layer.contents)
+                exit(3);
+            fprintf(stderr, "AppKit smoke: separate reminder window displayed alongside settings\n");
+            [panels[1] close];
+            [panels[0] close];
+            [NSApp terminate:nil];
+          });
         });
     }
     scheduleAnimation();
@@ -757,7 +764,8 @@ static void scheduleAnimation(void) {
                                             if (panels[i].visible && !panels[i].miniaturized) {
                                                 NSSize size = panels[i].contentView.bounds.size;
                                                 renderingPanel = YES;
-                                                rust_panel(i, 0, size.width, size.height, 0, NULL, 0);
+                                                rust_panel(i, 0, size.width, size.height,
+                                                           panels[i].backingScaleFactor, NULL, 0);
                                                 renderingPanel = NO;
                                             }
                                       }];

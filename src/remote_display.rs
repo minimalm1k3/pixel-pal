@@ -343,7 +343,7 @@ fn build_qr_uri(ips: &[String], port: u16, pin: &str, pc_name: &str) -> String {
 }
 
 impl RemoteServerHandle {
-    pub fn start(
+    fn new(
         bus: EventBus,
         enabled: bool,
         port: u16,
@@ -375,15 +375,24 @@ impl RemoteServerHandle {
         let active_session_id = Arc::new(AtomicU64::new(0));
         let next_session_id = Arc::new(AtomicU64::new(1));
 
-        let handle = Self {
+        Self {
             shared,
             outbox,
             connected,
             active_session_id,
             next_session_id,
             bus,
-        };
+        }
+    }
 
+    pub fn start(
+        bus: EventBus,
+        enabled: bool,
+        port: u16,
+        token: String,
+        skin_name: String,
+    ) -> Self {
+        let handle = Self::new(bus, enabled, port, token, skin_name);
         let ws_handle = handle.clone();
         std::thread::Builder::new()
             .name("pixel-pal-remote-ws".to_string())
@@ -941,4 +950,44 @@ fn run_udp_discovery(handle: RemoteServerHandle) {
 
         std::thread::sleep(Duration::from_millis(80));
     }
+}
+
+#[test]
+fn android_display_loopback() {
+    use std::io::Read;
+    // Use an ephemeral localhost socket. No discovery, LAN listener or persisted pairing.
+    let (bus, rx) = EventBus::new();
+    let handle = RemoteServerHandle::new(bus, true, 0, String::new(), "Test".into());
+    let pin = handle.shared.lock().unwrap().pin.clone();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = handle.clone();
+    let thread = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        handle_ws_client(server, stream);
+    });
+    let stream = TcpStream::connect(addr).unwrap();
+    let timeout = Duration::from_secs(5);
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let (mut client, _) = tungstenite::client(format!("ws://{addr}/"), stream).unwrap();
+    let pair = serde_json::json!({"type":"pair", "pin":pin, "deviceName":"Display"});
+    client.send(Message::Text(pair.to_string())).unwrap();
+    let msg = client.read().unwrap();
+    let reply: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+    assert_eq!(reply["type"], "auth_ok");
+    assert_eq!(reply["protocolVersion"], 1);
+    assert!(matches!(rx.recv_timeout(timeout).unwrap(),
+        AppEvent::RemoteCommand(RemoteCommand::ClientConnected { device_name }) if device_name == "Display"));
+    handle.push_frame(&vec![Rgba(9, 17, 29, 255); 180 * 158], 180, 158, true);
+    let frame = client.read().unwrap().into_data();
+    assert_eq!(&frame[..8], &[1, 1, 180, 0, 158, 0, 0, 0]);
+    let mut pixels = Vec::new();
+    flate2::read::ZlibDecoder::new(&frame[8..]).read_to_end(&mut pixels).unwrap();
+    assert_eq!(pixels, [9, 17, 29, 255].repeat(180 * 158));
+    client.send(Message::Text(r#"{"type":"pet_tap"}"#.into())).unwrap();
+    assert!(matches!(rx.recv_timeout(timeout).unwrap(),
+        AppEvent::RemoteCommand(RemoteCommand::PetTap)));
+    client.close(None).unwrap();
+    thread.join().unwrap();
+    assert!(!handle.is_connected());
 }

@@ -237,7 +237,13 @@ impl Desktop {
         let wa = self.area();
         let c = &mut self.pet;
         match cmd {
-            ClientConnected { .. } | ClientDisconnected => settings_ui::notify_remote_changed(),
+            ClientConnected { .. } => {
+                if c.settings.sys_monitor_enabled {
+                    self.force.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                settings_ui::notify_remote_changed()
+            }
+            ClientDisconnected => settings_ui::notify_remote_changed(),
             PetTap => c.on_pet_poke(wa),
             PetShake => c.trigger_remote_shake(),
             BubbleClose(i) => {
@@ -399,7 +405,10 @@ impl Desktop {
                 }
             }
             5 if c.hub_open => c.hub_scroll = (c.hub_scroll - delta).clamp(0., c.hub_max_scroll),
-            6 => self.change(|s| s.scale += delta.signum() as f64 * 0.1),
+            6 if delta != 0.0 => self.change(|s| {
+                let next = (s.scale + delta.signum() as f64 * 0.1).clamp(0.5, 2.5);
+                s.scale = (next * 100.).round() / 100.;
+            }),
             7 | 8 => c.set_file_drag_over(kind == 7),
             _ => {}
         }
