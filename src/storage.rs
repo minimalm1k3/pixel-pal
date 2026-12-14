@@ -37,6 +37,16 @@ fn default_sys_monitor_disk() -> String {
     "C:".to_string()
 }
 
+pub fn normalize_drive_letter(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let first = trimmed.chars().next()?;
+    if first.is_ascii_alphabetic() {
+        Some(format!("{}:", first.to_ascii_uppercase()))
+    } else {
+        None
+    }
+}
+
 fn default_theme() -> String {
     "system".to_string()
 }
@@ -194,6 +204,8 @@ pub struct AppSettings {
     #[serde(default = "default_sys_monitor_disk")]
     pub sys_monitor_disk: String,
     #[serde(default)]
+    pub sys_monitor_disks: Vec<String>,
+    #[serde(default)]
     pub sys_monitor_metrics: SysMonitorMetrics,
     #[serde(default = "default_true")]
     pub remote_display_enabled: bool,
@@ -295,6 +307,7 @@ impl Default for AppSettings {
             sys_monitor_enabled: false,
             sys_monitor_interval_sec: default_sys_monitor_interval(),
             sys_monitor_disk: default_sys_monitor_disk(),
+            sys_monitor_disks: vec![default_sys_monitor_disk()],
             sys_monitor_metrics: SysMonitorMetrics::default(),
             remote_display_enabled: true,
             remote_display_mode: default_remote_display_mode(),
@@ -316,9 +329,32 @@ impl AppSettings {
         self.hub_width = self.hub_width.map(|w| w.clamp(200, 680));
         self.hub_height = self.hub_height.map(|h| h.clamp(120, 480));
         self.sys_monitor_interval_sec = self.sys_monitor_interval_sec.clamp(1, 5);
+        let disks = self.effective_sys_monitor_disks();
+        self.sys_monitor_disk = disks[0].clone();
+        self.sys_monitor_disks = disks;
         if self.language != "en" {
             self.language = "ru".to_string();
         }
+    }
+
+    /// Returns normalized, deduplicated list of drives selected for disk-space monitoring.
+    /// Falls back to legacy `sys_monitor_disk` when `sys_monitor_disks` is empty.
+    pub fn effective_sys_monitor_disks(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for raw in &self.sys_monitor_disks {
+            if let Some(d) = normalize_drive_letter(raw) {
+                if !out.contains(&d) {
+                    out.push(d);
+                }
+            }
+        }
+        if out.is_empty() {
+            out.push(
+                normalize_drive_letter(&self.sys_monitor_disk)
+                    .unwrap_or_else(default_sys_monitor_disk),
+            );
+        }
+        out
     }
 
     pub fn is_en(&self) -> bool {
@@ -552,13 +588,26 @@ pub fn write_local<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
 fn old_settings_keep_preferences_and_memory_opt_in() {
     let mut existing = serde_json::to_value(AppSettings::default()).unwrap();
     let map = existing.as_object_mut().unwrap();
-    for field in ["memory", "finder", "reminderHotkey"] {
+    for field in ["memory", "finder", "reminderHotkey", "sysMonitorDisks"] {
         map.remove(field);
     }
     map.insert("activeSkinId".into(), "friendly-ghost".into());
-    let settings: AppSettings = serde_json::from_value(existing).unwrap();
+    map.insert("sysMonitorDisk".into(), "d:".into());
+    let mut settings: AppSettings = serde_json::from_value(existing).unwrap();
+    settings.clamp_fields();
     assert_eq!(settings.active_skin_id, "friendly-ghost");
     assert_eq!(settings.memory.consent, None);
     assert!(settings.finder.enabled);
     assert!(crate::screenshot::parse_hotkey(&settings.reminder_hotkey).is_some());
+    assert_eq!(settings.sys_monitor_disk, "D:");
+    assert_eq!(settings.sys_monitor_disks, vec!["D:".to_string()]);
+}
+
+#[test]
+fn multi_disk_settings_deduplicate_and_sync_primary() {
+    let mut s = AppSettings::default();
+    s.sys_monitor_disks = vec!["d:".into(), "C:\\".into(), "D:".into(), "k".into()];
+    s.clamp_fields();
+    assert_eq!(s.sys_monitor_disks, vec!["D:", "C:", "K:"]);
+    assert_eq!(s.sys_monitor_disk, "D:");
 }

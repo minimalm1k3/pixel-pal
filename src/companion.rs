@@ -46,6 +46,205 @@ pub enum HubResizeDir {
     SW,
 }
 
+const IDLE_FILTER_ARM_MS: u64 = 2500;
+const IDLE_MOUSE_DIST_LOGICAL_PX: f32 = 120.0;
+const IDLE_MOUSE_TRAVEL_LOGICAL_PX: f32 = 220.0;
+const IDLE_BURST_RESET_MS: u64 = 1500;
+
+/// Filters out accidental micro-mouse bumps (e.g. bumping the desk or optical sensor jitter)
+/// so the rest / break timer only resets on deliberate user interaction:
+/// - any keyboard press or mouse button click (`explicit_seq` increments),
+/// - deliberate mouse movement beyond a DPI-scaled deadzone from the resting cursor anchor, or
+/// - sustained non-motion OS input (e.g. scrolling the mouse wheel).
+#[derive(Clone, Debug)]
+pub struct IdleFilter {
+    initialized: bool,
+    last_real_activity: Instant,
+    prev_tick_at: Instant,
+    anchor: (i32, i32),
+    prev_cursor: (i32, i32),
+    prev_raw_idle_ms: u64,
+    last_explicit_seq: u64,
+    burst_travel_px: f32,
+    burst_last_move: Option<Instant>,
+    zero_delta_count: u32,
+    zero_delta_last: Option<Instant>,
+    was_filtering: bool,
+}
+
+impl IdleFilter {
+    pub fn new(now: Instant, explicit_seq: u64) -> Self {
+        Self {
+            initialized: false,
+            last_real_activity: now,
+            prev_tick_at: now,
+            anchor: (0, 0),
+            prev_cursor: (0, 0),
+            prev_raw_idle_ms: 0,
+            last_explicit_seq: explicit_seq,
+            burst_travel_px: 0.0,
+            burst_last_move: None,
+            zero_delta_count: 0,
+            zero_delta_last: None,
+            was_filtering: false,
+        }
+    }
+
+    pub fn mark_active(&mut self, now: Instant, cursor: (i32, i32), explicit_seq: u64) {
+        self.initialized = true;
+        self.last_real_activity = now;
+        self.prev_tick_at = now;
+        self.anchor = cursor;
+        self.prev_cursor = cursor;
+        self.prev_raw_idle_ms = 0;
+        self.last_explicit_seq = explicit_seq;
+        self.burst_travel_px = 0.0;
+        self.burst_last_move = None;
+        self.zero_delta_count = 0;
+        self.zero_delta_last = None;
+        self.was_filtering = false;
+    }
+
+    pub fn update(
+        &mut self,
+        now: Instant,
+        raw_idle_ms: u64,
+        cursor: (i32, i32),
+        dpi_scale: f32,
+        explicit_seq: u64,
+        force_filter: bool,
+    ) -> u64 {
+        if !self.initialized {
+            self.initialized = true;
+            self.prev_tick_at = now;
+            self.anchor = cursor;
+            self.prev_cursor = cursor;
+            self.prev_raw_idle_ms = raw_idle_ms;
+            self.last_explicit_seq = explicit_seq;
+            self.last_real_activity = now
+                .checked_sub(Duration::from_millis(raw_idle_ms))
+                .unwrap_or(now);
+            self.was_filtering = raw_idle_ms >= IDLE_FILTER_ARM_MS || force_filter;
+            return raw_idle_ms;
+        }
+
+        let dt_ms = now.saturating_duration_since(self.prev_tick_at).as_millis() as u64;
+        self.prev_tick_at = now;
+
+        let tracked_before = now.duration_since(self.last_real_activity).as_millis() as u64;
+        let effective_before = tracked_before.max(raw_idle_ms);
+        let should_filter = self.was_filtering
+            || effective_before >= IDLE_FILTER_ARM_MS
+            || force_filter;
+
+        if !should_filter {
+            self.last_real_activity = now
+                .checked_sub(Duration::from_millis(raw_idle_ms))
+                .unwrap_or(now);
+            self.anchor = cursor;
+            self.prev_cursor = cursor;
+            self.prev_raw_idle_ms = raw_idle_ms;
+            self.last_explicit_seq = explicit_seq;
+            self.burst_travel_px = 0.0;
+            self.burst_last_move = None;
+            self.zero_delta_count = 0;
+            self.zero_delta_last = None;
+            return raw_idle_ms;
+        }
+
+        if !self.was_filtering {
+            self.was_filtering = true;
+            self.anchor = self.prev_cursor;
+            self.burst_travel_px = 0.0;
+            self.burst_last_move = None;
+            self.zero_delta_count = 0;
+            self.zero_delta_last = None;
+        }
+
+        let explicit_changed = explicit_seq != self.last_explicit_seq;
+        self.last_explicit_seq = explicit_seq;
+
+        let step_dist = ((cursor.0 - self.prev_cursor.0) as f32)
+            .hypot((cursor.1 - self.prev_cursor.1) as f32);
+        let expected_raw_idle_ms = self.prev_raw_idle_ms.saturating_add(dt_ms);
+        let raw_dropped = raw_idle_ms.saturating_add(45) < expected_raw_idle_ms;
+        let dpi = dpi_scale.max(1.0);
+
+        let mut real_activity = explicit_changed;
+
+        if !real_activity && step_dist > 0.0 {
+            let burst_expired = self
+                .burst_last_move
+                .map(|t| now.duration_since(t) > Duration::from_millis(IDLE_BURST_RESET_MS))
+                .unwrap_or(true);
+            if burst_expired {
+                self.burst_travel_px = 0.0;
+            }
+            self.burst_travel_px += step_dist;
+            self.burst_last_move = Some(now);
+
+            let dist_from_anchor = ((cursor.0 - self.anchor.0) as f32)
+                .hypot((cursor.1 - self.anchor.1) as f32);
+            if dist_from_anchor >= IDLE_MOUSE_DIST_LOGICAL_PX * dpi
+                || self.burst_travel_px >= IDLE_MOUSE_TRAVEL_LOGICAL_PX * dpi
+            {
+                real_activity = true;
+            }
+        }
+
+        if !real_activity && raw_dropped && step_dist == 0.0 {
+            match self.zero_delta_last {
+                Some(prev) if now.duration_since(prev) <= Duration::from_secs(2) => {
+                    if now.duration_since(prev) >= Duration::from_millis(80) {
+                        self.zero_delta_count += 1;
+                        self.zero_delta_last = Some(now);
+                    }
+                }
+                _ => {
+                    self.zero_delta_count = 1;
+                    self.zero_delta_last = Some(now);
+                }
+            }
+            if self.zero_delta_count >= 2 {
+                real_activity = true;
+            }
+        }
+
+        self.prev_cursor = cursor;
+        self.prev_raw_idle_ms = raw_idle_ms;
+
+        if real_activity {
+            self.last_real_activity = now;
+            self.anchor = cursor;
+            self.burst_travel_px = 0.0;
+            self.burst_last_move = None;
+            self.zero_delta_count = 0;
+            self.zero_delta_last = None;
+            self.was_filtering = false;
+            0
+        } else {
+            let tracked = now.duration_since(self.last_real_activity).as_millis() as u64;
+            if raw_idle_ms > tracked {
+                self.last_real_activity = now
+                    .checked_sub(Duration::from_millis(raw_idle_ms))
+                    .unwrap_or(now);
+                raw_idle_ms
+            } else {
+                tracked
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PetStageLayout {
+    px_scale: f32,
+    draw_w: f32,
+    draw_h: f32,
+    pet_x: f32,
+    pet_y: f32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct UiRect {
     pub x: f32,
@@ -280,6 +479,7 @@ pub struct CompanionState {
     pub active_work_sec: u64,
     pub idle_sec: u64,
     pub prev_idle_sec: u64,
+    pub idle_filter: IdleFilter,
     pub break_reminded: bool,
     pub break_escalated: bool,
     pub break_reminded_at: Option<Instant>,
@@ -440,6 +640,7 @@ impl CompanionState {
             active_work_sec: 0,
             idle_sec: 0,
             prev_idle_sec: 0,
+            idle_filter: IdleFilter::new(now, crate::activity::explicit_input_seq()),
             break_reminded: false,
             break_escalated: false,
             break_reminded_at: None,
@@ -626,27 +827,38 @@ impl CompanionState {
             && !crate::settings_ui::popup_open()
     }
 
-    /// Returns `(cx, cy, left, top, right, bottom)` of the pet's opaque body in physical screen coordinates.
-    pub fn pet_screen_bounds(&self) -> (i32, i32, i32, i32, i32, i32) {
+    fn pet_stage_layout(&self, surface_w: f32, surface_h: f32) -> PetStageLayout {
         let sc = self.effective_scale() as f32 * self.dpi_scale;
         let pet_w = (PET_BASE_W * sc).round();
         let pet_h = (PET_BASE_H * sc).round();
-        let px_scale = (pet_w / STAGE_W as f32).min(pet_h / STAGE_H as f32).max(1.0);
+        let px_scale = (pet_w / STAGE_W as f32).min(pet_h / STAGE_H as f32).max(0.1);
         let draw_w = (STAGE_W as f32 * px_scale).round();
         let draw_h = (STAGE_H as f32 * px_scale).round();
-        let pet_x = ((self.win_w as f32 - draw_w) * 0.5).round();
-        let pet_y = (self.win_h as f32 - pet_h + (pet_h - draw_h) * 0.5).round();
+        let pet_x = ((surface_w - draw_w) * 0.5).round();
+        let pet_y = (surface_h - pet_h + (pet_h - draw_h) * 0.5).round();
+        PetStageLayout {
+            px_scale,
+            draw_w,
+            draw_h,
+            pet_x,
+            pet_y,
+        }
+    }
+
+    /// Returns `(cx, cy, left, top, right, bottom)` of the pet's opaque body in physical screen coordinates.
+    pub fn pet_screen_bounds(&self) -> (i32, i32, i32, i32, i32, i32) {
+        let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
         let head_top_v = self.compiled_skin.head_top_virtual_y(
             self.achievements.equipped_accessory.as_deref(),
             self.activity.is_music,
         ) as f32;
         let foot_v = self.compiled_skin.foot_floor_virtual_y() as f32;
         let l = self.win_x
-            + (pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_left as f32) * px_scale).round() as i32;
+            + (lay.pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_left as f32) * lay.px_scale).round() as i32;
         let r = self.win_x
-            + (pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_right as f32) * px_scale).round() as i32;
-        let t = self.win_y + (pet_y + head_top_v * px_scale).round() as i32;
-        let b = self.win_y + (pet_y + foot_v * px_scale).round() as i32;
+            + (lay.pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_right as f32) * lay.px_scale).round() as i32;
+        let t = self.win_y + (lay.pet_y + head_top_v * lay.px_scale).round() as i32;
+        let b = self.win_y + (lay.pet_y + foot_v * lay.px_scale).round() as i32;
         ((l + r) / 2, (t + b) / 2, l, t, r, b)
     }
 
@@ -2507,10 +2719,31 @@ impl CompanionState {
         let center_x = self.win_x + self.win_w / 2;
         self.prefer_left = center_x > wa.work.x + wa.work.w - (self.win_w * 3 / 4);
 
+        // Filter accidental desk bumps / micro-mouse jitter before feeding break & rest timers
+        let grace_sec = self.settings.away_grace_sec as u64;
+        let in_away_post_grace = self
+            .away_started_at
+            .map(|st| now.duration_since(st).as_secs() >= grace_sec)
+            .unwrap_or(false);
+        let explicit_seq = crate::activity::explicit_input_seq();
+        let effective_idle_ms = if self.dragging {
+            self.idle_filter.mark_active(now, cursor_pos, explicit_seq);
+            0
+        } else {
+            self.idle_filter.update(
+                now,
+                idle_ms,
+                cursor_pos,
+                self.dpi_scale,
+                explicit_seq,
+                in_away_post_grace,
+            )
+        };
+
         // 10. 1-second timer tick (break timer, sleep, daily stats, achievements, daily summary)
         if now.duration_since(self.last_sec_tick) >= Duration::from_secs(1) {
             self.last_sec_tick = now;
-            self.on_one_second_tick(idle_ms);
+            self.on_one_second_tick(effective_idle_ms);
         }
 
         pos_changed
@@ -2911,13 +3144,8 @@ impl CompanionState {
 
     pub fn taskbar_dock_y(&self, wa: MonitorWorkArea) -> i32 {
         let foot_v = self.compiled_skin.foot_floor_virtual_y() as f32;
-        let pet_h_px = PET_BASE_H * self.effective_scale() as f32 * self.dpi_scale;
-        let pet_top_in_win = self.win_h as f32 - pet_h_px;
-        let px_scale = (pet_h_px / STAGE_H as f32).min(
-            (PET_BASE_W * self.effective_scale() as f32 * self.dpi_scale) / STAGE_W as f32,
-        );
-        let stage_offset_y = (pet_h_px - STAGE_H as f32 * px_scale) * 0.5;
-        let foot_in_win = (pet_top_in_win + stage_offset_y + foot_v * px_scale).round() as i32;
+        let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
+        let foot_in_win = (lay.pet_y + foot_v * lay.px_scale).round() as i32;
         wa.work.y + wa.work.h - foot_in_win
     }
 
@@ -3839,7 +4067,6 @@ impl CompanionState {
     /// into `surf` and populates `self.hit_zones`.
     pub fn render_main(&mut self, ctx: &D2dContext, surf: &mut LayeredSurface) {
         self.hit_zones.clear();
-        let sc = self.effective_scale() as f32 * self.dpi_scale;
         let w = surf.width as f32;
         let h = surf.height as f32;
         let now = Instant::now();
@@ -3847,13 +4074,12 @@ impl CompanionState {
         self.skin_stage.to_pbgra32(&mut self.pbgra_buf);
 
         // Compute pet stage placement at bottom-center of main window
-        let pet_w = (PET_BASE_W * sc).round();
-        let pet_h = (PET_BASE_H * sc).round();
-        let px_scale = (pet_w / STAGE_W as f32).min(pet_h / STAGE_H as f32).max(1.0);
-        let draw_w = (STAGE_W as f32 * px_scale).round();
-        let draw_h = (STAGE_H as f32 * px_scale).round();
-        let pet_x = ((w - draw_w) * 0.5).round();
-        let pet_y = (h - pet_h + (pet_h - draw_h) * 0.5).round();
+        let lay = self.pet_stage_layout(w, h);
+        let px_scale = lay.px_scale;
+        let draw_w = lay.draw_w;
+        let draw_h = lay.draw_h;
+        let pet_x = lay.pet_x;
+        let pet_y = lay.pet_y;
 
         let head_top_v = self.compiled_skin.head_top_virtual_y(
             self.achievements.equipped_accessory.as_deref(),
@@ -5526,18 +5752,13 @@ impl CompanionState {
 
     /// Computes exact screen coordinates for the click-through HUD window above (or below) the pet's head.
     pub fn compute_hud_pos(&self, hud_w: i32, hud_h: i32, wa: MonitorWorkArea) -> (i32, i32, bool) {
-        let sc = self.effective_scale() as f32 * self.dpi_scale;
-        let pet_w = (PET_BASE_W * sc).round();
-        let pet_h = (PET_BASE_H * sc).round();
-        let px_scale = (pet_w / STAGE_W as f32).min(pet_h / STAGE_H as f32).max(1.0);
-        let draw_h = (STAGE_H as f32 * px_scale).round();
-        let pet_y = self.win_h as f32 - pet_h + (pet_h - draw_h) * 0.5;
+        let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
         let head_top_v = self.compiled_skin.head_top_virtual_y(
             self.achievements.equipped_accessory.as_deref(),
             self.activity.is_music,
         ) as f32;
-        let head_screen_y = self.win_y + (pet_y + head_top_v * px_scale).round() as i32;
-        let foot_screen_y = self.win_y + (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round() as i32;
+        let head_screen_y = self.win_y + (lay.pet_y + head_top_v * lay.px_scale).round() as i32;
+        let foot_screen_y = self.win_y + (lay.pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * lay.px_scale).round() as i32;
 
         let pet_cx = self.win_x + self.win_w / 2;
         let mut hx = pet_cx - hud_w / 2;
@@ -5659,6 +5880,84 @@ mod tests {
     use super::*;
     use crate::win_monitor::MonitorRect;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    #[test]
+    fn idle_filter_ignores_desk_bumps_and_wakes_on_real_input() {
+        let t0 = Instant::now();
+        let mut f = IdleFilter::new(t0, 0);
+
+        // Active work -> passes through raw idle
+        assert_eq!(f.update(t0, 100, (500, 500), 1.0, 0, false), 100);
+
+        // User walks away for 90 seconds
+        let t_idle = t0 + Duration::from_secs(90);
+        let eff = f.update(t_idle, 90_000, (500, 500), 1.0, 0, false);
+        assert!(eff >= 90_000, "expected >= 90s idle, got {eff}");
+
+        // Desk bump #1: mouse jumps 25px, Windows resets raw_idle_ms to 0
+        let t_bump1 = t_idle + Duration::from_secs(1);
+        let eff_b1 = f.update(t_bump1, 0, (520, 515), 1.0, 0, false);
+        assert!(eff_b1 >= 91_000, "small desk bump must NOT reset idle: got {eff_b1}");
+
+        // Desk bump #2: another 20px nudge (total ~45px < 120px)
+        let t_bump2 = t_bump1 + Duration::from_secs(5);
+        let eff_b2 = f.update(t_bump2, 0, (535, 530), 1.0, 0, false);
+        assert!(eff_b2 >= 96_000, "second small desk bump must NOT reset idle: got {eff_b2}");
+
+        // Single edge-clamped / +1,-1 vibration (zero cursor delta, single raw drop)
+        let t_vib = t_bump2 + Duration::from_secs(2);
+        let eff_vib = f.update(t_vib, 0, (535, 530), 1.0, 0, false);
+        assert!(eff_vib >= 98_000, "single zero-delta vibration must NOT reset idle: got {eff_vib}");
+
+        // Deliberate mouse move (>= 120px from anchor (500,500)) -> wakes up immediately!
+        let t_move = t_vib + Duration::from_secs(1);
+        assert_eq!(f.update(t_move, 0, (660, 500), 1.0, 0, false), 0);
+
+        // Enter idle again and wake up via keyboard/click (explicit_seq increment) with 0px move
+        let t_idle2 = t_move + Duration::from_secs(60);
+        assert!(f.update(t_idle2, 60_000, (660, 500), 1.0, 0, false) >= 60_000);
+        let t_key = t_idle2 + Duration::from_secs(1);
+        assert_eq!(f.update(t_key, 0, (660, 500), 1.0, 1, false), 0);
+
+        // Enter idle again and wake up via sustained mouse wheel scroll (2 zero-delta drops >= 80ms apart)
+        let t_idle3 = t_key + Duration::from_secs(60);
+        assert!(f.update(t_idle3, 60_000, (660, 500), 1.0, 1, false) >= 60_000);
+        let t_scroll1 = t_idle3 + Duration::from_millis(500);
+        assert!(f.update(t_scroll1, 0, (660, 500), 1.0, 1, false) >= 60_000);
+        let t_scroll2 = t_scroll1 + Duration::from_millis(200);
+        assert_eq!(f.update(t_scroll2, 0, (660, 500), 1.0, 1, false), 0);
+
+        // DPI scaling check: at 1.5x DPI, 140 physical px (< 180) is still ignored; 190px wakes up
+        let t_idle4 = t_scroll2 + Duration::from_secs(60);
+        assert!(f.update(t_idle4, 60_000, (500, 500), 1.5, 1, false) >= 60_000);
+        let t_dpi_bump = t_idle4 + Duration::from_secs(1);
+        assert!(f.update(t_dpi_bump, 0, (640, 500), 1.5, 1, false) >= 61_000);
+        let t_dpi_move = t_dpi_bump + Duration::from_secs(1);
+        assert_eq!(f.update(t_dpi_move, 0, (690, 500), 1.5, 1, false), 0);
+    }
+
+    #[test]
+    fn pet_scales_continuously_below_80_percent() {
+        for dpi in [1.0_f32, 1.25_f32] {
+            let mut prev_w = i32::MAX;
+            let mut prev_h = i32::MAX;
+            for scale in [1.2_f64, 1.0, 0.8, 0.65, 0.5] {
+                let (bus, _rx) = EventBus::new();
+                let mut settings = AppSettings::default();
+                settings.scale = scale;
+                let comp = CompanionState::new(bus, settings, AchievementsData::default(), dpi);
+                let (_, _, l, t, r, b) = comp.pet_screen_bounds();
+                let w = r - l;
+                let h = b - t;
+                assert!(
+                    w < prev_w && h < prev_h,
+                    "expected pet bounds to shrink at dpi={dpi}, scale={scale}: ({w}x{h}) vs prev ({prev_w}x{prev_h})"
+                );
+                prev_w = w;
+                prev_h = h;
+            }
+        }
+    }
 
     #[test]
     fn verifies_drop_glow_dnd_sleep_and_overlay_screen_clamping() {

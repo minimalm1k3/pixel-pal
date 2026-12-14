@@ -308,7 +308,6 @@ struct SettingsWindow {
     delete_confirm_skin: Option<(String, String)>,
     ignored_apps_text: String,
     local_drives: Vec<String>,
-    disk_select_open: bool,
     last_metrics: Option<SysMetricsPayload>,
     recording_hotkey: RecordingHotkey,
     update_status: Arc<Mutex<UpdateUiStatus>>,
@@ -692,7 +691,6 @@ pub fn open_or_focus(
             } else {
                 sys_monitor::list_local_drives()
             },
-            disk_select_open: false,
             last_metrics,
             recording_hotkey: RecordingHotkey::None,
             update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
@@ -1316,7 +1314,66 @@ fn tg_slider_f64(
     changed
 }
 
+/// Compact pill toggle chip with crisp vector checkmark for multi-select options (e.g. drives).
+fn tg_toggle_chip(
+    ui: &mut egui::Ui,
+    pal: Palette,
+    label: &str,
+    selected: bool,
+) -> egui::Response {
+    let fg = if selected { Color32::WHITE } else { pal.ink };
+    let galley = ui.painter().layout_no_wrap(
+        label.to_string(),
+        egui::FontId::proportional(13.5),
+        fg,
+    );
+    let check_w = if selected { 16.0 } else { 0.0 };
+    let desired = Vec2::new((galley.size().x + check_w + 26.0).max(60.0), 32.0);
+    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let (bg, bg_hover) = if selected {
+        (pal.primary, pal.primary_hover)
+    } else {
+        (pal.field_bg, pal.field_bg_hover)
+    };
+    let fill = if resp.is_pointer_button_down_on() {
+        bg.gamma_multiply(0.92)
+    } else if resp.hovered() {
+        bg_hover
+    } else {
+        bg
+    };
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(16), fill);
+    if !selected {
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(16),
+            Stroke::new(1.0, pal.border),
+            StrokeKind::Inside,
+        );
+    }
+    let content_w = check_w + galley.size().x;
+    let start_x = rect.center().x - content_w * 0.5;
+    let cy = rect.center().y;
+    if selected {
+        let ks = Stroke::new(1.8, Color32::WHITE);
+        let kx = start_x + 5.0;
+        p.line_segment([Pos2::new(kx - 4.0, cy), Pos2::new(kx - 1.0, cy + 3.0)], ks);
+        p.line_segment([Pos2::new(kx - 1.0, cy + 3.0), Pos2::new(kx + 4.5, cy - 3.5)], ks);
+    }
+    p.text(
+        Pos2::new(start_x + check_w, cy),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.5),
+        fg,
+    );
+    resp
+}
+
 /// Custom Telegram/Vaban `.base-input.base-select` dropdown (36px height, 10px radius, crisp vector chevron).
+#[allow(dead_code)]
 fn tg_select(
     ui: &mut egui::Ui,
     pal: Palette,
@@ -3126,19 +3183,47 @@ impl SettingsWindow {
                     )
                     .wrap(),
                 );
-                ui.add_space(4.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(i18n::tr(
-                            lang,
-                            "Чтобы назначить PrtSc, выключи его в Windows (Параметры → Специальные возможности → Клавиатура).",
-                            "To bind PrintScreen, disable it in Windows (Settings → Accessibility → Keyboard).",
-                        ))
-                        .size(12.0)
-                        .color(pal.ink_muted),
-                    )
-                    .wrap(),
+                ui.add_space(10.0);
+                let (sep_r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                ui.add_space(10.0);
+
+                let btn_label = i18n::tr(lang, "Настройки Windows ↗", "Windows Settings ↗");
+                let btn_galley = ui.painter().layout_no_wrap(
+                    btn_label.to_string(),
+                    egui::FontId::proportional(13.5),
+                    pal.ink,
                 );
+                let btn_w = (btn_galley.size().x + 32.0).max(88.0);
+                let text_w = (ui.available_width() - btn_w - 14.0).max(160.0);
+
+                tg_centered_row(ui, 34.0, |ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(text_w, 0.0),
+                        Layout::top_down(Align::LEFT),
+                        |ui| {
+                            ui.set_width(text_w);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(i18n::tr(
+                                        lang,
+                                        "Чтобы назначить PrtSc, выключи перехват этой клавиши в параметрах клавиатуры Windows.",
+                                        "To bind PrintScreen, disable the PrintScreen capture shortcut in Windows Keyboard settings.",
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.ink_muted),
+                                )
+                                .wrap(),
+                            );
+                        },
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if tg_capsule_btn(ui, pal, btn_label, BtnKind::Secondary, true).clicked() {
+                            let _ = crate::win_monitor::open_windows_keyboard_settings();
+                        }
+                    });
+                });
             },
         );
 
@@ -3655,7 +3740,7 @@ impl SettingsWindow {
                     ),
                     Some((
                         i18n::tr(lang, "Место на диске", "Disk Space"),
-                        i18n::tr(lang, "Занятость и свободное место выбранного диска", "Usage percentage and free space on selected drive"),
+                        i18n::tr(lang, "Занятость и свободное место выбранных дисков", "Usage percentage and free space on selected drives"),
                         &mut m.disk_space,
                     )),
                     true,
@@ -3693,20 +3778,84 @@ impl SettingsWindow {
                 ui.add_space(12.0);
                 self.search.anchor(ui, K::Drive);
                 ui.label(
-                    RichText::new(i18n::tr(lang, "Диск для проверки свободного места", "Drive for disk space"))
-                        .size(13.5)
-                        .color(pal.ink_secondary),
+                    RichText::new(i18n::tr(
+                        lang,
+                        "Диски для проверки свободного места",
+                        "Drives for disk space",
+                    ))
+                    .size(13.5)
+                    .color(pal.ink),
                 );
-                ui.add_space(6.0);
-                changed |= tg_select(
-                    ui,
-                    pal,
-                    "tg_disk_select_popup",
-                    160.0,
-                    &mut self.settings.sys_monitor_disk,
-                    &self.local_drives,
-                    &mut self.disk_select_open,
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(i18n::tr(
+                        lang,
+                        "Можно выбрать один или несколько дисков — для каждого появится своя строка в мониторе",
+                        "Select one or more drives — each gets its own row in the monitor",
+                    ))
+                    .size(12.0)
+                    .color(pal.ink_muted),
                 );
+                ui.add_space(8.0);
+
+                let mut selected_disks = self.settings.effective_sys_monitor_disks();
+                let mut available_drives = self.local_drives.clone();
+                for d in &selected_disks {
+                    if !available_drives.contains(d) {
+                        available_drives.push(d.clone());
+                    }
+                }
+                if available_drives.is_empty() {
+                    available_drives.push("C:".to_string());
+                }
+
+                let mut disks_changed = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    for drive in &available_drives {
+                        let is_sel = selected_disks.contains(drive);
+                        if tg_toggle_chip(ui, pal, drive, is_sel).clicked() {
+                            if is_sel {
+                                if selected_disks.len() > 1 {
+                                    selected_disks.retain(|d| d != drive);
+                                    disks_changed = true;
+                                }
+                            } else {
+                                selected_disks.push(drive.clone());
+                                disks_changed = true;
+                            }
+                        }
+                    }
+                    if available_drives.len() > 1 && selected_disks.len() < available_drives.len() {
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            i18n::tr(lang, "Выбрать все", "Select all"),
+                            BtnKind::Secondary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            selected_disks = available_drives.clone();
+                            disks_changed = true;
+                        }
+                    }
+                });
+                if disks_changed {
+                    let ordered: Vec<String> = available_drives
+                        .iter()
+                        .filter(|d| selected_disks.contains(*d))
+                        .cloned()
+                        .collect();
+                    let next_disks = if ordered.is_empty() {
+                        selected_disks
+                    } else {
+                        ordered
+                    };
+                    self.settings.sys_monitor_disk = next_disks[0].clone();
+                    self.settings.sys_monitor_disks = next_disks;
+                    changed = true;
+                }
             },
         );
 
@@ -5721,7 +5870,6 @@ mod tests {
             delete_confirm_skin: None,
             ignored_apps_text: String::new(),
             local_drives: vec!["C:".to_string(), "D:".to_string()],
-            disk_select_open: false,
             last_metrics: None,
             recording_hotkey: RecordingHotkey::None,
             update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),

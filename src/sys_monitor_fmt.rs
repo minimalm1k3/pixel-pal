@@ -211,26 +211,52 @@ pub fn build_hud_rows(
     }
 
     if m.disk_space {
-        let lbl = if data.disk_letter.is_empty() {
-            "C:".to_string()
+        if !data.disks.is_empty() {
+            for d in &data.disks {
+                let lbl = if d.letter.is_empty() {
+                    "C:".to_string()
+                } else {
+                    d.letter.clone()
+                };
+                match (d.used_pct, d.free_gb) {
+                    (Some(pct), Some(free)) => rows.push(HudRow {
+                        label: lbl,
+                        pct: Some(pct),
+                        value: format!("{}% · {}", pct.round() as i32, format_gb(free)),
+                        level: load_level(pct),
+                        is_bar: true,
+                    }),
+                    _ => rows.push(HudRow {
+                        label: lbl,
+                        pct: None,
+                        value: "—".to_string(),
+                        level: LevelClass::Ok,
+                        is_bar: true,
+                    }),
+                }
+            }
         } else {
-            data.disk_letter.clone()
-        };
-        match (data.disk_used_pct, data.disk_free_gb) {
-            (Some(pct), Some(free)) => rows.push(HudRow {
-                label: lbl,
-                pct: Some(pct),
-                value: format!("{}% · {}", pct.round() as i32, format_gb(free)),
-                level: load_level(pct),
-                is_bar: true,
-            }),
-            _ => rows.push(HudRow {
-                label: lbl,
-                pct: None,
-                value: "—".to_string(),
-                level: LevelClass::Ok,
-                is_bar: true,
-            }),
+            let lbl = if data.disk_letter.is_empty() {
+                "C:".to_string()
+            } else {
+                data.disk_letter.clone()
+            };
+            match (data.disk_used_pct, data.disk_free_gb) {
+                (Some(pct), Some(free)) => rows.push(HudRow {
+                    label: lbl,
+                    pct: Some(pct),
+                    value: format!("{}% · {}", pct.round() as i32, format_gb(free)),
+                    level: load_level(pct),
+                    is_bar: true,
+                }),
+                _ => rows.push(HudRow {
+                    label: lbl,
+                    pct: None,
+                    value: "—".to_string(),
+                    level: LevelClass::Ok,
+                    is_bar: true,
+                }),
+            }
         }
     }
 
@@ -301,4 +327,63 @@ pub fn build_hud_rows(
     }
 
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sys_monitor::DiskSpaceMetric;
+
+    #[test]
+    fn builds_row_for_each_selected_disk() {
+        let payload = SysMetricsPayload {
+            cpu_pct: 12.0,
+            ram_pct: 40.0,
+            ram_used_gb: 12.8,
+            ram_total_gb: 32.0,
+            gpu_pct: None,
+            vram_pct: None,
+            vram_used_gb: None,
+            vram_total_gb: None,
+            disk_read_mbs: 0.0,
+            disk_write_mbs: 0.0,
+            disk_letter: "C:".to_string(),
+            disk_used_pct: Some(62.0),
+            disk_free_gb: Some(120.0),
+            disk_total_gb: Some(500.0),
+            disks: vec![
+                DiskSpaceMetric {
+                    letter: "C:".to_string(),
+                    used_pct: Some(62.0),
+                    free_gb: Some(120.0),
+                    total_gb: Some(500.0),
+                },
+                DiskSpaceMetric {
+                    letter: "D:".to_string(),
+                    used_pct: Some(93.0),
+                    free_gb: Some(42.5),
+                    total_gb: Some(1000.0),
+                },
+            ],
+            net_down_kbs: 0.0,
+            net_up_kbs: 0.0,
+            battery_pct: None,
+            battery_charging: false,
+            uptime_sec: 3600,
+        };
+        let mut metrics = SysMonitorMetrics::default();
+        metrics.cpu = false;
+        metrics.ram = false;
+        metrics.gpu = false;
+        metrics.net = false;
+        metrics.disk_space = true;
+
+        let rows = build_hud_rows(Some(&payload), &metrics, Lang::Ru, false);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].label, "C:");
+        assert_eq!(rows[0].level, LevelClass::Ok);
+        assert_eq!(rows[1].label, "D:");
+        assert_eq!(rows[1].level, LevelClass::Crit);
+        assert!(rows[1].value.contains("93%"));
+    }
 }

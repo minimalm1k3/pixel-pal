@@ -31,6 +31,15 @@ const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
 const BYTES_PER_MB: f64 = 1024.0 * 1024.0;
 const BYTES_PER_KB: f64 = 1024.0;
 
+#[derive(Clone, Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct DiskSpaceMetric {
+    pub letter: String,
+    pub used_pct: Option<f32>,
+    pub free_gb: Option<f32>,
+    pub total_gb: Option<f32>,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SysMetricsPayload {
@@ -48,6 +57,7 @@ pub struct SysMetricsPayload {
     pub disk_used_pct: Option<f32>,
     pub disk_free_gb: Option<f32>,
     pub disk_total_gb: Option<f32>,
+    pub disks: Vec<DiskSpaceMetric>,
     pub net_down_kbs: f32,
     pub net_up_kbs: f32,
     pub battery_pct: Option<u8>,
@@ -470,7 +480,7 @@ impl SamplerState {
         }
     }
 
-    fn sample(&mut self, disk_letter: &str) -> SysMetricsPayload {
+    fn sample(&mut self, disk_letters: &[String]) -> SysMetricsPayload {
         // CPU %
         let mut cpu_pct = 0.0f32;
         if let Some(cur) = sample_cpu_times() {
@@ -524,9 +534,35 @@ impl SamplerState {
                 _ => (None, None, None),
             };
 
-        // Disk space
-        let drive = normalize_drive(disk_letter);
-        let (disk_used_pct, disk_free_gb, disk_total_gb) = sample_disk_space(&drive);
+        // Disk space (one entry per selected drive, deduplicated)
+        let mut norm_drives: Vec<String> = Vec::new();
+        for raw in disk_letters {
+            let d = normalize_drive(raw);
+            if !norm_drives.contains(&d) {
+                norm_drives.push(d);
+            }
+        }
+        if norm_drives.is_empty() {
+            norm_drives.push(normalize_drive(""));
+        }
+        let disks: Vec<DiskSpaceMetric> = norm_drives
+            .iter()
+            .map(|drive| {
+                let (used_pct, free_gb, total_gb) = sample_disk_space(drive);
+                DiskSpaceMetric {
+                    letter: drive.clone(),
+                    used_pct,
+                    free_gb,
+                    total_gb,
+                }
+            })
+            .collect();
+        let primary_disk = disks.first().cloned().unwrap_or(DiskSpaceMetric {
+            letter: normalize_drive(""),
+            used_pct: None,
+            free_gb: None,
+            total_gb: None,
+        });
 
         // Network RX / TX
         let mut net_down_kbs = 0.0f32;
@@ -560,10 +596,11 @@ impl SamplerState {
             vram_total_gb,
             disk_read_mbs,
             disk_write_mbs,
-            disk_letter: drive,
-            disk_used_pct,
-            disk_free_gb,
-            disk_total_gb,
+            disk_letter: primary_disk.letter,
+            disk_used_pct: primary_disk.used_pct,
+            disk_free_gb: primary_disk.free_gb,
+            disk_total_gb: primary_disk.total_gb,
+            disks,
             net_down_kbs,
             net_up_kbs,
             battery_pct,
@@ -582,15 +619,15 @@ pub fn spawn_sys_metrics_monitor(
     std::thread::spawn(move || {
         let mut sampler: Option<SamplerState> = None;
         let mut next_emit = Instant::now();
-        let mut last_disk = String::new();
+        let mut last_disks: Vec<String> = Vec::new();
 
         loop {
-            let (enabled, interval_sec, disk_letter) = {
+            let (enabled, interval_sec, disk_letters) = {
                 let s = settings.lock().unwrap();
                 (
                     s.sys_monitor_enabled,
                     s.sys_monitor_interval_sec.clamp(1, 5),
-                    s.sys_monitor_disk.clone(),
+                    s.effective_sys_monitor_disks(),
                 )
             };
             let active = enabled || preview_active.load(Ordering::Relaxed);
@@ -610,22 +647,22 @@ pub fn spawn_sys_metrics_monitor(
                 sampler = Some(SamplerState::new());
                 std::thread::sleep(Duration::from_millis(300));
                 if let Some(st) = sampler.as_mut() {
-                    let payload = st.sample(&disk_letter);
+                    let payload = st.sample(&disk_letters);
                     bus.send(AppEvent::SysMetrics(payload));
                 }
-                last_disk = disk_letter;
+                last_disks = disk_letters;
                 next_emit = Instant::now() + Duration::from_secs(interval_sec as u64);
                 continue;
             }
 
             let now = Instant::now();
             let forced = force_emit.swap(false, Ordering::Relaxed);
-            if now >= next_emit || disk_letter != last_disk || forced {
+            if now >= next_emit || disk_letters != last_disks || forced {
                 if let Some(st) = sampler.as_mut() {
-                    let payload = st.sample(&disk_letter);
+                    let payload = st.sample(&disk_letters);
                     bus.send(AppEvent::SysMetrics(payload));
                 }
-                last_disk = disk_letter;
+                last_disks = disk_letters;
                 next_emit = Instant::now() + Duration::from_secs(interval_sec as u64);
             } else {
                 // Sleep in short slices so toggling off or changing interval responds fast
@@ -648,7 +685,7 @@ mod tests {
 
         let mut sampler = SamplerState::new();
         std::thread::sleep(Duration::from_millis(350));
-        let m = sampler.sample(&drives[0]);
+        let m = sampler.sample(&drives);
 
         println!("drives={drives:?}");
         println!("sample={m:#?}");
@@ -656,7 +693,11 @@ mod tests {
         assert!((0.0..=100.0).contains(&m.cpu_pct));
         assert!(m.ram_total_gb > 0.5);
         assert!((0.0..=100.0).contains(&m.ram_pct));
+        assert_eq!(m.disks.len(), drives.len());
         assert!(m.disk_total_gb.unwrap_or(0.0) > 0.5);
+        for d in &m.disks {
+            assert!(d.total_gb.unwrap_or(0.0) > 0.5, "expected positive total_gb for {}", d.letter);
+        }
         assert!(m.uptime_sec > 0);
         if let Some(gpu) = m.gpu_pct {
             assert!((0.0..=100.0).contains(&gpu));

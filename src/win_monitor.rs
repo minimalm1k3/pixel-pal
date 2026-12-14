@@ -688,6 +688,24 @@ pub fn activate_notification_app(primary_id: &str, app_name: &str) -> Result<boo
     Ok(false)
 }
 
+/// Opens Windows Settings → Accessibility → Keyboard via the `ms-settings:` system deeplink
+/// so the user can toggle "Use the Print screen key to open screen capture" with immediate effect.
+pub fn open_windows_keyboard_settings() -> bool {
+    let verb = to_wide("open");
+    let target = to_wide("ms-settings:easeofaccess-keyboard");
+    let res = unsafe {
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        )
+    };
+    (res.0 as isize) > 32
+}
+
 /// Playful easter-egg punishment: pulls the cursor into the pet's mouth briefly,
 /// releasing immediately if Esc is pressed, then spits it back out.
 pub fn eat_cursor(mouth_x: i32, mouth_y: i32, spit_dx: i32, duration_ms: u64) {

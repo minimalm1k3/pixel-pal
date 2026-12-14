@@ -1,5 +1,5 @@
 use serde::Serialize;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Media::Control::{
@@ -81,6 +81,31 @@ const TYPING_VKS: &[i32] = &[
     0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE,
 ];
 
+/// Additional non-typing keys and mouse buttons checked purely to distinguish
+/// deliberate clicks/keypresses from accidental micro-mouse bumps while resting.
+/// We never record which key or button was pressed — only bump a monotonic sequence counter.
+const EXPLICIT_NON_TYPING_VKS: &[i32] = &[
+    // Mouse buttons: LMB, RMB, MMB, X1, X2
+    0x01, 0x02, 0x04, 0x05, 0x06,
+    // Modifiers, Esc, Navigation, PrintScreen, Insert, Win
+    0x10, 0x11, 0x12, 0x1B,
+    0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
+    0x2C, 0x2D, 0x5B, 0x5C,
+    // Numpad & Function keys F1-F12
+    0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69,
+    0x6A, 0x6B, 0x6D, 0x6E, 0x6F,
+    0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B,
+];
+
+static EXPLICIT_INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Monotonic sequence counter incremented whenever any keyboard key or mouse button
+/// is pressed (never identifies which key). Used by `IdleFilter` to distinguish real
+/// input from accidental desk bumps on the mouse sensor.
+pub fn explicit_input_seq() -> u64 {
+    EXPLICIT_INPUT_SEQ.load(Ordering::Relaxed)
+}
+
 pub struct ActivityTracker {
     prev_keys: Vec<bool>,
     last_keypress: Option<Instant>,
@@ -100,6 +125,14 @@ pub struct ActivityTracker {
 
 impl ActivityTracker {
     pub fn new() -> Self {
+        // Prime GetAsyncKeyState low-order "pressed since last call" bits once on startup.
+        if !cfg!(test) {
+            unsafe {
+                for &vk in TYPING_VKS.iter().chain(EXPLICIT_NON_TYPING_VKS.iter()) {
+                    let _ = GetAsyncKeyState(vk);
+                }
+            }
+        }
         let initial_items = query_recycle_bin_count();
         Self {
             prev_keys: vec![false; TYPING_VKS.len()],
@@ -123,15 +156,29 @@ impl ActivityTracker {
     pub fn poll_keyboard(&mut self) {
         let mut pressed_now = false;
         let mut presses: u32 = 0;
+        let mut any_explicit = false;
         unsafe {
             for (idx, &vk) in TYPING_VKS.iter().enumerate() {
-                let is_down = (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+                let state = GetAsyncKeyState(vk) as u16;
+                let is_down = (state & 0x8000) != 0;
+                if is_down || (state & 0x0001) != 0 {
+                    any_explicit = true;
+                }
                 if is_down && !self.prev_keys[idx] {
                     pressed_now = true;
                     presses += 1;
                 }
                 self.prev_keys[idx] = is_down;
             }
+            for &vk in EXPLICIT_NON_TYPING_VKS {
+                let state = GetAsyncKeyState(vk) as u16;
+                if (state & 0x8001) != 0 {
+                    any_explicit = true;
+                }
+            }
+        }
+        if any_explicit {
+            EXPLICIT_INPUT_SEQ.fetch_add(1, Ordering::Relaxed);
         }
         let now = Instant::now();
         // Close the speed-measurement session after a pause.
