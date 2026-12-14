@@ -3,16 +3,16 @@ set -euo pipefail
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 version=$(awk -F '"' '/^version = /{print $2;exit}' Cargo.toml)
 if [[ "${PREBUILT:-}" != true ]]; then
-for arch in aarch64 x86_64; do
-    cargo build --locked --release --target "$arch-apple-darwin"
-done
+    for arch in aarch64 x86_64; do
+        cargo build --locked --release --target "$arch-apple-darwin"
+    done
 fi
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/Pixel Pal.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create target/{aarch64,x86_64}-apple-darwin/release/pixel-pal -output "$app/Contents/MacOS/pixel-pal"
-lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/pixel-pal"
+lipo "$app/Contents/MacOS/pixel-pal" -verify_arch arm64 x86_64
 icon=target/PixelPal.iconset
 mkdir -p "$icon"
 for size in 16 32 128 256 512; do
@@ -38,6 +38,15 @@ cat > "$app/Contents/Info.plist" <<EOF
 </dict></plist>
 EOF
 plutil -lint "$app/Contents/Info.plist"
+mkdir -p "$app/Contents/Resources/ru.lproj" "$app/Contents/Resources/en.lproj"
+cat > "$app/Contents/Resources/ru.lproj/InfoPlist.strings" <<'EOF'
+"NSLocalNetworkUsageDescription" = "Подключение Pixel Pal к экрану Android в локальной сети.";
+"NSAppleEventsUsageDescription" = "Показ названия трека и управление воспроизведением в приложениях «Музыка» и Spotify.";
+EOF
+cat > "$app/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
+"NSLocalNetworkUsageDescription" = "Connect Pixel Pal to your Android display over the local network.";
+"NSAppleEventsUsageDescription" = "Show track details and control playback in Music and Spotify.";
+EOF
 codesign --force --sign - "$app"
 codesign --verify --strict --verbose "$app"
 if [[ "${GITHUB_ACTIONS:-}" == true ]]; then

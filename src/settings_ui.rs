@@ -4741,7 +4741,7 @@ impl SettingsWindow {
                                 let inst_lbl = if status.installing {
                                     i18n::tr(lang, "Скачиваю обновление...", "Downloading update...")
                                 } else {
-                                    i18n::tr(lang, "Скачать и установить", "Download & Install")
+                                    if cfg!(windows) { i18n::tr(lang, "Скачать и установить", "Download & Install") } else { i18n::mac_text(lang,"download") }
                                 };
                                 if tg_capsule_btn(
                                     ui,
@@ -4760,6 +4760,8 @@ impl SettingsWindow {
                                             let mut g = st_arc.lock().unwrap();
                                             g.installing = false;
                                             g.error = Some(e);
+                                        } else if cfg!(target_os = "macos") {
+                                            st_arc.lock().unwrap().installing = false;
                                         }
                                     });
                                 }

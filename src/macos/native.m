@@ -324,6 +324,7 @@ extern void rust_files(const char **,size_t);
 extern void rust_panel(int,int,float,float,uint32_t,const void *,size_t);
 static NSPanel *overlays[4];
 static NSWindow *panels[3];
+static id closeObservers[3];
 static NSStatusItem *statusItem;
 static EventHotKeyRef keys[4];
 static const uint32_t codes[]={
@@ -358,6 +359,8 @@ uint32_t pal_mods(void) {return (uint32_t)(NSEvent.modifierFlags>>16);}
 @end
 @implementation PalView
 - (BOOL)isFlipped{return YES;}
+- (BOOL)wantsUpdateLayer{return YES;}
+- (void)updateLayer{}
 - (BOOL)acceptsFirstResponder{return YES;}
 - (BOOL)acceptsFirstMouse:(NSEvent*)e{return YES;}
 - (void)pointer:(NSEvent*)e kind:(int)kind {
@@ -406,7 +409,9 @@ static PalView *viewFor(int id){
 }
 static void display(NSWindow *window,CGContextRef c){
     CGImageRef image=CGBitmapContextCreateImage(c);
+    [CATransaction begin];[CATransaction setDisableActions:YES];
     window.contentView.layer.contents=(__bridge id)image;
+    [CATransaction commit];
     CGImageRelease(image);
 }
 void pal_present(CGContextRef canvas,int id,int x,int y,float alpha,bool interactive){
@@ -445,8 +450,10 @@ void pal_panel_open(int id,int x,int y,int w,int h,bool en){
         if(id){panel.level=NSFloatingWindowLevel+4;panel.backgroundColor=NSColor.clearColor;panel.opaque=NO;}
         else{panel.contentMinSize=NSMakeSize(680,480);[panel center];[panel setFrameAutosaveName:@"PixelPalSettings"];}
         panels[id]=panel;
-        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:panel queue:nil usingBlock:^(NSNotification *note){
+        closeObservers[id]=[[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:panel queue:nil usingBlock:^(NSNotification *note){
+            (void)note;
             rust_panel(id,9,0,0,0,NULL,0);panels[id]=nil;
+            [[NSNotificationCenter defaultCenter] removeObserver:closeObservers[id]];closeObservers[id]=nil;
         }];
     }
     if(id)[panels[id] setFrame:NSMakeRect(x,top()-y-h,w,h) display:NO];
@@ -467,6 +474,7 @@ void pal_panel_open(int id,int x,int y,int w,int h,bool en){
     if([NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"]){
         rust_event(0,0,0);rust_event(10,2,0);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+            fprintf(stderr,"AppKit smoke: pet=%d view=%d settings=%d view=%d\n",overlays[0].visible,overlays[0].contentView.layer.contents!=nil,panels[0].visible,panels[0].contentView.layer.contents!=nil);
             if(!overlays[0].visible || !overlays[0].contentView.layer.contents ||
                !panels[0].visible || !panels[0].contentView.layer.contents)exit(2);
             [panels[0] close];
@@ -474,9 +482,11 @@ void pal_panel_open(int id,int x,int y,int w,int h,bool en){
         });
     }
     [NSTimer scheduledTimerWithTimeInterval:1./60 repeats:YES block:^(NSTimer *timer){
+        (void)timer;
         rust_event(0,0,0);
     }];
     [NSTimer scheduledTimerWithTimeInterval:0.055 repeats:YES block:^(NSTimer *timer){
+        (void)timer;
         for(int i=0;i<3;i++)if(panels[i].visible&&!panels[i].miniaturized){
             NSSize size=panels[i].contentView.bounds.size;
             rust_panel(i,0,size.width,size.height,0,NULL,0);
@@ -529,6 +539,8 @@ void pal_dashed(CGContextRef ctx,float x,float y,float w,float h,float line,floa
 @end
 @implementation ShotView
 - (BOOL)isFlipped{return YES;}
+- (BOOL)wantsUpdateLayer{return YES;}
+- (void)updateLayer{}
 - (BOOL)acceptsFirstResponder{return YES;}
 - (void)pointer:(NSEvent*)e kind:(int)kind{
     NSPoint pos=[self convertPoint:e.locationInWindow fromView:nil];
