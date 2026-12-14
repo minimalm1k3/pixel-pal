@@ -131,6 +131,10 @@ const BUILTIN_SKIN_SOURCES: &[(&str, &str)] = &[
     ("friendly-ghost", include_str!("../skins/friendly-ghost.json")),
 ];
 
+pub fn is_builtin_skin(id: &str) -> bool {
+    BUILTIN_SKIN_SOURCES.iter().any(|&(bid, _)| bid == id)
+}
+
 pub fn load_single_skin(id: &str) -> Arc<SkinJson> {
     // Check built-in first
     for &(bid, src) in BUILTIN_SKIN_SOURCES {
@@ -439,22 +443,78 @@ Read my message and any attached images, then return ONE valid JSON file that dr
 ### How to work
 1. Reply with at most 3 short lines of notes, then the complete JSON in ONE ```json code block (or downloadable `<id>.json`). Nothing else.
 2. Do not ask follow-up questions unless something essential is missing — pick sensible defaults and note them briefly.
-3. **If you can run code (Python/JS)**, build the sprite matrices with code on a coarse grid (e.g. ~56x44 logical pixels scaled 2x2 to ~112x88) and programmatically verify BEFORE replying: equal row lengths in every frame, every non-"." character declared in "keys", all color names defined in "colors" as "#RRGGBB", anchors valid, and all 3 pupil sizes ("S", "M", "L") fitting inside "box".
+3. **If you can run code (Python/JS)**, build the sprite matrices with code on a coarse grid (e.g. ~56x44 logical pixels scaled 2x2 to ~112x88) and programmatically verify BEFORE replying: equal row lengths in every frame, every non-"." character declared in "keys", all color names defined in "colors" as "#RRGGBB", anchors valid, every "eyeL" frame listed in "eyes.frames", and all 3 pupil sizes ("S", "M", "L") staying inside the eye when their center is anywhere in "box".
 4. If I paste validation errors back, fix only those and return the full valid JSON.
 
 ### Technical specification ("companion-skin/1")
 - Virtual stage: 180x158 px, head centered at (0, 0). Transparent pixel is "." (dot).
 - "faceBase" (max 128x100 px): main body/head with "anchor" at the point between the eyes, ~7 px below eye level. Leave space on the face for the eye sprites (they draw on top).
   - Required frame: "base".
-  - Optional animation frames: "idle2", "bounce", "happy", "sleep".
+  - Recommended animation frames: "idle2" (breathing, alternates with "base"), "bounce", "happy", "sleep", "angry" (alternates with "bounce"). Keep the feet on the same row in every frame.
 - Eyes: "eyeL" (anchor at eye center) and "eyeR": { "mirror": "eyeL" }.
   - Default eye offsets are (-33, -7) and (+33, -7); customize via "layout": { "eyeOffset": [dx, dy], "mouthOffset": [0, my] }.
   - Required eye frames: "open", "half", "shut". Recommended: "wide", "happy", "angry", "sad", "heart", "star", "glitch".
-  - Optional "frontL" + "frontR": { "mirror": "frontL" }.
-- Pupils: "pupil" sprite with 3 sizes: "S", "M", "L".
+  - Optional "frontL" + "frontR": { "mirror": "frontL" }: eyelids drawn over the pupils. Same size, anchor and frame names as "eyeL"; leave frames without eyelids fully transparent.
+- Pupils: "pupil" sprite with 3 sizes: "S", "M", "L" (anchor at pupil center).
+- REQUIRED top-level "eyes" object. Without it the pet never blinks and its eyes never change with emotions. "eyes.frames" must list EVERY frame of "eyeL":
+  - open-eye frames: { "pupil": "auto", "box": [x0, y0, x1, y1] }, where "box" is the area the pupil CENTER may move in, in "eyeL" sprite pixels. Keep it small enough that the "L" pupil stays inside the eye (and below the eyelid for "half", "angry", "sad").
+  - frames without a pupil ("shut", "happy", "heart", "star", "glitch"): { "pupil": null }.
 - Mouth: "mouth" sprite with frames: "neutral" (required), "happy", "grin", "frown", "flat", "small", "o", "talkA", "talkB".
+- If you draw "headphones", also add top-level "headphones": "headphones", otherwise they are never shown.
+- Name the main body color "body" and its highlight "hi" in "colors": Pixel Pal tints the paws on the keyboard and other props with them.
 - Palette "colors": up to 14 colors in "#RRGGBB". Every character except "." in any sprite MUST exist in that sprite's "keys" and map to "colors".
 - STRICT RULE: Every row string in a sprite MUST have identical length, and every frame of a sprite MUST have identical width and height.
 
+### File skeleton (numbers are an example for a 20x24 eye; "..." stands for your sprite data)
+{
+  "format": "companion-skin/1", "id": "my-pet", "name": "My Pet", "accent": "#RRGGBB",
+  "colors": { "body": "#RRGGBB", "hi": "#RRGGBB", "shade": "#RRGGBB", "ink": "#RRGGBB" },
+  "layout": { "eyeOffset": [22, -8], "mouthOffset": [0, 8] },
+  "faceBase": "faceBase", "mouth": "mouth", "headphones": "headphones",
+  "sprites": {
+    "faceBase": { "keys": { "k": "ink", "b": "body" }, "anchor": [56, 50], "frames": { "base": ["...", "..."] } },
+    "eyeL": ..., "eyeR": { "mirror": "eyeL" }, "frontL": ..., "frontR": { "mirror": "frontL" },
+    "pupil": ..., "mouth": ..., "headphones": ...
+  },
+  "eyes": {
+    "sprites": { "eyeL": "eyeL", "eyeR": "eyeR", "pupilL": "pupil", "pupilR": "pupil", "frontL": "frontL", "frontR": "frontR" },
+    "converge": 1, "pupils": ["S", "M", "L"], "pupilDefault": "M",
+    "frames": {
+      "open": { "pupil": "auto", "box": [9, 9, 11, 15] }, "wide": { "pupil": "auto", "box": [7, 9, 13, 15] },
+      "half": { "pupil": "auto", "box": [9, 12, 11, 15] }, "angry": { "pupil": "auto", "box": [9, 11, 11, 15] },
+      "sad": { "pupil": "auto", "box": [9, 11, 11, 15] }, "shut": { "pupil": null }, "happy": { "pupil": null },
+      "heart": { "pupil": null }, "star": { "pupil": null }, "glitch": { "pupil": null }
+    }
+  }
+}
+
 Describe the character I want below:
 "##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_skins_are_valid() {
+        for &(id, src) in BUILTIN_SKIN_SOURCES {
+            let res = validate_skin_json(src);
+            assert!(res.valid, "{id}: {:?}", res.errors);
+            assert_eq!(res.skin.expect("valid skin must parse").id, id);
+        }
+    }
+
+    #[test]
+    fn prompt_eyes_example_parses() {
+        let start = SKIN_PROMPT.find("\"eyes\": {").expect("prompt must show the eyes block");
+        let json = &SKIN_PROMPT[start + "\"eyes\": ".len()..];
+        let eyes = serde_json::Deserializer::from_str(json)
+            .into_iter::<EyesConfig>()
+            .next()
+            .unwrap()
+            .expect("eyes example must match EyesConfig");
+        let frames = eyes.frames.unwrap();
+        assert_eq!(frames["open"].box_rect, Some([9, 9, 11, 15]));
+        assert_eq!(frames["shut"].pupil, None);
+    }
+}

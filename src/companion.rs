@@ -20,7 +20,7 @@ use crate::skin_engine::{
     render_skin, CompiledSkin, CompanionMood, IdleSceneKind, PixelStage, RenderState, STAGE_H,
     STAGE_W,
 };
-use crate::skins::{load_single_skin, validate_skin_json};
+use crate::skins::{is_builtin_skin, load_single_skin, validate_skin_json};
 use crate::sound::{self, SoundKind};
 use crate::storage::{self, AchievementsData, AppSettings};
 use crate::sys_monitor::SysMetricsPayload;
@@ -372,6 +372,14 @@ impl BubbleState {
     }
 }
 
+/// What is needed to take back the last skin dropped on the pet.
+struct DroppedSkinUndo {
+    prev_id: String,
+    saved_id: String,
+    /// Previous contents of `saved_id`, if the drop replaced an existing skin.
+    overwritten: Option<String>,
+}
+
 pub struct CompanionState {
     pub bus: EventBus,
     pub settings: AppSettings,
@@ -503,7 +511,7 @@ pub struct CompanionState {
     pub last_sys_metrics: Option<SysMetricsPayload>,
     pub sys_volume: Option<u8>,
     pub sys_muted: bool,
-    pub pending_drop_skin: Option<(String, String)>, // (id, raw_json)
+    dropped_skin_undo: Option<DroppedSkinUndo>,
     pub pending_trash_files: Vec<PathBuf>,
     pub pending_update: Option<UpdateInfo>,
     pub file_drag_over: bool,
@@ -683,7 +691,7 @@ impl CompanionState {
             last_sys_metrics: None,
             sys_volume: None,
             sys_muted: false,
-            pending_drop_skin: None,
+            dropped_skin_undo: None,
             pending_trash_files: Vec::new(),
             pending_update: None,
             file_drag_over: false,
@@ -928,9 +936,7 @@ impl CompanionState {
         self.copied_bubble = None;
         self.bubbles_paused_rem.clear();
         self.pending_trash_files.clear();
-        if let Some((_id, _)) = self.pending_drop_skin.take() {
-            self.reload_skin();
-        }
+        self.dropped_skin_undo = None;
         self.needs_redraw = true;
         self.hud_needs_redraw = true;
     }
@@ -941,10 +947,8 @@ impl CompanionState {
             if removed.actions.iter().any(|a| a.id == "drop_trash_confirm") {
                 self.pending_trash_files.clear();
             }
-            if removed.actions.iter().any(|a| a.id == "drop_skin_save") {
-                if let Some((_id, _)) = self.pending_drop_skin.take() {
-                    self.reload_skin();
-                }
+            if removed.actions.iter().any(|a| a.id == "drop_skin_undo") {
+                self.dropped_skin_undo = None;
             }
             self.copied_bubble = None;
             self.needs_redraw = true;
@@ -1141,6 +1145,8 @@ impl CompanionState {
             AppEvent::SkinsUpdated => {
                 self.reload_skin();
             }
+            // Sent by this struct after it has already applied the skin.
+            AppEvent::SkinActivated(_) => {}
             AppEvent::AchievementsUpdated(data) => {
                 self.achievements = data;
                 self.needs_redraw = true;
@@ -1929,6 +1935,66 @@ impl CompanionState {
         });
     }
 
+    fn activate_skin(&mut self, id: String) {
+        self.settings.active_skin_id = id.clone();
+        let _ = storage::save_settings(&self.settings);
+        self.reload_skin();
+        if self.settings.dock_to_taskbar && self.last_wa.work.w > 0 {
+            self.snap_to_taskbar(self.last_wa);
+        }
+        self.bus.send(AppEvent::SkinActivated(id));
+    }
+
+    /// Saves and wears a dropped skin right away, so it is always in the skin list.
+    fn apply_dropped_skin(&mut self, id: &str, name: &str, raw: &str) {
+        let lang = self.lang();
+        // A built-in id always loads the built-in skin, so the dropped one needs its own.
+        let id = if is_builtin_skin(id) { format!("{id}-custom") } else { id.to_string() };
+        let overwritten = storage::read_custom_skin(&id).filter(|old| old != raw);
+        // Only the latest drop can be undone.
+        self.bubbles.retain(|b| !b.actions.iter().any(|a| a.id == "drop_skin_undo"));
+        let (text, actions) = match storage::save_custom_skin(&id, raw) {
+            Ok(saved_id) => {
+                self.dropped_skin_undo = Some(DroppedSkinUndo {
+                    prev_id: self.settings.active_skin_id.clone(),
+                    saved_id: saved_id.clone(),
+                    overwritten,
+                });
+                self.activate_skin(saved_id);
+                self.set_mood(CompanionMood::Excited, 6000);
+                let text = match lang {
+                    Lang::Ru => format!("О, новый прикид «{name}»! Добавил в список скинов."),
+                    Lang::En => format!("Ooh, new look \"{name}\"! Added it to your skins."),
+                };
+                let undo = BubbleActionBtn {
+                    id: "drop_skin_undo".to_string(),
+                    label: i18n::tr(lang, "Вернуть прежний", "Switch back").to_string(),
+                    primary: false,
+                };
+                (text, vec![undo])
+            }
+            Err(_) => {
+                self.set_mood(CompanionMood::Sad, 3000);
+                let text = i18n::tr(lang, "Не удалось сохранить скин.", "Could not save the skin.");
+                (text.to_string(), Vec::new())
+            }
+        };
+        self.show_bubble(BubbleState {
+            badge: i18n::tr(lang, "Новый скин", "New Skin").to_string(),
+            title: String::new(),
+            text,
+            color_swatch: None,
+            accent_border: None,
+            actions,
+            copyable_text: None,
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: Some(Instant::now() + Duration::from_secs(15)),
+            is_break: false,
+        });
+    }
+
     fn on_files_dropped(&mut self, paths: Vec<PathBuf>) {
         if paths.is_empty() {
             return;
@@ -1943,45 +2009,13 @@ impl CompanionState {
                         let val = validate_skin_json(&raw);
                         if val.valid {
                             if let Some(skin) = val.skin {
-                                let sname = skin.name.clone();
-                                let sid = skin.id.clone();
-                                self.compiled_skin = CompiledSkin::compile(std::sync::Arc::new(skin));
-                                self.pending_drop_skin = Some((sid, val.cleaned_json));
-                                self.set_mood(CompanionMood::Excited, 6000);
-                                self.show_bubble(BubbleState {
-                                    badge: i18n::tr(lang, "Примерка скина", "Skin Try-On").to_string(),
-                                    title: String::new(),
-                                    text: match lang {
-                                        Lang::Ru => format!("О, новый прикид «{sname}»! Сохранить?"),
-                                        Lang::En => format!("Ooh, new look \"{sname}\"! Keep it?"),
-                                    },
-                                    color_swatch: None,
-                                    accent_border: None,
-                                    actions: vec![
-                                        BubbleActionBtn {
-                                            id: "drop_skin_save".to_string(),
-                                            label: i18n::tr(lang, "Сохранить", "Save").to_string(),
-                                            primary: true,
-                                        },
-                                        BubbleActionBtn {
-                                            id: "drop_skin_cancel".to_string(),
-                                            label: i18n::tr(lang, "Отмена", "Cancel").to_string(),
-                                            primary: false,
-                                        },
-                                    ],
-                                    copyable_text: None,
-                                    click_notif: None,
-                                    click_open_settings_tab: None,
-                                    click_open_hub_tab: None,
-                                    expires_at: Some(now + Duration::from_secs(20)),
-                                    is_break: false,
-                                });
+                                self.apply_dropped_skin(&skin.id, &skin.name, &val.cleaned_json);
                                 return;
                             }
                         } else {
                             self.set_mood(CompanionMood::Sad, 3000);
                             self.show_bubble(BubbleState {
-                                badge: i18n::tr(lang, "Примерка скина", "Skin Try-On").to_string(),
+                                badge: i18n::tr(lang, "Новый скин", "New Skin").to_string(),
                                 title: String::new(),
                                 text: i18n::tr(
                                     lang,
@@ -3530,18 +3564,13 @@ impl CompanionState {
                         is_break: false,
                     });
                 }
-                "drop_skin_save" => {
-                    if let Some((sid, raw)) = self.pending_drop_skin.take() {
-                        if let Ok(saved_id) = storage::save_custom_skin(&sid, &raw) {
-                            self.settings.active_skin_id = saved_id;
-                            let _ = storage::save_settings(&self.settings);
-                            self.reload_skin();
-                            self.bus.send(AppEvent::SkinsUpdated);
+                "drop_skin_undo" => {
+                    if let Some(undo) = self.dropped_skin_undo.take() {
+                        if let Some(raw) = undo.overwritten {
+                            let _ = storage::save_custom_skin(&undo.saved_id, &raw);
                         }
+                        self.activate_skin(undo.prev_id);
                     }
-                    self.clear_bubble();
-                }
-                "drop_skin_cancel" => {
                     self.clear_bubble();
                 }
                 "drop_trash_confirm" => {
@@ -5977,6 +6006,48 @@ mod tests {
         assert!(f.update(t_dpi_bump, 0, (640, 500), 1.5, 1, false) >= 61_000);
         let t_dpi_move = t_dpi_bump + Duration::from_secs(1);
         assert_eq!(f.update(t_dpi_move, 0, (690, 500), 1.5, 1, false), 0);
+    }
+
+    #[test]
+    fn dropped_skin_is_saved_at_once_and_can_be_undone() {
+        let raw = |name: &str| {
+            format!(
+                r##"{{"id":"drop-test","name":"{name}","colors":{{"body":"#ff0000"}},"sprites":{{"faceBase":{{"keys":{{"b":"body"}},"frames":{{"base":["bb"]}}}}}}}}"##
+            )
+        };
+        let listed = |id: &str| crate::skins::load_all_skins().into_iter().find(|s| s.id == id);
+        let _ = storage::delete_custom_skin("drop-test");
+        let (bus, rx) = EventBus::new();
+        let mut c = CompanionState::new(bus, AppSettings::default(), AchievementsData::default(), 1.0);
+        let prev = c.settings.active_skin_id.clone();
+        let file = std::env::temp_dir().join("pixel-pal-drop-test.json");
+        let drop_skin = |c: &mut CompanionState, name: &str| {
+            std::fs::write(&file, raw(name)).unwrap();
+            c.on_files_dropped(vec![file.clone()]);
+        };
+
+        // Saved, worn and announced to the settings window without any click.
+        drop_skin(&mut c, "One");
+        assert_eq!(c.settings.active_skin_id, "drop-test");
+        assert_eq!(c.compiled_skin.skin.name, "One");
+        assert_eq!(listed("drop-test").unwrap().name, "One");
+        assert!(rx.try_iter().any(|e| matches!(e, AppEvent::SkinActivated(id) if id == "drop-test")));
+
+        // Undoing a drop that replaced a skin restores the old file.
+        drop_skin(&mut c, "Two");
+        assert_eq!(listed("drop-test").unwrap().name, "Two");
+        c.handle_hit_action(HitAction::BubbleAction(0, "drop_skin_undo".into()));
+        assert_eq!(c.compiled_skin.skin.name, "One");
+
+        // Undoing the first drop returns the previous skin and keeps the new one listed.
+        c.settings.active_skin_id = prev.clone();
+        drop_skin(&mut c, "One");
+        c.handle_hit_action(HitAction::BubbleAction(0, "drop_skin_undo".into()));
+        assert_eq!(c.settings.active_skin_id, prev);
+        assert!(listed("drop-test").is_some());
+
+        let _ = storage::delete_custom_skin("drop-test");
+        let _ = std::fs::remove_file(&file);
     }
 
     #[test]

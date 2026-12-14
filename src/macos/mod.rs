@@ -399,6 +399,10 @@ impl Desktop {
                         AppEvent::SysMetrics(m) => settings_ui::push_sys_metrics(m),
                         AppEvent::AchievementsUpdated(d) => settings_ui::push_achievements(d),
                         AppEvent::SkinsUpdated => settings_ui::reload_skins(),
+                        AppEvent::SkinActivated(id) => {
+                            self.shared.lock().unwrap().active_skin_id = id.clone();
+                            settings_ui::set_active_skin(id);
+                        }
                         _ => {}
                     }
                     self.pet.handle_event(other, self.area());

@@ -39,6 +39,8 @@ pub enum AppEvent {
     SysMetrics(SysMetricsPayload),
     SettingsUpdated(AppSettings),
     SkinsUpdated,
+    /// The pet saved and switched to this skin id itself (dropped file or its undo).
+    SkinActivated(String),
     AchievementsUpdated(AchievementsData),
     OpenSettings(Option<String>),
     TriggerTestBreak { escalated: bool },

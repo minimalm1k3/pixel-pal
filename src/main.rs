@@ -1123,6 +1123,10 @@ impl AppRuntime {
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     self.companion.handle_event(ev, wa);
                 }
+                AppEvent::SkinActivated(id) => {
+                    self.shared_settings.lock().unwrap().active_skin_id = id.clone();
+                    settings_ui::set_active_skin(&id);
+                }
                 AppEvent::AchievementsUpdated(ref data) => {
                     settings_ui::push_achievements(data);
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);

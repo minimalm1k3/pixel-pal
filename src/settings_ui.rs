@@ -451,6 +451,23 @@ pub fn push_toast(msg: String) {
     });
 }
 
+/// Syncs open windows after the pet switched skins itself; otherwise their next
+/// settings save would bring the old skin back.
+pub fn set_active_skin(id: &str) {
+    for slot in [&SETTINGS_WIN, &QUICK_WIN, &FILE_WIN] {
+        slot.with(|c| {
+            if let Ok(mut guard) = c.try_borrow_mut() {
+                if let Some(win) = guard.as_mut() {
+                    win.settings.active_skin_id = id.to_string();
+                    win.studio_compiled = Some(CompiledSkin::compile(crate::skins::load_single_skin(id)));
+                    win.acc_thumbs.clear();
+                }
+            }
+        });
+    }
+    reload_skins();
+}
+
 pub fn reload_skins() {
     SETTINGS_WIN.with(|c| {
         if let Some(win) = c.borrow_mut().as_mut() {

@@ -10,14 +10,14 @@ pub fn trash_hint(l: Lang) -> &'static str {
     if cfg!(target_os = "macos") {
         tr(
             l,
-            "Отправлять файлы в Корзину после подтверждения. Отдельный JSON открывает примерку скина.",
-            "Move files to the Trash after confirmation. A single JSON opens the skin preview.",
+            "Отправлять файлы в Корзину после подтверждения. Отдельный JSON со скином сразу добавляется и надевается.",
+            "Move files to the Trash after confirmation. A single skin JSON is added and worn right away.",
         )
     } else {
         tr(
             l,
-            "Отправлять файлы в Корзину после подтверждения. Отдельный JSON открывает примерку скина.",
-            "Move files to the Recycle Bin after confirmation. A single JSON opens the skin preview.",
+            "Отправлять файлы в Корзину после подтверждения. Отдельный JSON со скином сразу добавляется и надевается.",
+            "Move files to the Recycle Bin after confirmation. A single skin JSON is added and worn right away.",
         )
     }
 }

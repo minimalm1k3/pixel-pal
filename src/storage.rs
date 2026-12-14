@@ -525,6 +525,10 @@ pub fn save_custom_skin(id: &str, raw_json: &str) -> Result<String, String> {
     Ok(safe_id)
 }
 
+pub fn read_custom_skin(id: &str) -> Option<String> {
+    fs::read_to_string(skins_dir().ok()?.join(format!("{}.json", sanitize_id(id)))).ok()
+}
+
 pub fn delete_custom_skin(id: &str) -> Result<(), String> {
     let safe_id = sanitize_id(id);
     let dir = skins_dir()?;
