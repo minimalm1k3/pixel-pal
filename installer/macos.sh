@@ -2,9 +2,11 @@
 set -euo pipefail
 export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
 version=$(awk -F '"' '/^version = /{print $2;exit}' Cargo.toml)
+if [[ "${PREBUILT:-}" != true ]]; then
 for arch in aarch64 x86_64; do
     cargo build --locked --release --target "$arch-apple-darwin"
 done
+fi
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 app="$stage/Pixel Pal.app"
@@ -42,7 +44,7 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     (export HOME="$stage/test-home"
     mkdir -p "$HOME/Library/Application Support/com.vaban.pixel-pal"
     echo '{"remoteDisplayEnabled":false,"autoCheckUpdates":false,"audioReactive":false,"notificationsEnabled":false,"hideInFullscreen":false}' > "$HOME/Library/Application Support/com.vaban.pixel-pal/settings.json"
-    "$app/Contents/MacOS/pixel-pal" --smoke-test)
+    python3 -c 'import subprocess,sys; subprocess.run([sys.argv[1],"--smoke-test"],check=True,timeout=45)' "$app/Contents/MacOS/pixel-pal")
     rm -rf "$stage/test-home"
 fi
 ln -s /Applications "$stage/Applications"

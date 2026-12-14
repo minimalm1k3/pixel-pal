@@ -65,7 +65,7 @@ pub fn spawn(
     force: Arc<AtomicBool>,
 ) {
     std::thread::spawn(move || {
-        let mut prev = [0u64; 9];
+        let mut prev = [0u64; 12];
         let mut last = Instant::now();
         loop {
             std::thread::sleep(Duration::from_millis(250));
@@ -76,7 +76,7 @@ pub fn spawn(
             {
                 continue;
             }
-            let mut v = [0u64; 9];
+            let mut v = [0u64; 12];
             unsafe { pal_metrics(v.as_mut_ptr()) }
             let elapsed = last.elapsed().as_secs_f32();
             last = Instant::now();
@@ -105,15 +105,17 @@ pub fn spawn(
                 .collect::<Vec<_>>();
             let d = &disks[0];
             let power = unsafe { pal_power() };
+            let vram = v[10].saturating_add(v[11]);
+            let has_vram = v[10] > 0 && v[11] > 0;
             bus.send(AppEvent::SysMetrics(SysMetricsPayload {
                 cpu_pct: (100. * rate(0) / rate(1).max(1.)).clamp(0., 100.),
                 ram_pct: 100. * v[2] as f32 / v[3].max(1) as f32,
                 ram_used_gb: gb(v[2]),
                 ram_total_gb: gb(v[3]),
-                gpu_pct: None,
-                vram_pct: None,
-                vram_used_gb: None,
-                vram_total_gb: None,
+                gpu_pct: v[9].checked_sub(1).map(|p| p as f32 / 100.),
+                vram_pct: has_vram.then(|| 100. * v[10] as f32 / vram as f32),
+                vram_used_gb: has_vram.then(|| gb(v[10])),
+                vram_total_gb: has_vram.then(|| gb(vram)),
                 disk_read_mbs: rate(7) / 1048576.,
                 disk_write_mbs: rate(8) / 1048576.,
                 disk_letter: d.letter.clone(),

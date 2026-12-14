@@ -175,7 +175,9 @@ int pal_power(void) {
         CFRelease(info); return value;
     }
 }
+char *pal_banners(void);
 char *pal_string(int key) {
+    if(key==6)return pal_banners();
     @autoreleasepool {
         NSString *s=nil;
         if(key==5)s=NSProcessInfo.processInfo.hostName;
@@ -270,6 +272,25 @@ void pal_metrics(uint64_t *v) {
             freeifaddrs(list);
         }
         io_iterator_t it;
+        // IOAccelerator exports different counters depending on GPU/driver.
+        // Leave dedicated VRAM unavailable for unified-memory GPUs.
+        if(!IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching("IOAccelerator"),&it)){
+            io_object_t obj;
+            while((obj=IOIteratorNext(it))){
+                NSDictionary *d=CFBridgingRelease(IORegistryEntryCreateCFProperty(obj,CFSTR("PerformanceStatistics"),NULL,0));
+                NSNumber *util=d[@"Device Utilization %"] ?: d[@"GPU Core Utilization"];
+                if(util && util.doubleValue>=0 && util.doubleValue<=100){
+                    uint64_t load=1+llround(util.doubleValue*100);
+                    if(load>v[9]){
+                        v[9]=load;
+                        v[10]=[d[@"vramUsedBytes"] unsignedLongLongValue];
+                        v[11]=[d[@"vramFreeBytes"] unsignedLongLongValue];
+                    }
+                }
+                IOObjectRelease(obj);
+            }
+            IOObjectRelease(it);
+        }
         if(!IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching("IOBlockStorageDriver"),&it)){
             io_object_t obj;
             while((obj=IOIteratorNext(it))){
@@ -617,5 +638,135 @@ void pal_capture(void){
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),^{[out finish:NULL];});
         });
     }];
+}
+
+
+#import <os/lock.h>
+static os_unfair_lock audioLock=OS_UNFAIR_LOCK_INIT;
+static float samples[4096];
+static size_t available;
+size_t pal_audio_read(float *dest,size_t cap){
+    os_unfair_lock_lock(&audioLock);
+    size_t n=MIN(cap,available);
+    memcpy(dest,samples,n*sizeof(float));
+    memset(samples,0,available*sizeof(float));
+    available=0;
+    os_unfair_lock_unlock(&audioLock);
+    return n;
+}
+@interface BeatOutput:NSObject<SCStreamOutput,SCStreamDelegate>
+@property(nonatomic,strong) SCStream *stream;
+@end
+static BeatOutput *beatOutput;
+@implementation BeatOutput
+- (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type{
+    if(type!=SCStreamOutputTypeAudio||!CMSampleBufferIsValid(sample))return;
+    const AudioStreamBasicDescription *format=CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sample));
+    if(!format||!(format->mFormatFlags&kAudioFormatFlagIsFloat)||format->mBitsPerChannel!=32)return;
+    CMBlockBufferRef block=NULL;
+    struct {AudioBufferList list;AudioBuffer second;} buffers;
+    if(CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample,NULL,&buffers.list,sizeof(buffers),NULL,NULL,0,&block))return;
+    AudioBufferList *audio=&buffers.list;
+    size_t count=CMSampleBufferGetNumSamples(sample);
+    os_unfair_lock_lock(&audioLock);
+    for(size_t i=0;i<count && available<4096;i++){
+        float sum=0;uint32_t channels=0;
+        for(uint32_t k=0;k<audio->mNumberBuffers;k++){
+            AudioBuffer b=audio->mBuffers[k];
+            if(!b.mData || (i+1)*b.mNumberChannels*sizeof(float)>b.mDataByteSize)continue;
+            for(uint32_t j=0;j<b.mNumberChannels;j++){
+                sum+=((const float*)b.mData)[i*b.mNumberChannels+j];channels++;
+            }
+        }
+        if(channels)samples[available++]=sum/channels;
+    }
+    os_unfair_lock_unlock(&audioLock);
+    CFRelease(block);
+}
+@end
+void pal_audio_start(bool on){
+    dispatch_async(dispatch_get_main_queue(),^{
+        [beatOutput.stream stopCaptureWithCompletionHandler:nil];
+        beatOutput.stream=nil;beatOutput=nil;
+        if(!on)return;
+        BeatOutput *out=[BeatOutput new];beatOutput=out;
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content,NSError *error){
+            dispatch_async(dispatch_get_main_queue(),^{
+                if(beatOutput!=out||!content.displays.count)return;
+                SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:content.displays.firstObject excludingWindows:@[]];
+                SCStreamConfiguration *config=[SCStreamConfiguration new];
+                config.capturesAudio=YES;config.excludesCurrentProcessAudio=YES;
+                config.sampleRate=48000;config.channelCount=2;
+                config.width=2;config.height=2;config.minimumFrameInterval=CMTimeMake(1,1);
+                out.stream=[[SCStream alloc] initWithFilter:filter configuration:config delegate:out];
+                // No video output is registered for the beat monitor.
+                if([out.stream addStreamOutput:out type:SCStreamOutputTypeAudio sampleHandlerQueue:dispatch_queue_create("com.vaban.pixelpal.beat",NULL) error:NULL]){
+                    [out.stream startCaptureWithCompletionHandler:nil];
+                }
+            });
+        }];
+    });
+}
+
+
+#import <ApplicationServices/ApplicationServices.h>
+#import <ImageIO/ImageIO.h>
+static id axValue(AXUIElementRef element,CFStringRef key){
+    CFTypeRef value=NULL;
+    if(AXUIElementCopyAttributeValue(element,key,&value)!=kAXErrorSuccess)return nil;
+    return CFBridgingRelease(value);
+}
+static void bannerText(AXUIElementRef element,NSMutableArray *lines,int depth,int *budget){
+    if(depth>9||--*budget<0)return;
+    if([axValue(element,kAXRoleAttribute) isEqual:@"AXStaticText"]){
+        id value=axValue(element,kAXValueAttribute);
+        if([value isKindOfClass:NSString.class] && [value length] && ![lines containsObject:value])[lines addObject:value];
+        return;
+    }
+    for(id child in axValue(element,kAXChildrenAttribute)){
+        bannerText((__bridge AXUIElementRef)child,lines,depth+1,budget);
+    }
+}
+// Only inspect compact on-screen Notification Center banners. Never open history.
+char *pal_banners(void){
+    @autoreleasepool {
+        if(!AXIsProcessTrusted())return NULL;
+        NSRunningApplication *center=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.notificationcenterui"].firstObject;
+        if(!center)return NULL;
+        AXUIElementRef app=AXUIElementCreateApplication(center.processIdentifier);
+        AXUIElementSetMessagingTimeout(app,0.2);
+        NSArray *windows=axValue(app,kAXWindowsAttribute);
+        CFRelease(app);
+        NSMutableArray *items=[NSMutableArray new];
+        for(id value in windows){
+            AXUIElementRef win=(__bridge AXUIElementRef)value;
+            id size=axValue(win,kAXSizeAttribute);
+            CGSize bounds;
+            if(!size||CFGetTypeID((__bridge CFTypeRef)size)!=AXValueGetTypeID()||
+                !AXValueGetValue((__bridge AXValueRef)size,kAXValueCGSizeType,&bounds))continue;
+            if(bounds.width<180||bounds.width>620||bounds.height>240||bounds.height<30)continue;
+            NSMutableArray *lines=[NSMutableArray new];int budget=64;
+            bannerText(win,lines,0,&budget);
+            if(lines.count>1)[items addObject:lines];
+        }
+        NSData *data=[NSJSONSerialization dataWithJSONObject:items options:0 error:NULL];
+        return data?strndup(data.bytes,data.length):NULL;
+    }
+}
+bool pal_clip_image(uint32_t *dimensions){
+    @autoreleasepool {
+        NSPasteboard *pb=NSPasteboard.generalPasteboard;
+        NSString *type=[pb availableTypeFromArray:@[NSPasteboardTypePNG,NSPasteboardTypeTIFF]];
+        if(!type)return false;
+        NSData *data=[pb dataForType:type];
+        if(!data)return false;
+        CGImageSourceRef src=CGImageSourceCreateWithData((__bridge CFDataRef)data,NULL);
+        if(!src)return false;
+        NSDictionary *props=CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src,0,NULL));
+        CFRelease(src);
+        dimensions[0]=[props[(__bridge NSString*)kCGImagePropertyPixelWidth] unsignedIntValue];
+        dimensions[1]=[props[(__bridge NSString*)kCGImagePropertyPixelHeight] unsignedIntValue];
+        return dimensions[0]&&dimensions[1];
+    }
 }
 

@@ -23,6 +23,8 @@ After you pair a device with a QR code or PIN, the app sends it the character's 
 
 On macOS, data is stored in `~/Library/Application Support/com.vaban.pixel-pal`. Enabling launch at login creates `~/Library/LaunchAgents/com.vaban.pixel-pal.plist`. The app uses local system APIs for activity, clipboard and system metrics. When Music or Spotify is running, macOS may request Automation access for track details and playback controls.
 
+On macOS, notification reactions and audio analysis are off by default. When enabled, Accessibility reads visible notification banners and ScreenCaptureKit supplies system audio for the beat detector. Audio samples are processed locally in memory and discarded. Screenshot capture uses the screen recording permission.
+
 On Windows, settings, custom characters, achievements, activity statistics, reminders and the optional memory are stored in `%APPDATA%\com.vaban.pixel-pal`. Memory is off until you enable it. Uninstalling the app does not delete this folder; you can delete it yourself.
 
 - **Typing:** the app notices that a key was pressed, not which one, and never records text.
@@ -58,6 +60,8 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 ## Данные на вашем компьютере
 
 В macOS данные хранятся в `~/Library/Application Support/com.vaban.pixel-pal`. При включении автозапуска создаётся файл `~/Library/LaunchAgents/com.vaban.pixel-pal.plist`. Приложение получает данные об активности, буфере обмена и нагрузке локально через системные функции. Когда запущена «Музыка» или Spotify, macOS может запросить разрешение на автоматизацию для получения сведений о треке и управления воспроизведением.
+
+В macOS реакции на уведомления и анализ звука по умолчанию выключены. При включении этих функций «Универсальный доступ» позволяет читать видимые баннеры уведомлений, а ScreenCaptureKit передаёт системный звук для определения ритма. Звук обрабатывается локально в памяти и не сохраняется. Для скриншотов используется разрешение на запись экрана.
 
 В Windows настройки, свои персонажи, достижения, статистика активности, напоминания и память хранятся в `%APPDATA%\com.vaban.pixel-pal`. Память выключена, пока вы её не включите. При удалении приложения эта папка остаётся, её можно удалить вручную.
 

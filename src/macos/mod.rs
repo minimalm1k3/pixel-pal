@@ -120,7 +120,9 @@ impl Desktop {
         );
         pet.remote_handle = Some(remote.clone());
         let shared = Arc::new(Mutex::new(s));
+        crate::notifications::spawn_notification_watcher(bus.clone(), shared.clone());
         crate::watcher::spawn_watcher(bus.clone(), shared.clone());
+        crate::audio_beat::spawn_audio_beat_monitor(bus.clone(), shared.clone());
         let preview = Arc::new(AtomicBool::new(false));
         let force = Arc::new(AtomicBool::new(false));
         crate::sys_monitor::spawn(bus.clone(), shared.clone(), preview.clone(), force.clone());
@@ -296,6 +298,13 @@ impl Desktop {
                 other => {
                     match &other {
                         AppEvent::SettingsUpdated(s) => {
+                            if s.language != self.pet.settings.language {
+                                update_menu(if s.is_en() {
+                                    crate::i18n::Lang::En
+                                } else {
+                                    crate::i18n::Lang::Ru
+                                });
+                            }
                             self.remote.set_enabled(s.remote_display_enabled)
                         }
                         AppEvent::SysMetrics(m) => settings_ui::push_sys_metrics(m),
@@ -616,14 +625,17 @@ extern "C" fn rust_files(paths: *const *const c_char, n: usize) {
 
 #[no_mangle]
 extern "C" fn rust_menu() {
+    APP.with_borrow(|slot| {
+        if let Some(app) = slot {
+            update_menu(app.pet.lang())
+        }
+    });
+}
+fn update_menu(lang: crate::i18n::Lang) {
     extern "C" {
         fn pal_menu(id: i32, p: *const u8, n: usize);
     }
-    APP.with_borrow(|slot| {
-        if let Some(app) = slot {
-            for (id, label) in crate::i18n::mac_menu(app.pet.lang()) {
-                unsafe { pal_menu(id, label.as_ptr(), label.len()) }
-            }
-        }
-    });
+    for (id, label) in crate::i18n::mac_menu(lang) {
+        unsafe { pal_menu(id, label.as_ptr(), label.len()) }
+    }
 }

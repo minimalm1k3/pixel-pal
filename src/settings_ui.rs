@@ -2973,10 +2973,14 @@ impl SettingsWindow {
                     ui,
                     pal,
                     if cfg!(target_os = "macos") { i18n::mac_text(lang,"react") } else { i18n::tr(lang, "Реагировать на уведомления Windows", "React to Windows notifications") },
-                    i18n::tr(lang, "Эмоция + облачко с названием приложения и текстом", "Show an expression and bubble with app name and message"),
+                    if cfg!(windows) { i18n::tr(lang, "Эмоция + облачко с названием приложения и текстом", "Show an expression and bubble with app name and message") } else { i18n::mac_text(lang,"banners") },
                     &mut self.settings.notifications_enabled,
                     false,
                 );
+                #[cfg(target_os = "macos")]
+                if self.settings.notifications_enabled && tg_capsule_btn(ui,pal,i18n::mac_text(lang,"access"),BtnKind::Secondary,true).clicked() {
+                    let _ = std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
+                }
                 #[cfg(windows)]
                 self.search.anchor(ui, K::Banner);
                 #[cfg(windows)]
@@ -4608,7 +4612,7 @@ impl SettingsWindow {
                 changed |= tg_switch_row(
                     ui, pal,
                     i18n::tr(lang, "Реакция на реальный бит музыки", "Real-Time Audio Beat & Equalizer"),
-                    i18n::tr(lang, "Помощник прыгает в такт системному звуку и рисует пиксельный эквалайзер", "Bounces to real system audio bass and draws a 5-bar pixel equalizer"),
+                    if cfg!(windows) { i18n::tr(lang, "Помощник прыгает в такт системному звуку и рисует пиксельный эквалайзер", "Bounces to real system audio bass and draws a 5-bar pixel equalizer") } else { i18n::mac_text(lang,"audio") },
                     &mut self.settings.audio_reactive, true,
                 );
                 self.search.anchor(ui, K::Files);

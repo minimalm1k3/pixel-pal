@@ -10,6 +10,11 @@ fn default_true() -> bool {
     true
 }
 
+// macOS prompts for system audio / accessibility access. Wait for explicit opt-in.
+fn default_privileged_monitor() -> bool {
+    cfg!(windows)
+}
+
 fn default_bubble_font_size() -> u32 {
     13
 }
@@ -169,7 +174,7 @@ pub struct AppSettings {
     pub escalate_after_min: u32,
     #[serde(default = "default_true")]
     pub sound_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_privileged_monitor")]
     pub notifications_enabled: bool,
     #[serde(default = "default_notif_dur")]
     pub notification_duration_sec: u32,
@@ -183,7 +188,7 @@ pub struct AppSettings {
     pub pos_y: Option<i32>,
     #[serde(default = "default_true")]
     pub mini_player_enabled: bool,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_privileged_monitor")]
     pub audio_reactive: bool,
     #[serde(default = "default_true")]
     pub drop_to_trash: bool,
@@ -289,14 +294,14 @@ impl Default for AppSettings {
             min_break_min: 2,
             escalate_after_min: 5,
             sound_enabled: true,
-            notifications_enabled: true,
+            notifications_enabled: default_privileged_monitor(),
             notification_duration_sec: 5,
             notification_group_sec: 4,
             ignored_apps: vec![],
             pos_x: None,
             pos_y: None,
             mini_player_enabled: true,
-            audio_reactive: true,
+            audio_reactive: default_privileged_monitor(),
             drop_to_trash: true,
             file_actions: true,
             watcher_enabled: true,

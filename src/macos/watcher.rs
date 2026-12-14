@@ -2,6 +2,7 @@ extern "C" {
     #[link_name = "pal_clip_seq"]
     fn GetClipboardSequenceNumber() -> u32;
     fn pal_copy(p: *const u8, n: usize) -> bool;
+    fn pal_clip_image(size: *mut u32) -> bool;
     fn pal_power() -> i32;
     fn pal_devices(audio: bool) -> u32;
 }
@@ -17,7 +18,11 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
 fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
     let text = crate::macos::string(1);
     if text.is_empty() {
-        return None;
+        let mut size = [0; 2];
+        return unsafe { pal_clip_image(size.as_mut_ptr()) }.then_some(ClipboardSnapshot::Image {
+            width: size[0],
+            height: size[1],
+        });
     }
     Some(ClipboardSnapshot::Text {
         total_chars: text.chars().count(),
