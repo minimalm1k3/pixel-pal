@@ -1,0 +1,67 @@
+# Privacy policy
+
+**English** | [Русский](#политика-приватности)
+
+Pixel Pal has no accounts, analytics, telemetry or ads. The developer receives no data from the app.
+
+## Internet connections
+
+The Windows app connects only to GitHub, and only for updates:
+
+- **Update check.** Shortly after launch, the app asks the GitHub API for the latest release. You can turn this off with "Auto-check for updates on startup" in the settings. You can also run the check by hand.
+- **Update download.** The new version is downloaded from GitHub Releases only when you choose to install it.
+
+Like any web server, GitHub sees your IP address and the request's user agent (`pixel-pal-updater` for the update check). The app adds no information about you. GitHub handles these requests under the [GitHub Privacy Statement](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
+
+## Local network
+
+The External Display feature is on by default and can be turned off in the settings. While it is on, the app announces itself on your local network so that the Android app can find it. The announcement includes your computer's name, the connection port the current character's name and whether a device is connected.
+
+After you pair a device with a QR code or PIN, the app sends it the character's picture, speech bubbles (which can include notification and reminder text), Pixel Hub data (including recent notifications and clipboard history) and sounds. This traffic goes directly between your devices and is not encrypted, so use it on a network you trust.
+
+## Data on your computer
+
+Settings, custom characters, achievements, activity statistics, reminders and the optional memory are stored in `%APPDATA%\com.vaban.pixel-pal`. Memory is off until you enable it. Uninstalling the app does not delete this folder; you can delete it yourself.
+
+- **Typing:** the app notices that a key was pressed, not which one, and never records text.
+- **Notifications, media and active windows:** read on your computer so the character can react to them.
+- **Clipboard:** used for the clipboard history and helper. The history is kept in memory and disappears when the app closes.
+- **Screenshots:** go to your clipboard or to a file you choose.
+
+## Questions
+
+Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
+
+---
+
+# Политика приватности
+
+В Pixel Pal нет аккаунтов, аналитики, телеметрии и рекламы. Разработчик не получает от приложения никаких данных.
+
+## Подключения к интернету
+
+Приложение для Windows обращается только к GitHub и только за обновлениями:
+
+- **Проверка обновлений.** Вскоре после запуска приложение запрашивает у GitHub API последний релиз. Это можно отключить в настройках: «Автопроверка обновлений при запуске». Проверку можно запустить и вручную.
+- **Загрузка обновления.** Новая версия скачивается с GitHub Releases, только когда вы сами решите её установить.
+
+Как и любой веб-сервер, GitHub видит ваш IP-адрес и user agent запроса (при проверке обновлений это `pixel-pal-updater`). Сведений о вас приложение не добавляет. GitHub обрабатывает такие запросы по [своим правилам приватности](https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement).
+
+## Локальная сеть
+
+Внешний экран включён по умолчанию, его можно отключить в настройках. Пока он включён, приложение объявляет о себе в локальной сети, чтобы его нашло приложение для Android. В объявлении есть имя компьютера, порт подключения, имя текущего персонажа и признак того, что устройство уже подключено.
+
+После подключения устройства по QR-коду или PIN на него передаются изображение персонажа, облачка (в них может быть текст уведомлений и напоминаний), данные Pixel Hub (включая последние уведомления и историю буфера обмена) и звуки. Данные идут напрямую между вашими устройствами и не шифруются, поэтому пользуйтесь этой функцией в сети, которой доверяете.
+
+## Данные на вашем компьютере
+
+Настройки, свои персонажи, достижения, статистика активности, напоминания и память хранятся в `%APPDATA%\com.vaban.pixel-pal`. Память выключена, пока вы её не включите. При удалении приложения эта папка остаётся, её можно удалить вручную.
+
+- **Печать:** приложение замечает сам факт нажатия, но не знает, какая клавиша нажата, и не записывает текст.
+- **Уведомления, медиа и активные окна:** читаются на вашем компьютере, чтобы персонаж на них реагировал.
+- **Буфер обмена:** используется для истории и подсказок. История хранится в оперативной памяти и пропадает при закрытии приложения.
+- **Скриншоты:** попадают в буфер обмена или в выбранный вами файл.
+
+## Вопросы
+
+Создайте issue: <https://github.com/vaban-ru/pixel-pal/issues>.

@@ -29,6 +29,15 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "Russian"
 !insertmacro MUI_LANGUAGE "English"
 
+; File metadata. ProductName and ProductVersion must match pixel-pal.exe (build.rs).
+VIProductVersion "${VERSION}.0"
+VIFileVersion "${VERSION}.0"
+VIAddVersionKey /LANG=0 "ProductName" "Pixel Pal"
+VIAddVersionKey /LANG=0 "ProductVersion" "${VERSION}"
+VIAddVersionKey /LANG=0 "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=0 "FileDescription" "Pixel Pal Setup"
+VIAddVersionKey /LANG=0 "LegalCopyright" "Copyright (c) 2026 Vaban"
+
 Section "Pixel Pal" SecMain
   SectionIn RO
   ; Close any running instance cleanly before replacing binary

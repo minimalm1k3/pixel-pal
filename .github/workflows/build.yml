@@ -80,4 +80,5 @@ jobs:
             echo "Release $TAG already exists, skipping."
             exit 0
           fi
-          gh release create "$TAG" dist/* --draft --verify-tag --title "Pixel Pal $TAG"
+          gh release create "$TAG" dist/* --draft --verify-tag --title "Pixel Pal $TAG" \
+            --notes "[Code signing policy](https://github.com/$GH_REPO#code-signing-policy) · [Privacy policy](https://github.com/$GH_REPO/blob/main/PRIVACY.md)"

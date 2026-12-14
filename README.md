@@ -109,6 +109,8 @@ Go to the [Releases](https://github.com/vaban-ru/pixel-pal/releases/latest) page
 - **`pixel-pal.exe`**: a portable version, no installation needed.
 - **`Pixel-Pal-Display_x.y.z.apk`**: optional Android companion app for using a phone or tablet as an external desk display (Android 7.0+).
 
+Code signing: see the [Code signing policy](#code-signing-policy).
+
 Works on Windows 10 and 11. Starting with v2.0.0, Pixel Pal is 100% pure native Rust (Direct2D / Win32, no WebView2 or browser runtime) — using ~16 MB RAM and 0 MB GPU VRAM in idle.
 
 ---
@@ -121,6 +123,8 @@ Works on Windows 10 and 11. Starting with v2.0.0, Pixel Pal is 100% pure native 
 - The Android External Display connects directly to your PC over your local Wi-Fi network with PIN/token pairing — nothing goes through external servers.
 - For typing it only notices *that* a key was pressed, never *which* one. The typing monitor never records text.
 - Screenshots go only where you send them: your clipboard or a file you choose.
+
+Full details: [Privacy policy](PRIVACY.md).
 
 ---
 
@@ -136,6 +140,20 @@ cargo build --release   # build target/release/pixel-pal.exe
 ```
 
 To build the Android companion app (`android/`), open it in Android Studio or run Gradle with JDK 17+ and Android SDK 35 (`gradle assembleRelease`).
+
+---
+
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+**Status:** we are applying to the program. Current releases are not signed yet, so Windows may warn about an unknown publisher.
+
+- Committers and reviewers: [vaban-ru](https://github.com/vaban-ru)
+- Approvers: [vaban-ru](https://github.com/vaban-ru)
+- Privacy policy: [PRIVACY.md](PRIVACY.md)
+
+Release binaries for Windows are built from this repository by [GitHub Actions](https://github.com/vaban-ru/pixel-pal/actions/workflows/build.yml). Changes from outside contributors are reviewed before merging, and every signing request is approved by hand.
 
 ---
 
