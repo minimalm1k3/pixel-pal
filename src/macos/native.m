@@ -5,6 +5,7 @@
 #import <unistd.h>
 #import <libproc.h>
 #import <CoreAudio/CoreAudio.h>
+#import <AudioToolbox/AudioServices.h>
 #import <IOKit/ps/IOPowerSources.h>
 #import <ifaddrs.h>
 #import <arpa/inet.h>
@@ -269,6 +270,93 @@ bool pal_mic(void) {
         return false;
     addr.mSelector = kAudioDevicePropertyDeviceIsRunningSomewhere;
     return !AudioObjectGetPropertyData(dev, &addr, 0, NULL, &size, &running) && running;
+}
+static AudioDeviceID defaultOutputDevice(void) {
+    AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDefaultOutputDevice,
+                                       kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioDeviceID dev = kAudioObjectUnknown;
+    UInt32 size = sizeof(dev);
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev))
+        return kAudioObjectUnknown;
+    return dev;
+}
+static bool resolveVolumeAddr(AudioDeviceID dev, AudioObjectPropertyAddress *out) {
+    AudioObjectPropertyAddress virt = {kAudioHardwareServiceDeviceProperty_VirtualMainVolume,
+                                       kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
+    if (AudioObjectHasProperty(dev, &virt)) {
+        *out = virt;
+        return true;
+    }
+    AudioObjectPropertyAddress ch1 = {kAudioDevicePropertyVolumeScalar,
+                                      kAudioDevicePropertyScopeOutput, 1};
+    if (AudioObjectHasProperty(dev, &ch1)) {
+        *out = ch1;
+        return true;
+    }
+    return false;
+}
+int pal_volume_get(void) {
+    AudioDeviceID dev = defaultOutputDevice();
+    if (dev == kAudioObjectUnknown)
+        return -1;
+    AudioObjectPropertyAddress volAddr;
+    if (!resolveVolumeAddr(dev, &volAddr))
+        return -1;
+    Float32 scalar = 0.0f;
+    UInt32 size = sizeof(scalar);
+    if (AudioObjectGetPropertyData(dev, &volAddr, 0, NULL, &size, &scalar))
+        return -1;
+    int pct = (int)lroundf(fminf(fmaxf(scalar, 0.0f), 1.0f) * 100.0f);
+    AudioObjectPropertyAddress muteAddr = {kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput,
+                                           kAudioObjectPropertyElementMain};
+    UInt32 muted = 0;
+    size = sizeof(muted);
+    if (AudioObjectHasProperty(dev, &muteAddr))
+        AudioObjectGetPropertyData(dev, &muteAddr, 0, NULL, &size, &muted);
+    return pct | (muted ? 256 : 0);
+}
+int pal_volume_set(int level) {
+    AudioDeviceID dev = defaultOutputDevice();
+    if (dev == kAudioObjectUnknown)
+        return -1;
+    AudioObjectPropertyAddress volAddr;
+    if (!resolveVolumeAddr(dev, &volAddr))
+        return -1;
+    int clamped = level < 0 ? 0 : (level > 100 ? 100 : level);
+    Float32 scalar = (Float32)clamped / 100.0f;
+    if (AudioObjectSetPropertyData(dev, &volAddr, 0, NULL, sizeof(scalar), &scalar))
+        return -1;
+    if (clamped > 0) {
+        AudioObjectPropertyAddress muteAddr = {kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput,
+                                               kAudioObjectPropertyElementMain};
+        Boolean settable = false;
+        if (AudioObjectHasProperty(dev, &muteAddr) &&
+            !AudioObjectIsPropertySettable(dev, &muteAddr, &settable) && settable) {
+            UInt32 muted = 0;
+            AudioObjectSetPropertyData(dev, &muteAddr, 0, NULL, sizeof(muted), &muted);
+        }
+    }
+    int cur = pal_volume_get();
+    return cur >= 0 ? cur : clamped;
+}
+int pal_volume_toggle_mute(void) {
+    AudioDeviceID dev = defaultOutputDevice();
+    if (dev == kAudioObjectUnknown)
+        return -1;
+    AudioObjectPropertyAddress muteAddr = {kAudioDevicePropertyMute, kAudioDevicePropertyScopeOutput,
+                                           kAudioObjectPropertyElementMain};
+    Boolean settable = false;
+    if (!AudioObjectHasProperty(dev, &muteAddr) ||
+        AudioObjectIsPropertySettable(dev, &muteAddr, &settable) || !settable)
+        return -1;
+    UInt32 muted = 0;
+    UInt32 size = sizeof(muted);
+    if (AudioObjectGetPropertyData(dev, &muteAddr, 0, NULL, &size, &muted))
+        return -1;
+    muted = muted ? 0 : 1;
+    if (AudioObjectSetPropertyData(dev, &muteAddr, 0, NULL, sizeof(muted), &muted))
+        return -1;
+    return pal_volume_get();
 }
 uint32_t pal_clip_seq(void) {
     @autoreleasepool {

@@ -304,6 +304,7 @@ impl Desktop {
         let c = &mut self.pet;
         match cmd {
             ClientConnected { .. } => {
+                c.refresh_system_volume();
                 if c.settings.sys_monitor_enabled {
                     self.force.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -336,6 +337,20 @@ impl Desktop {
             ToggleAway => self.command(10),
             ResetBreak => self.command(7),
             ToggleSysMonitor => self.command(3),
+            SetVolume(level) => {
+                if let Ok(v) = crate::sys_volume::set_system_volume(level) {
+                    c.apply_volume_state(v);
+                } else {
+                    c.refresh_system_volume();
+                }
+            }
+            ToggleMute => {
+                if let Ok(v) = crate::sys_volume::toggle_system_mute() {
+                    c.apply_volume_state(v);
+                } else {
+                    c.refresh_system_volume();
+                }
+            }
         }
         self.pet.needs_redraw = true;
         if self.remote.is_connected() {
@@ -712,6 +727,9 @@ impl Desktop {
             }
         }
         if self.remote.is_connected() && redraw {
+            if pulse {
+                c.refresh_system_volume();
+            }
             self.remote.push_frame(
                 &c.skin_stage.pixels,
                 skin_engine::STAGE_W as u16,

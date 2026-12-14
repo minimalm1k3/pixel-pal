@@ -77,7 +77,7 @@ Have an old Android phone or tablet sitting on your desk? Turn it into a dedicat
 
 - **Quick pairing.** Open **Settings → External Display** on Windows, scan the QR code from the Android app (or pick your PC from the Wi-Fi list and enter the 6-digit PIN). After the first pair it reconnects automatically.
 - **Display & sound modes.** Auto-hide the pet on Windows while the phone is connected, or show it on both screens. Play 8-bit sound effects on the PC, on the phone, or both.
-- **Pixel-art desk UI.** Works in landscape and portrait with large touch buttons, a 5×7 pixel clock, PC Monitor HUD, Mini-Player, speech bubbles, and the Pixel Hub (notifications, clipboard history, stats, typing records). Tap the pet to poke it, or shake the phone to make it dizzy.
+- **Pixel-art desk UI.** Works in landscape and portrait with large touch buttons, a 5×7 pixel clock, PC Monitor HUD, Mini-Player, touch PC volume slider & mute button, speech bubbles, and the Pixel Hub (notifications, clipboard history, stats, typing records). Tap the pet to poke it, or shake the phone to make it dizzy.
 - **Always-on ready.** True black AMOLED theme, pixel-shift burn-in protection, night dimming (23:00–07:00 and when the PC sleeps), and optional auto-sleep when the PC goes offline.
 
 Requires Android 7.0+ and the same Wi-Fi network as your PC.
@@ -107,8 +107,9 @@ Want your own character, pet, game hero or mascot? An AI chatbot can draw one fo
 
 Go to the [Releases](https://github.com/vaban-ru/pixel-pal/releases/latest) page and download one of:
 
-- **`Pixel-Pal_x.y.z_x64-setup.exe`**: a regular installer (recommended).
-- **`pixel-pal.exe`**: a portable version, no installation needed.
+- **`Pixel-Pal_x.y.z_x64-setup.exe`**: Windows installer (recommended).
+- **`pixel-pal.exe`**: Windows portable version, no installation needed.
+- **`Pixel-Pal.dmg`**: universal macOS 13+ app (Apple Silicon & Intel, see [macOS notes](MACOS.md)).
 - **`Pixel-Pal-Display_x.y.z.apk`**: optional Android companion app for using a phone or tablet as an external desk display (Android 7.0+).
 
 Code signing: see the [Code signing policy](#code-signing-policy).

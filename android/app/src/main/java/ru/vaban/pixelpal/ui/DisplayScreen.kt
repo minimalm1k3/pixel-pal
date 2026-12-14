@@ -10,6 +10,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +44,9 @@ import androidx.compose.material.icons.rounded.MonitorHeart
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RestartAlt
+import androidx.compose.material.icons.automirrored.rounded.VolumeDown
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Tune
@@ -59,6 +64,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -67,6 +73,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -115,6 +122,8 @@ fun DisplayScreen(
     onToggleAway: () -> Unit,
     onResetBreak: () -> Unit,
     onToggleSysMonitor: () -> Unit,
+    onSetVolume: (Int) -> Unit,
+    onToggleMute: () -> Unit,
     onOpenHub: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
@@ -179,6 +188,7 @@ fun DisplayScreen(
     val effectiveFrame = if (isLive) petFrame ?: cachedSleepFrame else cachedSleepFrame
     val showHudWidget = isLive && localSettings.showSysMonitor && state.sysMonitorEnabled && state.hudRows.isNotEmpty()
     val showMiniPlayer = isLive && state.miniPlayerEnabled && state.activity.hasMediaSession && !state.sleeping && !state.dnd
+    val showVolumeBar = isLive && state.sysVolume != null
 
     fun copyToAndroid(text: String) {
         try {
@@ -322,6 +332,25 @@ fun DisplayScreen(
 
                             Spacer(Modifier.height(6.dp))
 
+                            if (showVolumeBar) {
+                                PixelVolumeCard(
+                                    palette = palette,
+                                    lang = lang,
+                                    volume = state.sysVolume ?: 0,
+                                    muted = state.sysMuted,
+                                    onSetVolume = { level ->
+                                        wakeBrightUntil = System.currentTimeMillis() + 15_000L
+                                        onSetVolume(level)
+                                    },
+                                    onToggleMute = {
+                                        wakeBrightUntil = System.currentTimeMillis() + 15_000L
+                                        onToggleMute()
+                                    },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                                Spacer(Modifier.height(6.dp))
+                            }
+
                             PixelQuickDock(
                                 palette = palette,
                                 connected = isLive,
@@ -447,6 +476,24 @@ fun DisplayScreen(
                                     onPrev = { onMediaControl("prev") },
                                     onPlayPause = { onMediaControl("play_pause") },
                                     onNext = { onMediaControl("next") },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+
+                            if (showVolumeBar) {
+                                PixelVolumeCard(
+                                    palette = palette,
+                                    lang = lang,
+                                    volume = state.sysVolume ?: 0,
+                                    muted = state.sysMuted,
+                                    onSetVolume = { level ->
+                                        wakeBrightUntil = System.currentTimeMillis() + 15_000L
+                                        onSetVolume(level)
+                                    },
+                                    onToggleMute = {
+                                        wakeBrightUntil = System.currentTimeMillis() + 15_000L
+                                        onToggleMute()
+                                    },
                                     modifier = Modifier.fillMaxWidth(),
                                 )
                             }
@@ -1118,6 +1165,195 @@ private fun PixelMiniPlayerCard(
                     modifier = Modifier.weight(1f),
                 )
             }
+        }
+    }
+}
+
+@Composable
+private fun PixelVolumeCard(
+    palette: DisplayPalette,
+    lang: String,
+    volume: Int,
+    muted: Boolean,
+    onSetVolume: (Int) -> Unit,
+    onToggleMute: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var isDragging by remember { mutableStateOf(false) }
+    var dragLevel by remember { mutableIntStateOf(volume.coerceIn(0, 100)) }
+    var holdToken by remember { mutableLongStateOf(0L) }
+    var holdActive by remember { mutableStateOf(false) }
+    var lastSentMs by remember { mutableLongStateOf(0L) }
+    var lastSentVal by remember { mutableIntStateOf(-1) }
+
+    LaunchedEffect(holdToken) {
+        if (holdToken > 0L) {
+            holdActive = true
+            delay(400L)
+            holdActive = false
+        }
+    }
+
+    val shownLevel = if (isDragging || holdActive) dragLevel else volume.coerceIn(0, 100)
+    val effectiveMuted = muted && !isDragging
+
+    val volIcon = when {
+        effectiveMuted || shownLevel == 0 -> Icons.AutoMirrored.Rounded.VolumeOff
+        shownLevel < 50 -> Icons.AutoMirrored.Rounded.VolumeDown
+        else -> Icons.AutoMirrored.Rounded.VolumeUp
+    }
+
+    PixelCard(
+        backgroundColor = palette.surface,
+        borderColor = palette.border.copy(alpha = 0.85f),
+        borderWidth = 2.dp,
+        shadowOffset = 3.dp,
+        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+        modifier = modifier,
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            PixelIconButton(
+                icon = volIcon,
+                tint = if (effectiveMuted) Color.White else palette.textPrimary,
+                backgroundColor = if (effectiveMuted) palette.crit else palette.surfaceElevated,
+                borderColor = if (effectiveMuted) palette.crit else palette.border.copy(alpha = 0.55f),
+                boxSize = 38.dp,
+                iconSize = 20.dp,
+                contentDescription = tr(lang, "Звук ПК", "PC Volume"),
+                onClick = onToggleMute,
+            )
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            val width = size.width.toFloat().coerceAtLeast(1f)
+                            fun compute(px: Float): Int =
+                                ((px / width).coerceIn(0f, 1f) * 100f).roundToInt().coerceIn(0, 100)
+
+                            isDragging = true
+                            val first = compute(down.position.x)
+                            dragLevel = first
+                            val t0 = System.currentTimeMillis()
+                            lastSentMs = t0
+                            lastSentVal = first
+                            onSetVolume(first)
+
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                    ?: event.changes.firstOrNull()
+                                    ?: break
+                                if (!change.pressed) {
+                                    val finalVal = compute(change.position.x)
+                                    dragLevel = finalVal
+                                    change.consume()
+                                    if (finalVal != lastSentVal) {
+                                        lastSentVal = finalVal
+                                        onSetVolume(finalVal)
+                                    }
+                                    break
+                                }
+                                change.consume()
+                                val nextVal = compute(change.position.x)
+                                dragLevel = nextVal
+                                val t = System.currentTimeMillis()
+                                if (nextVal != lastSentVal && t - lastSentMs >= 45L) {
+                                    lastSentMs = t
+                                    lastSentVal = nextVal
+                                    onSetVolume(nextVal)
+                                }
+                            }
+                            isDragging = false
+                            holdToken = System.currentTimeMillis()
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                val fraction = shownLevel / 100f
+                val fillCol = if (effectiveMuted) palette.textMuted.copy(alpha = 0.5f) else palette.border
+                val trackBorder = palette.border.copy(alpha = 0.55f)
+                val thumbFill = if (effectiveMuted) palette.textMuted else palette.textPrimary
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val trackH = 14.dp.toPx()
+                    val trackTop = (size.height - trackH) / 2f
+                    val borderPx = 1.5.dp.toPx()
+                    // Track background + crisp border
+                    drawRect(
+                        color = Color(0xFF070B13),
+                        topLeft = Offset(0f, trackTop),
+                        size = Size(size.width, trackH),
+                    )
+                    drawRect(
+                        color = trackBorder,
+                        topLeft = Offset(0f, trackTop),
+                        size = Size(size.width, borderPx),
+                    )
+                    drawRect(
+                        color = trackBorder,
+                        topLeft = Offset(0f, trackTop + trackH - borderPx),
+                        size = Size(size.width, borderPx),
+                    )
+                    drawRect(
+                        color = trackBorder,
+                        topLeft = Offset(0f, trackTop),
+                        size = Size(borderPx, trackH),
+                    )
+                    drawRect(
+                        color = trackBorder,
+                        topLeft = Offset(size.width - borderPx, trackTop),
+                        size = Size(borderPx, trackH),
+                    )
+
+                    // Segmented retro volume bars
+                    val segments = 15
+                    val pad = 3.dp.toPx()
+                    val gap = 2.dp.toPx()
+                    val availW = (size.width - pad * 2f).coerceAtLeast(1f)
+                    val availH = (trackH - pad * 2f).coerceAtLeast(1f)
+                    val segW = ((availW - gap * (segments - 1)) / segments).coerceAtLeast(1f)
+                    val litCount = (fraction * segments + 0.001f).toInt().coerceIn(0, segments)
+                    for (i in 0 until segments) {
+                        val x = pad + i * (segW + gap)
+                        val col = if (i < litCount) fillCol else fillCol.copy(alpha = 0.14f)
+                        drawRect(col, Offset(x, trackTop + pad), Size(segW, availH))
+                    }
+
+                    // Crisp pixel thumb handle for effortless finger dragging
+                    val thumbW = 10.dp.toPx()
+                    val thumbH = 24.dp.toPx()
+                    val thumbX = (fraction * (size.width - thumbW)).coerceIn(0f, (size.width - thumbW).coerceAtLeast(0f))
+                    val thumbY = (size.height - thumbH) / 2f
+                    val sh = 2.dp.toPx()
+                    drawRect(Color(0xAA000000), Offset(thumbX + sh, thumbY + sh), Size(thumbW, thumbH))
+                    drawRect(palette.border, Offset(thumbX, thumbY), Size(thumbW, thumbH))
+                    val inset = 2.dp.toPx()
+                    drawRect(
+                        thumbFill,
+                        Offset(thumbX + inset, thumbY + inset),
+                        Size((thumbW - inset * 2f).coerceAtLeast(1f), (thumbH - inset * 2f).coerceAtLeast(1f)),
+                    )
+                }
+            }
+
+            Text(
+                text = if (effectiveMuted) tr(lang, "ВЫКЛ", "MUTE") else "$shownLevel%",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                textAlign = TextAlign.End,
+                color = if (effectiveMuted) palette.crit else palette.textPrimary,
+                maxLines = 1,
+                modifier = Modifier.width(38.dp),
+            )
         }
     }
 }

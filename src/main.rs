@@ -33,6 +33,7 @@ mod storage;
 #[cfg_attr(target_os = "macos", path = "macos/sys_monitor.rs")]
 mod sys_monitor;
 mod sys_monitor_fmt;
+mod sys_volume;
 mod updater;
 mod watcher;
 #[cfg_attr(target_os = "macos", path = "macos/win_monitor.rs")]
@@ -1018,6 +1019,7 @@ impl AppRuntime {
                     match cmd {
                         RemoteCommand::ClientConnected { .. } => {
                             self.sync_remote_visibility();
+                            self.companion.refresh_system_volume();
                             if self.companion.settings.sys_monitor_enabled {
                                 self.sys_force_flag.store(true, Ordering::Relaxed);
                             }
@@ -1096,6 +1098,22 @@ impl AppRuntime {
                         }
                         RemoteCommand::ToggleSysMonitor => {
                             self.handle_tray_cmd(TRAY_CMD_SYS_MONITOR);
+                            self.push_remote_snapshot(true, false);
+                        }
+                        RemoteCommand::SetVolume(level) => {
+                            if let Ok(v) = crate::sys_volume::set_system_volume(level) {
+                                self.companion.apply_volume_state(v);
+                            } else {
+                                self.companion.refresh_system_volume();
+                            }
+                            self.push_remote_snapshot(true, false);
+                        }
+                        RemoteCommand::ToggleMute => {
+                            if let Ok(v) = crate::sys_volume::toggle_system_mute() {
+                                self.companion.apply_volume_state(v);
+                            } else {
+                                self.companion.refresh_system_volume();
+                            }
                             self.push_remote_snapshot(true, false);
                         }
                     }
@@ -1502,9 +1520,12 @@ unsafe extern "system" fn main_wnd_proc(
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(app) = guard.as_mut() {
-                        // Fullscreen check every 1.2s
+                        // Fullscreen & remote system volume check every 1.2s
                         if app.last_fs_check.elapsed() >= Duration::from_millis(1200) {
                             app.last_fs_check = Instant::now();
+                            if app.remote.is_connected() {
+                                app.companion.refresh_system_volume();
+                            }
                             app.companion.fullscreen = win_monitor::is_fullscreen_app_active()
                                 || win_monitor::foreground_covers_monitor();
                             let fs = app.companion.settings.hide_in_fullscreen && app.companion.fullscreen;

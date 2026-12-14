@@ -405,6 +405,8 @@ class PixelPalClient(private val prefs: DisplayPrefs) {
     fun toggleAway() = sendCmd { put("type", "toggle_away") }
     fun resetBreak() = sendCmd { put("type", "reset_break") }
     fun toggleSysMonitor() = sendCmd { put("type", "toggle_sys_monitor") }
+    fun setVolume(level: Int) = sendCmd { put("type", "set_volume"); put("level", level.coerceIn(0, 100)) }
+    fun toggleMute() = sendCmd { put("type", "toggle_mute") }
 
     // ---- JSON Parsers ----
     private fun parseState(o: JSONObject): RemoteState {
@@ -507,6 +509,8 @@ class PixelPalClient(private val prefs: DisplayPrefs) {
             particles = particles,
             notifCount = o.optInt("notifCount", 0),
             clipCount = o.optInt("clipCount", 0),
+            sysVolume = if (o.isNull("sysVolume")) null else o.optInt("sysVolume", -1).takeIf { it in 0..100 },
+            sysMuted = o.optBoolean("sysMuted", false),
         )
     }
 

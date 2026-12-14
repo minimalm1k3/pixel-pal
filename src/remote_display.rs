@@ -49,6 +49,8 @@ pub enum RemoteCommand {
     ToggleAway,
     ResetBreak,
     ToggleSysMonitor,
+    SetVolume(u8),
+    ToggleMute,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +182,10 @@ enum ClientMsg {
     ToggleAway,
     ResetBreak,
     ToggleSysMonitor,
+    SetVolume {
+        level: u8,
+    },
+    ToggleMute,
 }
 
 fn splitmix64(state: &mut u64) -> u64 {
@@ -879,6 +885,8 @@ fn dispatch_client_text(
         ClientMsg::ToggleAway => RemoteCommand::ToggleAway,
         ClientMsg::ResetBreak => RemoteCommand::ResetBreak,
         ClientMsg::ToggleSysMonitor => RemoteCommand::ToggleSysMonitor,
+        ClientMsg::SetVolume { level } => RemoteCommand::SetVolume(level.min(100)),
+        ClientMsg::ToggleMute => RemoteCommand::ToggleMute,
         ClientMsg::Pair { .. } | ClientMsg::Auth { .. } => return,
     };
     handle.bus.send(AppEvent::RemoteCommand(cmd));
@@ -987,6 +995,12 @@ fn android_display_loopback() {
     client.send(Message::Text(r#"{"type":"pet_tap"}"#.into())).unwrap();
     assert!(matches!(rx.recv_timeout(timeout).unwrap(),
         AppEvent::RemoteCommand(RemoteCommand::PetTap)));
+    client.send(Message::Text(r#"{"type":"set_volume","level":73}"#.into())).unwrap();
+    assert!(matches!(rx.recv_timeout(timeout).unwrap(),
+        AppEvent::RemoteCommand(RemoteCommand::SetVolume(73))));
+    client.send(Message::Text(r#"{"type":"toggle_mute"}"#.into())).unwrap();
+    assert!(matches!(rx.recv_timeout(timeout).unwrap(),
+        AppEvent::RemoteCommand(RemoteCommand::ToggleMute)));
     client.close(None).unwrap();
     thread.join().unwrap();
     assert!(!handle.is_connected());

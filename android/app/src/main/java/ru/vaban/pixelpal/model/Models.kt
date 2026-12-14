@@ -136,6 +136,8 @@ data class RemoteState(
     val particles: List<FloatingParticle> = emptyList(),
     val notifCount: Int = 0,
     val clipCount: Int = 0,
+    val sysVolume: Int? = null,
+    val sysMuted: Boolean = false,
 )
 
 data class HubNotifItem(

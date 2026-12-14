@@ -172,6 +172,8 @@ class MainActivity : ComponentActivity() {
                         onToggleAway = { client.toggleAway() },
                         onResetBreak = { client.resetBreak() },
                         onToggleSysMonitor = { client.toggleSysMonitor() },
+                        onSetVolume = { client.setVolume(it) },
+                        onToggleMute = { client.toggleMute() },
                         onOpenHub = {
                             client.requestHub()
                             showHub = true

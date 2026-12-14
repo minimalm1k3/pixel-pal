@@ -501,6 +501,8 @@ pub struct CompanionState {
     pub last_beat_time: Instant,
     pub watcher_status: WatcherStatusPayload,
     pub last_sys_metrics: Option<SysMetricsPayload>,
+    pub sys_volume: Option<u8>,
+    pub sys_muted: bool,
     pub pending_drop_skin: Option<(String, String)>, // (id, raw_json)
     pub pending_trash_files: Vec<PathBuf>,
     pub pending_update: Option<UpdateInfo>,
@@ -679,6 +681,8 @@ impl CompanionState {
                 name: String::new(),
             },
             last_sys_metrics: None,
+            sys_volume: None,
+            sys_muted: false,
             pending_drop_skin: None,
             pending_trash_files: Vec::new(),
             pending_update: None,
@@ -3980,8 +3984,25 @@ impl CompanionState {
             "particles": particles,
             "notifCount": self.notif_history.len(),
             "clipCount": self.clip_history.len(),
+            "sysVolume": self.sys_volume,
+            "sysMuted": self.sys_muted,
         })
         .to_string()
+    }
+
+    pub fn refresh_system_volume(&mut self) {
+        if let Some(v) = crate::sys_volume::get_system_volume() {
+            self.sys_volume = Some(v.level);
+            self.sys_muted = v.muted;
+        } else {
+            self.sys_volume = None;
+            self.sys_muted = false;
+        }
+    }
+
+    pub fn apply_volume_state(&mut self, v: crate::sys_volume::VolumeState) {
+        self.sys_volume = Some(v.level);
+        self.sys_muted = v.muted;
     }
 
     pub fn build_remote_hub_json(&self) -> String {
