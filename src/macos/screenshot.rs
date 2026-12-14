@@ -31,11 +31,14 @@ extern "C" fn rust_capture(
     d: f32,
     cursor_x: i32,
     cursor_y: i32,
+    rects: *const [i32; 4],
+    count: usize,
 ) {
     let Some((bus, lang, full)) = PENDING.with_borrow_mut(Option::take) else {
         return;
     };
-    if pixels.is_null() || width <= 0 || height <= 0 {
+    if pixels.is_null() || width <= 0 || height <= 0 || rects.is_null() || count == 0 {
+        bus.send(crate::events::AppEvent::CaptureFailed);
         return;
     }
     let bgra = unsafe { std::slice::from_raw_parts(pixels, width as usize * height as usize * 4) }
@@ -46,12 +49,10 @@ extern "C" fn rust_capture(
         width,
         height,
         bgra,
-        monitors: vec![MonitorRect {
-            x: 0,
-            y: 0,
-            w: width,
-            h: height,
-        }],
+        monitors: unsafe { std::slice::from_raw_parts(rects, count) }
+            .iter()
+            .map(|&[x, y, w, h]| MonitorRect { x, y, w, h })
+            .collect(),
         cursor_x,
         cursor_y,
     };

@@ -816,3 +816,8 @@ pub fn mac_text(lang: Lang, key: &str) -> &'static str {
         _ => "",
     }
 }
+
+#[cfg(target_os = "macos")]
+pub fn capture_error(lang: Lang) -> &'static str {
+    tr(lang, "Не удалось сделать снимок. Проверь доступ к записи экрана в настройках macOS.", "Capture failed. Check Screen Recording access in macOS settings.")
+}

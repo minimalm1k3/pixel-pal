@@ -20,7 +20,10 @@ pub fn open_editor(
     d: f32,
 ) -> Result<(), String> {
     let ptr = (capture.cursor_x, capture.cursor_y);
-    let sel = full.then_some([0, 0, capture.width, capture.height]);
+    let sel = full.then(|| {
+        let m = monitor_at_pt(&capture, ptr.0, ptr.1);
+        [m.x, m.y, m.x + m.w, m.y + m.h]
+    });
     let state = ShotState::new(bus, lang, capture, d, sel, ptr)?;
     SHOT_STATE.with_borrow_mut(|s| *s = Some(Box::new(state)));
     flush_paint((), true);

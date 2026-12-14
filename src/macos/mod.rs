@@ -41,7 +41,6 @@ pub fn run() {
 }
 
 use crate::{
-    activity::ActivityTracker,
     companion::{CompanionState, HitAction},
     d2d::{D2dContext, LayeredSurface},
     events::{AppEvent, EventBus},
@@ -74,6 +73,7 @@ struct Desktop {
     last: Instant,
     heartbeat: Instant,
     hidden: bool,
+    interactive: bool,
 }
 impl Desktop {
     fn new() -> Result<Self, String> {
@@ -82,13 +82,12 @@ impl Desktop {
             s.remote_display_token = remote_display::generate_token();
             storage::save_settings_file(&s)?;
         }
-        for (id, key) in [
-            (1001, &s.screenshot_hotkey),
-            (1002, &s.screenshot_full_hotkey),
-            (1003, &s.reminder_hotkey),
-            (1004, &s.finder.hotkey),
-        ] {
-            screenshot::bind_shortcut((), id, key);
+        if std::env::args().any(|a| a == "--show-hud") {
+            s.sys_monitor_enabled = true;
+        }
+        let fallback = screenshot::register_startup((), &mut s);
+        if fallback {
+            storage::save_settings_file(&s)?;
         }
         let (bus, rx) = EventBus::new();
         let mut pet = CompanionState::new(bus.clone(), s.clone(), storage::load_achievements(), 1.);
@@ -111,6 +110,22 @@ impl Desktop {
         if s.dock_to_taskbar {
             pet.snap_to_taskbar(wa)
         }
+        if fallback && !s.dnd {
+            let text = crate::i18n::tr(
+                pet.lang(),
+                "Alt + Shift + R занято. Напоминания открываются по",
+                "Alt + Shift + R is busy. Open reminders with",
+            );
+            pet.show_bubble(crate::companion::BubbleState::personal(format!(
+                "{text} {}",
+                s.reminder_hotkey.replace('+', " + ")
+            )));
+        }
+        if let Some(tab) = crate::desktop_runtime::parse_cli_hub_arg() {
+            pet.bubbles.clear();
+            pet.hub_open = true;
+            pet.hub_tab = tab;
+        }
         let remote = RemoteServerHandle::start(
             bus.clone(),
             s.remote_display_enabled,
@@ -126,29 +141,11 @@ impl Desktop {
         let preview = Arc::new(AtomicBool::new(false));
         let force = Arc::new(AtomicBool::new(false));
         crate::sys_monitor::spawn(bus.clone(), shared.clone(), preview.clone(), force.clone());
-        let activity = bus.clone();
-        std::thread::spawn(move || {
-            let mut tracker = ActivityTracker::new();
-            let mut last = None;
-            let mut next = Instant::now();
-            loop {
-                tracker.poll_keyboard();
-                if let Some(session) = tracker.take_typing_session() {
-                    activity.send(AppEvent::TypingSession(session))
-                }
-                if Instant::now() >= next || crate::activity::has_pending_media_refresh() {
-                    let sample = tracker.sample();
-                    if last.as_ref() != Some(&sample) {
-                        last = Some(sample.clone());
-                        activity.send(AppEvent::ActivityChanged(sample))
-                    }
-                    next = Instant::now() + Duration::from_millis(400);
-                }
-                std::thread::sleep(Duration::from_millis(50));
-            }
-        });
+        crate::desktop_runtime::spawn_activity_monitor(bus.clone());
+        crate::desktop_runtime::dispatch_cli(&bus);
         if pet.settings.auto_check_updates {
             std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(6));
                 if let Ok(update) = crate::updater::check_for_updates() {
                     if update.has_update && update.download_url.is_some() {
                         bus.send(AppEvent::UpdateAvailable(update))
@@ -173,6 +170,7 @@ impl Desktop {
             last: Instant::now(),
             heartbeat: Instant::now(),
             hidden: true,
+            interactive: false,
         })
     }
     fn area(&self) -> MonitorWorkArea {
@@ -295,9 +293,11 @@ impl Desktop {
                         }),
                     )
                 }
-                other => {
-                    match &other {
+                mut other => {
+                    match &mut other {
                         AppEvent::SettingsUpdated(s) => {
+                            s.pos_x = self.pet.settings.pos_x;
+                            s.pos_y = self.pet.settings.pos_y;
                             if s.language != self.pet.settings.language {
                                 update_menu(if s.is_en() {
                                     crate::i18n::Lang::En
@@ -462,6 +462,10 @@ impl Desktop {
         if !over {
             c.radial_suppressed = false
         }
+        if (over || ui) && (over != c.hovered_pet || ui != c.hovered_ui) {
+            c.needs_redraw = true;
+            c.hud_needs_redraw = true;
+        }
         if over || ui || c.hovered_radial {
             c.hovered_pet = over;
             c.hovered_ui = ui;
@@ -494,10 +498,16 @@ impl Desktop {
             settings_ui::invitation_shown();
             let _ = storage::save_settings_file(&c.settings);
         }
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.pos_x = c.settings.pos_x;
+            s.pos_y = c.settings.pos_y;
+        }
         let hidden = c.is_desktop_hidden();
         let redraw = moved || c.needs_redraw || self.hidden != hidden || pulse;
         self.hidden = hidden;
         if hidden {
+            c.needs_redraw = false;
             for id in 0..3 {
                 LayeredSurface::hide(id)
             }
@@ -514,13 +524,12 @@ impl Desktop {
             {
                 c.render_main(&self.ctx, &mut self.main);
             }
-            self.main.present(
-                0,
-                c.win_x,
-                c.win_y,
-                c.settings.opacity as f32,
-                hit.is_some() || c.dragging || c.hub_resizing.is_some(),
-            );
+            let interactive = hit.is_some() || c.dragging || c.hub_resizing.is_some();
+            if redraw || interactive != self.interactive {
+                self.interactive = interactive;
+                self.main
+                    .present(0, c.win_x, c.win_y, c.settings.opacity as f32, interactive);
+            }
             if c.should_show_hud() {
                 if redraw || c.hud_needs_redraw {
                     if let Ok((w, h)) = c.render_hud(&self.ctx, &mut self.hud, false) {
@@ -638,4 +647,19 @@ fn update_menu(lang: crate::i18n::Lang) {
     for (id, label) in crate::i18n::mac_menu(lang) {
         unsafe { pal_menu(id, label.as_ptr(), label.len()) }
     }
+}
+
+#[no_mangle]
+extern "C" fn rust_interval() -> u32 {
+    APP.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|state| {
+                state.as_ref().map(|app| {
+                    app.pet
+                        .frame_interval(app.finder.fast(), app.radial.progress)
+                })
+            })
+            .unwrap_or(55)
+    })
 }

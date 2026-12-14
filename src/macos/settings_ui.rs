@@ -34,6 +34,7 @@ extern "C" fn rust_panel(id: i32, kind: i32, x: f32, y: f32, key: u32, p: *const
                     s.settings_win_w = Some(win.width as u32);
                     s.settings_win_h = Some(win.height as u32);
                     let _ = storage::save_settings_file(&s);
+                    win.bus.send(AppEvent::SettingsUpdated(s.clone()));
                 }
             }
             return;
@@ -51,6 +52,11 @@ extern "C" fn rust_panel(id: i32, kind: i32, x: f32, y: f32, key: u32, p: *const
                     win.width = w;
                     win.height = h;
                     win.fb.resize(w * h, [0; 4]);
+                }
+                {
+                    let current = win.shared_settings.lock().unwrap();
+                    win.settings.pos_x = current.pos_x;
+                    win.settings.pos_y = current.pos_y;
                 }
                 win.render_frame();
                 unsafe { pal_panel_frame(id, win.fb.as_ptr().cast(), w, h) }

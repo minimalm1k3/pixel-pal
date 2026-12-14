@@ -11,6 +11,7 @@ mod cursor_finder;
 #[cfg_attr(target_os = "macos", path = "macos/d2d.rs")]
 mod d2d;
 mod daily_stats;
+mod desktop_runtime;
 mod events;
 mod file_actions;
 mod i18n;
@@ -87,7 +88,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-use companion::{compute_main_window_size, CompanionState, HitAction, HubResizeDir, HubTab};
+use companion::{compute_main_window_size, CompanionState, HitAction, HubResizeDir};
 use d2d::{D2dContext, LayeredSurface};
 use events::{AppEvent, EventBus, WM_APP_EVENT, WM_APP_TRAY};
 use radial_menu::RadialMenuState;
@@ -285,35 +286,6 @@ impl IDropTarget_Impl for CompanionDropTarget_Impl {
     }
 }
 
-fn parse_cli_settings_arg() -> Option<Option<String>> {
-    for arg in std::env::args().skip(1) {
-        if arg == "--settings" {
-            return Some(None);
-        }
-        if let Some(tab) = arg.strip_prefix("--settings=") {
-            return Some(Some(tab.to_string()));
-        }
-    }
-    None
-}
-
-fn parse_cli_hub_arg() -> Option<HubTab> {
-    for arg in std::env::args().skip(1) {
-        if arg == "--open-hub" || arg == "--open-hub=notifs" {
-            return Some(HubTab::Notifs);
-        }
-        if let Some(tab) = arg.strip_prefix("--open-hub=") {
-            return Some(match tab {
-                "clip" => HubTab::Clip,
-                "stats" => HubTab::Stats,
-                "typing" => HubTab::Typing,
-                _ => HubTab::Notifs,
-            });
-        }
-    }
-    None
-}
-
 pub(super) fn run() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -476,7 +448,7 @@ pub(super) fn run() {
         if settings.dock_to_taskbar {
             companion.snap_to_taskbar(wa);
         }
-        if let Some(tab) = parse_cli_hub_arg() {
+        if let Some(tab) = desktop_runtime::parse_cli_hub_arg() {
             companion.bubbles.clear();
             companion.hub_open = true;
             companion.hub_tab = tab;
@@ -550,7 +522,7 @@ pub(super) fn run() {
         let _ = SetTimer(main_hwnd, ANIM_TIMER_ID, 40, None);
 
         // Spawn lightweight background monitors
-        spawn_activity_monitor(bus.clone());
+        desktop_runtime::spawn_activity_monitor(bus.clone());
         audio_beat::spawn_audio_beat_monitor(bus.clone(), shared_settings.clone());
         notifications::spawn_notification_watcher(bus.clone(), shared_settings.clone());
         watcher::spawn_watcher(bus.clone(), shared_settings.clone());
@@ -573,15 +545,7 @@ pub(super) fn run() {
             });
         }
 
-        if let Some(tab_opt) = parse_cli_settings_arg() {
-            bus.send(AppEvent::OpenSettings(tab_opt));
-        }
-        if std::env::args().any(|a| a == "--screenshot") {
-            bus.send(AppEvent::TakeScreenshot { full: false });
-        }
-        if std::env::args().any(|a| a == "--screenshot-full") {
-            bus.send(AppEvent::TakeScreenshot { full: true });
-        }
+        desktop_runtime::dispatch_cli(&bus);
 
         // Main Win32 message loop
         let mut msg = MSG::default();
@@ -605,29 +569,6 @@ pub(super) fn run() {
         });
         OleUninitialize();
     }
-}
-
-fn spawn_activity_monitor(bus: EventBus) {
-    std::thread::spawn(move || {
-        let mut tracker = activity::ActivityTracker::new();
-        let mut last_activity: Option<activity::ActivityPayload> = None;
-        let mut tick = 0u32;
-        loop {
-            std::thread::sleep(Duration::from_millis(55));
-            tick = tick.wrapping_add(1);
-            tracker.poll_keyboard();
-            if let Some(ts) = tracker.take_typing_session() {
-                bus.send(AppEvent::TypingSession(ts));
-            }
-            if tick % 8 == 0 || (tick % 3 == 0 && activity::has_pending_media_refresh()) {
-                let payload = tracker.sample();
-                if last_activity.as_ref() != Some(&payload) {
-                    last_activity = Some(payload.clone());
-                    bus.send(AppEvent::ActivityChanged(payload));
-                }
-            }
-        }
-    });
 }
 
 fn add_tray_icon(hwnd: HWND, hicon: windows::Win32::UI::WindowsAndMessaging::HICON) {
@@ -883,34 +824,7 @@ impl AppRuntime {
     }
 
     fn adjust_timer_rate(&mut self) {
-        let glow_anim = self.companion.file_drag_over
-            || (self.companion.drop_glow > 0.001 && self.companion.drop_glow < 0.999);
-        let radial_anim = (self.companion.is_radial_active() && self.radial.progress < 0.999)
-            || (!self.companion.is_radial_active() && self.radial.progress > 0.001);
-        let desired_ms = if self.companion.flying {
-            10
-        } else if self.finder.fast()
-            || self.companion.dragging
-            || self.companion.gravity_dropping
-            || glow_anim
-            || radial_anim
-        {
-            16
-        } else if (self.companion.sleeping || self.companion.settings.dnd)
-            && self.companion.bubbles.is_empty()
-            && !self.companion.hub_open
-        {
-            120
-        } else if self.companion.talk_until.is_some()
-            || self.companion.beat_bounce > 0.1
-            || self.companion.break_escalated
-            || self.companion.idle_scene != skin_engine::IdleSceneKind::None
-        {
-            33
-        } else {
-            55
-        };
-
+        let desired_ms = self.companion.frame_interval(self.finder.fast(), self.radial.progress);
         if desired_ms != self.timer_ms {
             self.timer_ms = desired_ms;
             unsafe {

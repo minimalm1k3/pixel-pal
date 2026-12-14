@@ -47,6 +47,8 @@ pub enum AppEvent {
     ToggleAwayBreak,
     ResetWindowPosition,
     TakeScreenshot { full: bool },
+    #[cfg(target_os = "macos")]
+    CaptureFailed,
     ScreenshotDone { saved: bool },
     FilesDropped(Vec<PathBuf>),
     ConfirmTrash(Vec<PathBuf>),

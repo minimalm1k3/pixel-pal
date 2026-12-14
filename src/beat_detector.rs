@@ -125,3 +125,21 @@ fn beat_detector(bus: &EventBus, sample_rate: f32) -> impl FnMut(&[f32]) + '_ {
         }
     }
 }
+
+#[test]
+fn detects_a_bass_hit_after_silence() {
+    let (bus, rx) = EventBus::new();
+    let mut detect = beat_detector(&bus, 48_000.);
+    detect(&[]);
+    detect(&[0.; 512]);
+    let tone: Vec<_> = (0..512)
+        .map(|n| (std::f32::consts::TAU * n as f32 / 512.).sin() * 0.3)
+        .collect();
+    detect(&tone);
+    let beats = rx.try_iter().filter_map(|event| match event {
+        AppEvent::AudioBeat(payload) if payload.beat => Some(payload),
+        _ => None,
+    }).collect::<Vec<_>>();
+    assert_eq!(beats.len(), 1);
+    assert!(beats[0].bands[0] > beats[0].bands[4]);
+}

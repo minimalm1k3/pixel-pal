@@ -1297,6 +1297,10 @@ impl CompanionState {
                 self.needs_redraw = true;
                 self.hud_needs_redraw = true;
             }
+            #[cfg(target_os = "macos")]
+            AppEvent::CaptureFailed => {
+                self.show_bubble(BubbleState::personal(i18n::capture_error(lang).into()));
+            }
             AppEvent::ScreenshotDone { saved } => {
                 self.set_mood(CompanionMood::Happy, 3000);
                 self.show_bubble(BubbleState {

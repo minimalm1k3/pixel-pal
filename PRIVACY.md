@@ -6,7 +6,7 @@ Pixel Pal has no accounts, analytics, telemetry or ads. The developer receives n
 
 ## Internet connections
 
-The Windows and macOS apps connects only to GitHub, and only for updates:
+The Windows and macOS apps connect only to GitHub, and only for updates:
 
 - **Update check.** Shortly after launch, the app asks the GitHub API for the latest release. You can turn this off with "Auto-check for updates on startup" in the settings. You can also run the check by hand.
 - **Update download.** The new version is downloaded from GitHub Releases only when you choose to install it.

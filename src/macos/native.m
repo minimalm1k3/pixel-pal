@@ -10,216 +10,304 @@
 static NSString *string(const void *p, size_t n) {
     return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
 }
-static CGContextRef bitmap(void *pixels,int w,int h) {
+static CGContextRef bitmap(void *pixels, int w, int h) {
     CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
-    CGContextRef ctx = CGBitmapContextCreate(pixels,w,h,8,w*4,space,
-        kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGContextRef ctx = CGBitmapContextCreate(pixels, w, h, 8, w * 4, space,
+                                             kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
     CGColorSpaceRelease(space);
     return ctx;
 }
-CGContextRef pal_canvas(int w,int h) {
-    CGContextRef ctx = bitmap(NULL,w,h);
+CGContextRef pal_canvas(int w, int h) {
+    CGContextRef ctx = bitmap(NULL, w, h);
     if (ctx) {
-        CGContextTranslateCTM(ctx,0,h);
-        CGContextScaleCTM(ctx,1,-1);
+        CGContextTranslateCTM(ctx, 0, h);
+        CGContextScaleCTM(ctx, 1, -1);
     }
     return ctx;
 }
 void pal_free(CGContextRef c) { CGContextRelease(c); }
 void *pal_bytes(CGContextRef c) { return CGBitmapContextGetData(c); }
 
-void pal_shape(CGContextRef c,int kind,float x,float y,float w,float h,float r,float l,uint32_t rgba) {
-    CGRect rect=CGRectMake(x,y,w,h);
-    if (kind==0) { CGContextClearRect(c,rect); return; }
-    if (kind==7) { CGContextSaveGState(c); CGContextClipToRect(c,rect); return; }
-    if (kind==8) { CGContextRestoreGState(c); return; }
-    if (kind==9) {
-        CGContextSaveGState(c); CGContextTranslateCTM(c,x,y); CGContextRotateCTM(c,M_PI_4); return;
+void pal_shape(CGContextRef c, int kind, float x, float y, float w, float h, float r, float l,
+               uint32_t rgba) {
+    CGRect rect = CGRectMake(x, y, w, h);
+    if (kind == 0) {
+        CGContextClearRect(c, rect);
+        return;
     }
-    CGFloat red=(rgba>>24)/255.,green=((rgba>>16)&255)/255.,blue=((rgba>>8)&255)/255.,a=(rgba&255)/255.;
-    CGContextSetRGBFillColor(c,red,green,blue,a);
-    CGContextSetRGBStrokeColor(c,red,green,blue,a);
-    CGContextSetLineWidth(c,l);
-    if (kind==3 || kind==4) {
-        CGContextSetLineCap(c,kind==4?kCGLineCapRound:kCGLineCapButt);
-        CGContextMoveToPoint(c,x,y); CGContextAddLineToPoint(c,w,h); CGContextStrokePath(c);
-    } else if (kind>=5) {
-        CGContextAddEllipseInRect(c,CGRectMake(x-r,y-r,2*r,2*r));
-        CGContextDrawPath(c,kind==5?kCGPathFill:kCGPathStroke);
+    if (kind == 7) {
+        CGContextSaveGState(c);
+        CGContextClipToRect(c, rect);
+        return;
+    }
+    if (kind == 8) {
+        CGContextRestoreGState(c);
+        return;
+    }
+    if (kind == 9) {
+        CGContextSaveGState(c);
+        CGContextTranslateCTM(c, x, y);
+        CGContextRotateCTM(c, M_PI_4);
+        return;
+    }
+    CGFloat red = (rgba >> 24) / 255., green = ((rgba >> 16) & 255) / 255., blue = ((rgba >> 8) & 255) / 255.,
+            a = (rgba & 255) / 255.;
+    CGContextSetRGBFillColor(c, red, green, blue, a);
+    CGContextSetRGBStrokeColor(c, red, green, blue, a);
+    CGContextSetLineWidth(c, l);
+    if (kind == 3 || kind == 4) {
+        CGContextSetLineCap(c, kind == 4 ? kCGLineCapRound : kCGLineCapButt);
+        CGContextMoveToPoint(c, x, y);
+        CGContextAddLineToPoint(c, w, h);
+        CGContextStrokePath(c);
+    } else if (kind >= 5) {
+        CGContextAddEllipseInRect(c, CGRectMake(x - r, y - r, 2 * r, 2 * r));
+        CGContextDrawPath(c, kind == 5 ? kCGPathFill : kCGPathStroke);
     } else {
-        if (kind==2) rect=CGRectInset(rect,l/2,l/2);
-        if (CGRectIsEmpty(rect)) return;
-        if (r>0) {
-            r=MIN(r,MIN(rect.size.width,rect.size.height)/2);
-            CGPathRef path=CGPathCreateWithRoundedRect(rect,r,r,NULL);
-            CGContextAddPath(c,path); CGPathRelease(path);
-        } else CGContextAddRect(c,rect);
-        CGContextDrawPath(c,kind==1?kCGPathFill:kCGPathStroke);
+        if (kind == 2)
+            rect = CGRectInset(rect, l / 2, l / 2);
+        if (CGRectIsEmpty(rect))
+            return;
+        if (r > 0) {
+            r = MIN(r, MIN(rect.size.width, rect.size.height) / 2);
+            CGPathRef path = CGPathCreateWithRoundedRect(rect, r, r, NULL);
+            CGContextAddPath(c, path);
+            CGPathRelease(path);
+        } else
+            CGContextAddRect(c, rect);
+        CGContextDrawPath(c, kind == 1 ? kCGPathFill : kCGPathStroke);
     }
 }
-void pal_bitmap(CGContextRef c,void *data,uint32_t sw,uint32_t sh,float x,float y,float w,float h,float a,bool linear) {
-    CGContextRef source=bitmap(data,sw,sh);
-    if (!source) return;
-    CGImageRef image=CGBitmapContextCreateImage(source);
+void pal_bitmap(CGContextRef c, void *data, uint32_t sw, uint32_t sh, float x, float y, float w, float h,
+                float a, bool linear) {
+    CGContextRef source = bitmap(data, sw, sh);
+    if (!source)
+        return;
+    CGImageRef image = CGBitmapContextCreateImage(source);
     CGContextSaveGState(c);
-    CGContextSetInterpolationQuality(c,linear?kCGInterpolationLow:kCGInterpolationNone);
-    CGContextSetAlpha(c,a);
-    CGContextTranslateCTM(c,x,y+h); CGContextScaleCTM(c,1,-1);
-    CGContextDrawImage(c,CGRectMake(0,0,w,h),image);
+    CGContextSetInterpolationQuality(c, linear ? kCGInterpolationLow : kCGInterpolationNone);
+    CGContextSetAlpha(c, a);
+    CGContextTranslateCTM(c, x, y + h);
+    CGContextScaleCTM(c, 1, -1);
+    CGContextDrawImage(c, CGRectMake(0, 0, w, h), image);
     CGContextRestoreGState(c);
-    CGImageRelease(image); CGContextRelease(source);
+    CGImageRelease(image);
+    CGContextRelease(source);
 }
-typedef struct {float size; int weight,align; bool center,wrap,mono;} Format;
-void pal_text(CGContextRef c,const void *p,size_t n,const Format *f,float x,float y,float w,float h,uint32_t rgba,float *size) {
+typedef struct {
+    float size;
+    int weight, align;
+    bool center, wrap, mono;
+} Format;
+void pal_text(CGContextRef c, const void *p, size_t n, const Format *f, float x, float y, float w, float h,
+              uint32_t rgba, float *size) {
     @autoreleasepool {
-        if (w<=0 || h<=0 || n==0) {if(size){size[0]=0;size[1]=0;}return;}
-        CTFontRef font=CTFontCreateWithName(f->mono?
-            (f->weight?CFSTR("Menlo-Bold"):CFSTR("Menlo-Regular")):
-            (f->weight?CFSTR("HelveticaNeue-Bold"):CFSTR("HelveticaNeue")), f->size, NULL);
-        CTTextAlignment align=f->align==1?kCTTextAlignmentCenter:f->align==2?kCTTextAlignmentRight:kCTTextAlignmentLeft;
-        CTLineBreakMode mode=f->wrap?kCTLineBreakByWordWrapping:kCTLineBreakByTruncatingTail;
-        CTParagraphStyleSetting options[]={
-            {kCTParagraphStyleSpecifierAlignment,sizeof(align),&align},
-            {kCTParagraphStyleSpecifierLineBreakMode,sizeof(mode),&mode}
-        };
-        CTParagraphStyleRef style=CTParagraphStyleCreate(options,2);
-        CGColorRef fg=CGColorCreateSRGB((rgba>>24)/255.,((rgba>>16)&255)/255.,((rgba>>8)&255)/255.,(rgba&255)/255.);
-        NSDictionary *attrs=@{(__bridge NSString*)kCTFontAttributeName:(__bridge id)font,
-            (__bridge NSString*)kCTParagraphStyleAttributeName:(__bridge id)style,
-            (__bridge NSString*)kCTForegroundColorAttributeName:(__bridge id)fg};
-        NSAttributedString *text=[[NSAttributedString alloc] initWithString:string(p,n) attributes:attrs];
-        CTFramesetterRef fs=CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
-        CGSize fit=CTFramesetterSuggestFrameSizeWithConstraints(fs,CFRangeMake(0,0),NULL,CGSizeMake(w,CGFLOAT_MAX),NULL);
-        if(size){size[0]=ceil(fit.width);size[1]=MIN(h,ceil(fit.height));}
-        else {
-            CGContextSaveGState(c); CGContextClipToRect(c,CGRectMake(x,y,w,h));
-            if(f->center)y+=MAX(0,(h-ceil(fit.height))/2);
-            CGFloat height=MAX(h,ceil(fit.height)+2);
-            CGContextTranslateCTM(c,x,y+height);CGContextScaleCTM(c,1,-1);
-            CGContextSetTextMatrix(c,CGAffineTransformIdentity);
-            CGPathRef path=CGPathCreateWithRect(CGRectMake(0,0,w,height),NULL);
-            CTFrameRef frame=CTFramesetterCreateFrame(fs,CFRangeMake(0,0),path,NULL);
-            CTFrameDraw(frame,c);
-            CFRelease(frame);CGPathRelease(path);CGContextRestoreGState(c);
+        if (w <= 0 || h <= 0 || n == 0) {
+            if (size) {
+                size[0] = 0;
+                size[1] = 0;
+            }
+            return;
         }
-        CFRelease(fs);CGColorRelease(fg);CFRelease(style);CFRelease(font);
+        CTFontRef font =
+            CTFontCreateWithName(f->mono ? (f->weight ? CFSTR("Menlo-Bold") : CFSTR("Menlo-Regular"))
+                                         : (f->weight ? CFSTR("HelveticaNeue-Bold") : CFSTR("HelveticaNeue")),
+                                 f->size, NULL);
+        CTTextAlignment align = f->align == 1   ? kCTTextAlignmentCenter
+                                : f->align == 2 ? kCTTextAlignmentRight
+                                                : kCTTextAlignmentLeft;
+        CTLineBreakMode mode = f->wrap ? kCTLineBreakByWordWrapping : kCTLineBreakByTruncatingTail;
+        CTParagraphStyleSetting options[] = {{kCTParagraphStyleSpecifierAlignment, sizeof(align), &align},
+                                             {kCTParagraphStyleSpecifierLineBreakMode, sizeof(mode), &mode}};
+        CTParagraphStyleRef style = CTParagraphStyleCreate(options, 2);
+        CGColorRef fg = CGColorCreateSRGB((rgba >> 24) / 255., ((rgba >> 16) & 255) / 255.,
+                                          ((rgba >> 8) & 255) / 255., (rgba & 255) / 255.);
+        NSDictionary *attrs = @{
+            (__bridge NSString *)kCTFontAttributeName : (__bridge id)font,
+            (__bridge NSString *)kCTParagraphStyleAttributeName : (__bridge id)style,
+            (__bridge NSString *)kCTForegroundColorAttributeName : (__bridge id)fg
+        };
+        NSAttributedString *text = [[NSAttributedString alloc] initWithString:string(p, n) attributes:attrs];
+        CTFramesetterRef fs = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)text);
+        CGSize fit = CTFramesetterSuggestFrameSizeWithConstraints(fs, CFRangeMake(0, 0), NULL,
+                                                                  CGSizeMake(w, CGFLOAT_MAX), NULL);
+        if (size) {
+            size[0] = ceil(fit.width);
+            size[1] = MIN(h, ceil(fit.height));
+        } else {
+            CGContextSaveGState(c);
+            CGContextClipToRect(c, CGRectMake(x, y, w, h));
+            if (f->center)
+                y += MAX(0, (h - ceil(fit.height)) / 2);
+            CGFloat height = MAX(h, ceil(fit.height) + 2);
+            CGContextTranslateCTM(c, x, y + height);
+            CGContextScaleCTM(c, 1, -1);
+            CGContextSetTextMatrix(c, CGAffineTransformIdentity);
+            CGPathRef path = CGPathCreateWithRect(CGRectMake(0, 0, w, height), NULL);
+            CTFrameRef frame = CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), path, NULL);
+            CTFrameDraw(frame, c);
+            CFRelease(frame);
+            CGPathRelease(path);
+            CGContextRestoreGState(c);
+        }
+        CFRelease(fs);
+        CGColorRelease(fg);
+        CFRelease(style);
+        CFRelease(font);
     }
 }
 static NSSound *chime;
-void pal_sound(const void *p,size_t n) {
-    NSData *data=[NSData dataWithBytes:p length:n];
+void pal_sound(const void *p, size_t n) {
+    NSData *data = [NSData dataWithBytes:p length:n];
     dispatch_async(dispatch_get_main_queue(), ^{
-        [chime stop]; chime=[[NSSound alloc] initWithData:data]; [chime play];
+      [chime stop];
+      chime = [[NSSound alloc] initWithData:data];
+      [chime play];
     });
 }
 
 // The shared engine uses top-left coordinates in logical screen points.
-static CGFloat top(void) {return NSMaxY(NSScreen.screens.firstObject.frame);}
-static void rect(int *out,NSRect frame) {
-    out[0]=NSMinX(frame);out[1]=top()-NSMaxY(frame);out[2]=NSWidth(frame);out[3]=NSHeight(frame);
+static CGFloat top(void) { return NSMaxY(NSScreen.screens.firstObject.frame); }
+static void rect(int *out, NSRect frame) {
+    out[0] = NSMinX(frame);
+    out[1] = top() - NSMaxY(frame);
+    out[2] = NSWidth(frame);
+    out[3] = NSHeight(frame);
 }
-void pal_screen(int x,int y,int *out) {
-    NSScreen *best=NSScreen.screens.firstObject;
-    double distance=DBL_MAX;
-    for(NSScreen *s in NSScreen.screens) {
-        NSRect f=s.frame;
-        double dx=MAX(0,MAX(NSMinX(f)-x,x-NSMaxX(f)));
-        double dy=MAX(0,MAX(NSMinY(f)-(top()-y),(top()-y)-NSMaxY(f)));
-        if (dx*dx+dy*dy<distance) {best=s; distance=dx*dx+dy*dy;}
+void pal_screen(int x, int y, int *out) {
+    NSScreen *best = NSScreen.screens.firstObject;
+    double distance = DBL_MAX;
+    for (NSScreen *s in NSScreen.screens) {
+        NSRect f = s.frame;
+        double dx = MAX(0, MAX(NSMinX(f) - x, x - NSMaxX(f)));
+        double dy = MAX(0, MAX(NSMinY(f) - (top() - y), (top() - y) - NSMaxY(f)));
+        if (dx * dx + dy * dy < distance) {
+            best = s;
+            distance = dx * dx + dy * dy;
+        }
     }
-    rect(out,best.frame);rect(out+4,best.visibleFrame);
+    rect(out, best.frame);
+    rect(out + 4, best.visibleFrame);
 }
 void pal_cursor(int *out) {
-    NSPoint pos=NSEvent.mouseLocation;out[0]=pos.x;out[1]=top()-pos.y;
+    NSPoint pos = NSEvent.mouseLocation;
+    out[0] = pos.x;
+    out[1] = top() - pos.y;
 }
-void pal_eat(int x,int y,int dx,uint64_t ms) {
-    CGWarpMouseCursorPosition(CGPointMake(x,y));
+void pal_eat(int x, int y, int dx, uint64_t ms) {
+    CGWarpMouseCursorPosition(CGPointMake(x, y));
     CGDisplayHideCursor(kCGDirectMainDisplay);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,ms*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
-        CGDisplayShowCursor(kCGDirectMainDisplay);
-        CGWarpMouseCursorPosition(CGPointMake(x+dx,y));
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+      CGDisplayShowCursor(kCGDirectMainDisplay);
+      CGWarpMouseCursorPosition(CGPointMake(x + dx, y));
     });
 }
 bool pal_dark(void) {
-    return [[NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+    return [[NSApp.effectiveAppearance
+        bestMatchFromAppearancesWithNames:@[ NSAppearanceNameAqua, NSAppearanceNameDarkAqua ]]
+        isEqual:NSAppearanceNameDarkAqua];
 }
-uint64_t pal_idle(void) {return 1000*CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,kCGAnyInputEventType);}
-uint32_t pal_count(int type) {return CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState,type);}
+uint64_t pal_idle(void) {
+    return 1000 * CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,
+                                                         kCGAnyInputEventType);
+}
+uint32_t pal_count(int type) {
+    return CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState, type);
+}
 bool pal_mic(void) {
-    AudioObjectPropertyAddress addr={kAudioHardwarePropertyDefaultInputDevice,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
-    AudioDeviceID dev=0; UInt32 size=sizeof(dev),running=0;
-    if(AudioObjectGetPropertyData(kAudioObjectSystemObject,&addr,0,NULL,&size,&dev))return false;
-    addr.mSelector=kAudioDevicePropertyDeviceIsRunningSomewhere;
-    return !AudioObjectGetPropertyData(dev,&addr,0,NULL,&size,&running) && running;
+    AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDefaultInputDevice,
+                                       kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+    AudioDeviceID dev = 0;
+    UInt32 size = sizeof(dev), running = 0;
+    if (AudioObjectGetPropertyData(kAudioObjectSystemObject, &addr, 0, NULL, &size, &dev))
+        return false;
+    addr.mSelector = kAudioDevicePropertyDeviceIsRunningSomewhere;
+    return !AudioObjectGetPropertyData(dev, &addr, 0, NULL, &size, &running) && running;
 }
-uint32_t pal_clip_seq(void) {@autoreleasepool {return (uint32_t)NSPasteboard.generalPasteboard.changeCount;}}
-bool pal_copy(const void *p,size_t n) {
-    NSPasteboard *pb=NSPasteboard.generalPasteboard;
-    [pb clearContents];return [pb setString:string(p,n) forType:NSPasteboardTypeString];
+uint32_t pal_clip_seq(void) {
+    @autoreleasepool {
+        return (uint32_t)NSPasteboard.generalPasteboard.changeCount;
+    }
+}
+bool pal_copy(const void *p, size_t n) {
+    NSPasteboard *pb = NSPasteboard.generalPasteboard;
+    [pb clearContents];
+    return [pb setString:string(p, n) forType:NSPasteboardTypeString];
 }
 int pal_power(void) {
     @autoreleasepool {
-        CFTypeRef info=IOPSCopyPowerSourcesInfo();
-        if (!info) return -1;
-        NSArray *items=CFBridgingRelease(IOPSCopyPowerSourcesList(info));
-        int value=-1;
-        for(id item in items) {
-            NSDictionary *d=(__bridge NSDictionary *)IOPSGetPowerSourceDescription(info,(__bridge CFTypeRef)item);
-            int max=[d[@"Max Capacity"] intValue];
-            if (max>0) {
-                value=100*[d[@"Current Capacity"] intValue]/max;
-                if ([d[@"Power Source State"] isEqual:@"AC Power"]) value+=256;
+        CFTypeRef info = IOPSCopyPowerSourcesInfo();
+        if (!info)
+            return -1;
+        NSArray *items = CFBridgingRelease(IOPSCopyPowerSourcesList(info));
+        int value = -1;
+        for (id item in items) {
+            NSDictionary *d =
+                (__bridge NSDictionary *)IOPSGetPowerSourceDescription(info, (__bridge CFTypeRef)item);
+            int max = [d[@"Max Capacity"] intValue];
+            if (max > 0) {
+                value = 100 * [d[@"Current Capacity"] intValue] / max;
+                if ([d[@"Power Source State"] isEqual:@"AC Power"])
+                    value += 256;
                 break;
             }
         }
-        CFRelease(info); return value;
+        CFRelease(info);
+        return value;
     }
 }
 char *pal_banners(void);
 char *pal_string(int key) {
-    if(key==6)return pal_banners();
+    if (key == 6)
+        return pal_banners();
     @autoreleasepool {
-        NSString *s=nil;
-        if(key==5)s=NSProcessInfo.processInfo.hostName;
-        if(key==0)s=NSWorkspace.sharedWorkspace.frontmostApplication.localizedName;
-        if(key==1)s=[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
-        if(key==2) {
-            struct ifaddrs *list=NULL;
-            NSMutableArray *ips=[NSMutableArray new];
-            if(!getifaddrs(&list)) {
-                for(struct ifaddrs *p=list;p;p=p->ifa_next) {
-                    if(!p->ifa_addr || p->ifa_addr->sa_family!=AF_INET)continue;
+        NSString *s = nil;
+        if (key == 5)
+            s = NSProcessInfo.processInfo.hostName;
+        if (key == 0)
+            s = NSWorkspace.sharedWorkspace.frontmostApplication.localizedName;
+        if (key == 1)
+            s = [NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        if (key == 2) {
+            struct ifaddrs *list = NULL;
+            NSMutableArray *ips = [NSMutableArray new];
+            if (!getifaddrs(&list)) {
+                for (struct ifaddrs *p = list; p; p = p->ifa_next) {
+                    if (!p->ifa_addr || p->ifa_addr->sa_family != AF_INET)
+                        continue;
                     char buf[INET_ADDRSTRLEN];
-                    if(inet_ntop(AF_INET,&((struct sockaddr_in*)p->ifa_addr)->sin_addr,buf,sizeof(buf)))
+                    if (inet_ntop(AF_INET, &((struct sockaddr_in *)p->ifa_addr)->sin_addr, buf, sizeof(buf)))
                         [ips addObject:[NSString stringWithUTF8String:buf]];
                 }
                 freeifaddrs(list);
             }
-            s=[ips componentsJoinedByString:@" "];
+            s = [ips componentsJoinedByString:@" "];
         }
-        if(key==3){
-            NSMutableArray *names=[NSMutableArray new];
-            for(NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications)
-                if(app.localizedName)[names addObject:app.localizedName];
-            s=[names componentsJoinedByString:@"\n"];
+        if (key == 3) {
+            NSMutableArray *names = [NSMutableArray new];
+            for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications)
+                if (app.localizedName)
+                    [names addObject:app.localizedName];
+            s = [names componentsJoinedByString:@"\n"];
         }
-        if(key==4){
-            pid_t pid=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-            NSArray *windows=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
-            for(NSDictionary *win in windows){
-                if([win[@"kCGWindowOwnerPID"] intValue]==pid && [win[@"kCGWindowLayer"] intValue]==0){
-                    s=win[@"kCGWindowName"];break;
+        if (key == 4) {
+            pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+            NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+                kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+            for (NSDictionary *win in windows) {
+                if ([win[@"kCGWindowOwnerPID"] intValue] == pid && [win[@"kCGWindowLayer"] intValue] == 0) {
+                    s = win[@"kCGWindowName"];
+                    break;
                 }
             }
         }
-        return s?strdup(s.UTF8String):NULL;
+        return s ? strdup(s.UTF8String) : NULL;
     }
 }
-bool pal_trash(const void *p,size_t n) {
-    NSURL *url=[NSURL fileURLWithPath:string(p,n)];
+bool pal_trash(const void *p, size_t n) {
+    NSURL *url = [NSURL fileURLWithPath:string(p, n)];
     return [NSFileManager.defaultManager trashItemAtURL:url resultingItemURL:NULL error:NULL];
 }
-
 
 #import <IOKit/IOKitLib.h>
 #import <mach/mach.h>
@@ -228,74 +316,92 @@ bool pal_trash(const void *p,size_t n) {
 #import <Carbon/Carbon.h>
 
 uint32_t pal_devices(bool audio) {
-    if(audio) {
-        AudioObjectPropertyAddress addr={kAudioHardwarePropertyDevices,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
-        UInt32 size=0;
-        AudioObjectGetPropertyDataSize(kAudioObjectSystemObject,&addr,0,NULL,&size);
-        return size/sizeof(AudioDeviceID);
+    if (audio) {
+        AudioObjectPropertyAddress addr = {kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal,
+                                           kAudioObjectPropertyElementMain};
+        UInt32 size = 0;
+        AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &addr, 0, NULL, &size);
+        return size / sizeof(AudioDeviceID);
     }
-    uint32_t count=0;io_iterator_t it;
-    if(!IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching("IOHIDDevice"),&it)) {
+    uint32_t count = 0;
+    io_iterator_t it;
+    if (!IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOHIDDevice"), &it)) {
         io_object_t obj;
-        while((obj=IOIteratorNext(it))) {count++;IOObjectRelease(obj);}
+        while ((obj = IOIteratorNext(it))) {
+            count++;
+            IOObjectRelease(obj);
+        }
         IOObjectRelease(it);
     }
     return count;
 }
-bool pal_disk(const void *p,size_t n,uint64_t *v) {
+bool pal_disk(const void *p, size_t n, uint64_t *v) {
     @autoreleasepool {
         struct statfs fs;
-        if(statfs(string(p,n).fileSystemRepresentation,&fs))return false;
-        v[0]=fs.f_bavail*fs.f_bsize;v[1]=fs.f_blocks*fs.f_bsize;return true;
+        if (statfs(string(p, n).fileSystemRepresentation, &fs))
+            return false;
+        v[0] = fs.f_bavail * fs.f_bsize;
+        v[1] = fs.f_blocks * fs.f_bsize;
+        return true;
     }
 }
 void pal_metrics(uint64_t *v) {
     @autoreleasepool {
-        host_cpu_load_info_data_t cpu={0};mach_msg_type_number_t n=HOST_CPU_LOAD_INFO_COUNT;
-        mach_port_t host=mach_host_self();
-        host_statistics(host,HOST_CPU_LOAD_INFO,(host_info_t)&cpu,&n);
-        v[0]=(uint64_t)cpu.cpu_ticks[CPU_STATE_USER]+cpu.cpu_ticks[CPU_STATE_SYSTEM]+cpu.cpu_ticks[CPU_STATE_NICE];
-        v[1]=v[0]+cpu.cpu_ticks[CPU_STATE_IDLE];
-        vm_statistics64_data_t vm={0};n=HOST_VM_INFO64_COUNT;
-        host_statistics64(host,HOST_VM_INFO64,(host_info64_t)&vm,&n);
-        mach_port_deallocate(mach_task_self(),host);
-        v[2]=(uint64_t)vm_page_size*(vm.active_count+vm.wire_count+vm.compressor_page_count);
-        v[3]=NSProcessInfo.processInfo.physicalMemory;
-        v[6]=NSProcessInfo.processInfo.systemUptime;
-        struct ifaddrs *list=NULL;
-        if(!getifaddrs(&list)) {
-            for(struct ifaddrs *p=list;p;p=p->ifa_next) {
-                if(!p->ifa_addr||p->ifa_addr->sa_family!=AF_LINK||!p->ifa_data||(p->ifa_flags&IFF_LOOPBACK))continue;
-                struct if_data *d=p->ifa_data;
-                v[4]+=d->ifi_ibytes;v[5]+=d->ifi_obytes;
+        host_cpu_load_info_data_t cpu = {0};
+        mach_msg_type_number_t n = HOST_CPU_LOAD_INFO_COUNT;
+        mach_port_t host = mach_host_self();
+        host_statistics(host, HOST_CPU_LOAD_INFO, (host_info_t)&cpu, &n);
+        v[0] = (uint64_t)cpu.cpu_ticks[CPU_STATE_USER] + cpu.cpu_ticks[CPU_STATE_SYSTEM] +
+               cpu.cpu_ticks[CPU_STATE_NICE];
+        v[1] = v[0] + cpu.cpu_ticks[CPU_STATE_IDLE];
+        vm_statistics64_data_t vm = {0};
+        n = HOST_VM_INFO64_COUNT;
+        host_statistics64(host, HOST_VM_INFO64, (host_info64_t)&vm, &n);
+        mach_port_deallocate(mach_task_self(), host);
+        v[2] = (uint64_t)vm_page_size * (vm.active_count + vm.wire_count + vm.compressor_page_count);
+        v[3] = NSProcessInfo.processInfo.physicalMemory;
+        v[6] = NSProcessInfo.processInfo.systemUptime;
+        struct ifaddrs *list = NULL;
+        if (!getifaddrs(&list)) {
+            for (struct ifaddrs *p = list; p; p = p->ifa_next) {
+                if (!p->ifa_addr || p->ifa_addr->sa_family != AF_LINK || !p->ifa_data ||
+                    (p->ifa_flags & IFF_LOOPBACK))
+                    continue;
+                struct if_data *d = p->ifa_data;
+                v[4] += d->ifi_ibytes;
+                v[5] += d->ifi_obytes;
             }
             freeifaddrs(list);
         }
         io_iterator_t it;
         // IOAccelerator exports different counters depending on GPU/driver.
         // Leave dedicated VRAM unavailable for unified-memory GPUs.
-        if(!IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching("IOAccelerator"),&it)){
+        if (!IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOAccelerator"), &it)) {
             io_object_t obj;
-            while((obj=IOIteratorNext(it))){
-                NSDictionary *d=CFBridgingRelease(IORegistryEntryCreateCFProperty(obj,CFSTR("PerformanceStatistics"),NULL,0));
-                NSNumber *util=d[@"Device Utilization %"] ?: d[@"GPU Core Utilization"];
-                if(util && util.doubleValue>=0 && util.doubleValue<=100){
-                    uint64_t load=1+llround(util.doubleValue*100);
-                    if(load>v[9]){
-                        v[9]=load;
-                        v[10]=[d[@"vramUsedBytes"] unsignedLongLongValue];
-                        v[11]=[d[@"vramFreeBytes"] unsignedLongLongValue];
+            while ((obj = IOIteratorNext(it))) {
+                NSDictionary *d = CFBridgingRelease(
+                    IORegistryEntryCreateCFProperty(obj, CFSTR("PerformanceStatistics"), NULL, 0));
+                NSNumber *util = d[@"Device Utilization %"] ?: d[@"GPU Core Utilization"];
+                if (util && util.doubleValue >= 0 && util.doubleValue <= 100) {
+                    uint64_t load = 1 + llround(util.doubleValue * 100);
+                    if (load > v[9]) {
+                        v[9] = load;
+                        v[10] = [d[@"vramUsedBytes"] unsignedLongLongValue];
+                        v[11] = [d[@"vramFreeBytes"] unsignedLongLongValue];
                     }
                 }
                 IOObjectRelease(obj);
             }
             IOObjectRelease(it);
         }
-        if(!IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching("IOBlockStorageDriver"),&it)){
+        if (!IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching("IOBlockStorageDriver"),
+                                          &it)) {
             io_object_t obj;
-            while((obj=IOIteratorNext(it))){
-                NSDictionary *d=CFBridgingRelease(IORegistryEntryCreateCFProperty(obj,CFSTR("Statistics"),NULL,0));
-                v[7]+=[d[@"Bytes (Read)"] unsignedLongLongValue];v[8]+=[d[@"Bytes (Write)"] unsignedLongLongValue];
+            while ((obj = IOIteratorNext(it))) {
+                NSDictionary *d =
+                    CFBridgingRelease(IORegistryEntryCreateCFProperty(obj, CFSTR("Statistics"), NULL, 0));
+                v[7] += [d[@"Bytes (Read)"] unsignedLongLongValue];
+                v[8] += [d[@"Bytes (Write)"] unsignedLongLongValue];
                 IOObjectRelease(obj);
             }
             IOObjectRelease(it);
@@ -303,482 +409,879 @@ void pal_metrics(uint64_t *v) {
     }
 }
 bool pal_fullscreen(void) {
-    pid_t pid=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
-    if(pid==getpid())return false;
-    NSArray *windows=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
+    pid_t pid = NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if (pid == getpid())
+        return false;
+    NSArray *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
     for (NSDictionary *win in windows) {
-        if([win[@"kCGWindowOwnerPID"] intValue]!=pid || [win[@"kCGWindowLayer"] intValue]!=0)continue;
+        if ([win[@"kCGWindowOwnerPID"] intValue] != pid || [win[@"kCGWindowLayer"] intValue] != 0)
+            continue;
         CGRect bounds;
-        if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)win[@"kCGWindowBounds"],&bounds))continue;
-        for(NSScreen *screen in NSScreen.screens){
-            int f[4];rect(f,screen.frame);
-            if(CGRectContainsRect(bounds,CGRectMake(f[0]+1,f[1]+1,f[2]-2,f[3]-2)))return true;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)win[@"kCGWindowBounds"],
+                                                    &bounds))
+            continue;
+        for (NSScreen *screen in NSScreen.screens) {
+            int f[4];
+            rect(f, screen.frame);
+            if (CGRectContainsRect(bounds, CGRectMake(f[0] + 1, f[1] + 1, f[2] - 2, f[3] - 2)))
+                return true;
         }
     }
     return false;
 }
 
 extern bool rust_start(void);
-extern void rust_event(int,int,float);
-extern void rust_files(const char **,size_t);
-extern void rust_panel(int,int,float,float,uint32_t,const void *,size_t);
+extern void rust_event(int, int, float);
+extern void rust_files(const char **, size_t);
+extern void rust_panel(int, int, float, float, uint32_t, const void *, size_t);
 static NSPanel *overlays[4];
 static NSWindow *panels[3];
 static id closeObservers[3];
 static NSStatusItem *statusItem;
 static EventHotKeyRef keys[4];
-static const uint32_t codes[]={
-65,83,68,70,72,71,90,88,67,86,0,66,81,87,69,82,89,84,49,50,51,52,54,53,187,57,55,189,56,48,221,79,
-85,219,73,80,13,76,74,222,75,186,220,188,191,78,77,190,9,32,192,8,0,27,0,0,0,0,0,0,0,0,0,0,
-128,110,0,106,0,107,0,0,0,0,0,111,13,0,109,129,130,0,96,97,98,99,100,101,102,103,0,104,105,0,0,0,0,0,
-116,117,118,114,119,120,0,122,0,124,127,125,0,121,0,123,0,126,45,36,33,46,115,35,113,34,112,37,39,40,38
-};
-bool pal_bind(int id,uint32_t mods,uint32_t vk){
-    int i=id-1001;if(i<0||i>3)return false;
-    EventHotKeyRef next=NULL;
-    if(vk){
-        size_t k=0;
-        while(k<sizeof(codes)/sizeof(codes[0])&&codes[k]!=vk)k++;
-        if(k==sizeof(codes)/sizeof(codes[0]))return false;
-        EventHotKeyID hot={'PPal',(UInt32)id};
-        if(RegisterEventHotKey(k,mods,hot,GetApplicationEventTarget(),0,&next))return false;
+static const uint32_t codes[] = {
+    65,  83,  68,  70,  72,  71,  90,  88, 67,  86,  0,   66,  81,  87,  69,  82,  89, 84,  49, 50,  51,  52,
+    54,  53,  187, 57,  55,  189, 56,  48, 221, 79,  85,  219, 73,  80,  13,  76,  74, 222, 75, 186, 220, 188,
+    191, 78,  77,  190, 9,   32,  192, 8,  0,   27,  0,   0,   0,   0,   0,   0,   0,  0,   0,  0,   128, 110,
+    0,   106, 0,   107, 0,   0,   0,   0,  0,   111, 13,  0,   109, 129, 130, 0,   96, 97,  98, 99,  100, 101,
+    102, 103, 0,   104, 105, 0,   0,   0,  0,   0,   116, 117, 118, 114, 119, 120, 0,  122, 0,  124, 127, 125,
+    0,   121, 0,   123, 0,   126, 45,  36, 33,  46,  115, 35,  113, 34,  112, 37,  39, 40,  38};
+bool pal_bind(int id, uint32_t mods, uint32_t vk) {
+    int i = id - 1001;
+    if (i < 0 || i > 3)
+        return false;
+    EventHotKeyRef next = NULL;
+    if (vk) {
+        size_t k = 0;
+        while (k < sizeof(codes) / sizeof(codes[0]) && codes[k] != vk)
+            k++;
+        if (k == sizeof(codes) / sizeof(codes[0]))
+            return false;
+        EventHotKeyID hot = {'PPal', (UInt32)id};
+        if (RegisterEventHotKey(k, mods, hot, GetApplicationEventTarget(), 0, &next))
+            return false;
     }
-    if(keys[i])UnregisterEventHotKey(keys[i]);
-    keys[i]=next;return true;
+    if (keys[i])
+        UnregisterEventHotKey(keys[i]);
+    keys[i] = next;
+    return true;
 }
-static OSStatus shortcut(EventHandlerCallRef handler,EventRef e,void *user) {
-    (void)handler; (void)user;
+static OSStatus shortcut(EventHandlerCallRef handler, EventRef e, void *user) {
+    (void)handler;
+    (void)user;
     EventHotKeyID key;
-    if(GetEventParameter(e,kEventParamDirectObject,typeEventHotKeyID,NULL,sizeof(key),NULL,&key))return eventNotHandledErr;
-    rust_event(10,key.id,0);return noErr;
+    if (GetEventParameter(e, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof(key), NULL, &key))
+        return eventNotHandledErr;
+    rust_event(10, key.id, 0);
+    return noErr;
 }
-bool pal_mouse_pressed(void){return NSEvent.pressedMouseButtons!=0;}
-uint32_t pal_mods(void) {return (uint32_t)(NSEvent.modifierFlags>>16);}
+bool pal_mouse_pressed(void) { return NSEvent.pressedMouseButtons != 0; }
+uint32_t pal_mods(void) { return (uint32_t)(NSEvent.modifierFlags >> 16); }
 @interface PalView : NSView <NSDraggingDestination>
 @property int panel;
 @end
 @implementation PalView
-- (BOOL)isFlipped{return YES;}
-- (BOOL)wantsUpdateLayer{return YES;}
-- (void)updateLayer{}
-- (BOOL)acceptsFirstResponder{return YES;}
-- (BOOL)acceptsFirstMouse:(NSEvent*)e{return YES;}
-- (void)pointer:(NSEvent*)e kind:(int)kind {
-    NSPoint pos=[self convertPoint:e.locationInWindow fromView:nil];
-    if(self.panel>=0)rust_panel(self.panel,kind,pos.x,pos.y,0,NULL,0);
-    else if(kind==2||kind==3)rust_event(kind==2?1:3,0,0);
+- (BOOL)isFlipped {
+    return YES;
 }
-- (void)mouseDown:(NSEvent*)e{[self pointer:e kind:2];}
-- (void)mouseUp:(NSEvent*)e{[self pointer:e kind:3];}
-- (void)mouseMoved:(NSEvent*)e{[self pointer:e kind:1];}
-- (void)mouseDragged:(NSEvent*)e{if(self.panel<0)rust_event(2,0,0);else [self mouseMoved:e];}
-- (void)rightMouseUp:(NSEvent*)e{if(self.panel<0)rust_event(4,0,0);}
-- (void)scrollWheel:(NSEvent*)e{
-    float factor=e.hasPreciseScrollingDeltas?1:42;
-    if(self.panel>=0)rust_panel(self.panel,4,e.scrollingDeltaX*factor,e.scrollingDeltaY*factor,0,NULL,0);
-    else rust_event((e.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagControl))?6:5,0,e.scrollingDeltaY*factor);
+- (BOOL)wantsUpdateLayer {
+    return YES;
 }
-- (void)key:(NSEvent*)e kind:(int)kind {
-    if(self.panel<0)return;
-    const char *s=e.characters.UTF8String;
-    rust_panel(self.panel,kind,0,0,e.keyCode<sizeof(codes)/sizeof(codes[0])?codes[e.keyCode]:0,s,s?strlen(s):0);
+- (void)updateLayer {
 }
-- (void)keyDown:(NSEvent*)e{[self key:e kind:5];}
-- (void)keyUp:(NSEvent*)e{[self key:e kind:6];}
-- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender{rust_event(7,0,0);return NSDragOperationCopy;}
-- (void)draggingExited:(id<NSDraggingInfo>)sender{rust_event(8,0,0);}
-- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender{
-    rust_event(8,0,0);
-    NSArray *urls=[sender.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
-    if(!urls.count)return NO;
-    const char **files=calloc(urls.count,sizeof(char*));
-    if(!files)return NO;
-    for(NSUInteger i=0;i<urls.count;i++)files[i]=[urls[i] fileSystemRepresentation];
-    rust_files(files,urls.count);free(files);return YES;
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+- (BOOL)acceptsFirstMouse:(NSEvent *)e {
+    return YES;
+}
+- (void)pointer:(NSEvent *)e kind:(int)kind {
+    NSPoint pos = [self convertPoint:e.locationInWindow fromView:nil];
+    if (self.panel >= 0)
+        rust_panel(self.panel, kind, pos.x, pos.y, 0, NULL, 0);
+    else if (kind == 2 || kind == 3)
+        rust_event(kind == 2 ? 1 : 3, 0, 0);
+}
+- (void)mouseDown:(NSEvent *)e {
+    [self pointer:e kind:2];
+}
+- (void)mouseUp:(NSEvent *)e {
+    [self pointer:e kind:3];
+}
+- (void)mouseMoved:(NSEvent *)e {
+    [self pointer:e kind:1];
+}
+- (void)mouseDragged:(NSEvent *)e {
+    if (self.panel < 0)
+        rust_event(2, 0, 0);
+    else
+        [self mouseMoved:e];
+}
+- (void)rightMouseUp:(NSEvent *)e {
+    if (self.panel < 0)
+        rust_event(4, 0, 0);
+    else if (self.panel > 0)
+        [self.window close];
+}
+- (void)scrollWheel:(NSEvent *)e {
+    float factor = e.hasPreciseScrollingDeltas ? 1 : 42;
+    if (self.panel >= 0)
+        rust_panel(self.panel, 4, e.scrollingDeltaX * factor, e.scrollingDeltaY * factor, 0, NULL, 0);
+    else
+        rust_event((e.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl)) ? 6 : 5, 0,
+                   e.scrollingDeltaY * factor);
+}
+- (void)key:(NSEvent *)e kind:(int)kind {
+    if (self.panel < 0)
+        return;
+    const char *s = e.characters.UTF8String;
+    rust_panel(self.panel, kind, 0, 0, e.keyCode < sizeof(codes) / sizeof(codes[0]) ? codes[e.keyCode] : 0, s,
+               s ? strlen(s) : 0);
+}
+- (void)keyDown:(NSEvent *)e {
+    if (self.panel >= 0 && e.keyCode == 13 && (e.modifierFlags & NSEventModifierFlagCommand)) {
+        [self.window close];
+        return;
+    }
+    [self key:e kind:5];
+}
+- (void)keyUp:(NSEvent *)e {
+    [self key:e kind:6];
+}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
+    rust_event(7, 0, 0);
+    return NSDragOperationCopy;
+}
+- (void)draggingExited:(id<NSDraggingInfo>)sender {
+    rust_event(8, 0, 0);
+}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender {
+    rust_event(8, 0, 0);
+    NSArray *urls =
+        [sender.draggingPasteboard readObjectsForClasses:@[ NSURL.class ]
+                                                 options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+    if (!urls.count)
+        return NO;
+    const char **files = calloc(urls.count, sizeof(char *));
+    if (!files)
+        return NO;
+    for (NSUInteger i = 0; i < urls.count; i++)
+        files[i] = [urls[i] fileSystemRepresentation];
+    rust_files(files, urls.count);
+    free(files);
+    return YES;
 }
 @end
-@interface PalWindow:NSWindow
+@interface PalWindow : NSWindow
 @end
 @implementation PalWindow
-- (BOOL)canBecomeKeyWindow{return YES;}
+- (BOOL)canBecomeKeyWindow {
+    return YES;
+}
+- (void)resignKeyWindow {
+    [super resignKeyWindow];
+    if (self == panels[1] || self == panels[2]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!self.keyWindow && self.visible && !self.attachedSheet && !NSApp.modalWindow)
+                [self close];
+        });
+    }
+}
 @end
-static PalView *viewFor(int id){
-    PalView *v=[PalView new];v.panel=id;v.wantsLayer=YES;
-    v.layer.magnificationFilter=@"nearest";v.layer.minificationFilter=@"nearest";
+static PalView *viewFor(int id) {
+    PalView *v = [PalView new];
+    v.panel = id;
+    v.wantsLayer = YES;
+    v.layer.magnificationFilter = @"nearest";
+    v.layer.minificationFilter = @"nearest";
     return v;
 }
-static void display(NSWindow *window,CGContextRef c){
-    CGImageRef image=CGBitmapContextCreateImage(c);
-    [CATransaction begin];[CATransaction setDisableActions:YES];
-    window.contentView.layer.contents=(__bridge id)image;
+static void display(NSWindow *window, CGContextRef c) {
+    CGImageRef image = CGBitmapContextCreateImage(c);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    window.contentView.layer.contents = (__bridge id)image;
     [CATransaction commit];
     CGImageRelease(image);
 }
-void pal_present(CGContextRef canvas,int id,int x,int y,float alpha,bool interactive){
-    if(!canvas){if(overlays[id].visible)[overlays[id] orderOut:nil];return;}
-    NSRect frame=NSMakeRect(x,top()-y-CGBitmapContextGetHeight(canvas),CGBitmapContextGetWidth(canvas),CGBitmapContextGetHeight(canvas));
-    NSPanel *panel=overlays[id];
-    if(!panel){
-        panel=[[NSPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
-        panel.opaque=NO;panel.backgroundColor=NSColor.clearColor;panel.hasShadow=NO;panel.hidesOnDeactivate=NO;
-        panel.level=NSFloatingWindowLevel+id;
-        panel.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorStationary;
-        panel.contentView=viewFor(-1);
-        if(id==0)[panel.contentView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
-        overlays[id]=panel;
+void pal_present(CGContextRef canvas, int id, int x, int y, float alpha, bool interactive) {
+    if (!canvas) {
+        if (overlays[id].visible)
+            [overlays[id] orderOut:nil];
+        return;
     }
-    if(!NSEqualRects(panel.frame,frame))[panel setFrame:frame display:NO];
-    panel.alphaValue=alpha;panel.ignoresMouseEvents=!interactive;
-    display(panel,canvas);
-    if(!panel.visible)[panel orderFrontRegardless];
+    NSRect frame = NSMakeRect(x, top() - y - CGBitmapContextGetHeight(canvas),
+                              CGBitmapContextGetWidth(canvas), CGBitmapContextGetHeight(canvas));
+    NSPanel *panel = overlays[id];
+    if (!panel) {
+        panel = [[NSPanel alloc]
+            initWithContentRect:frame
+                      styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
+                        backing:NSBackingStoreBuffered
+                          defer:NO];
+        panel.opaque = NO;
+        panel.backgroundColor = NSColor.clearColor;
+        panel.hasShadow = NO;
+        panel.hidesOnDeactivate = NO;
+        panel.level = NSFloatingWindowLevel + id;
+        panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces |
+                                   NSWindowCollectionBehaviorFullScreenAuxiliary |
+                                   NSWindowCollectionBehaviorStationary;
+        panel.contentView = viewFor(-1);
+        if (id == 0)
+            [panel.contentView registerForDraggedTypes:@[ NSPasteboardTypeFileURL ]];
+        overlays[id] = panel;
+    }
+    if (!NSEqualRects(panel.frame, frame))
+        [panel setFrame:frame display:NO];
+    panel.alphaValue = alpha;
+    panel.ignoresMouseEvents = !interactive;
+    display(panel, canvas);
+    if (!panel.visible)
+        [panel orderFrontRegardless];
 }
-void pal_panel_frame(int id,void *pixels,size_t w,size_t h){
+void pal_panel_frame(int id, void *pixels, size_t w, size_t h) {
     // Snapshot egui's transient buffer before returning to Rust.
-    CGContextRef ctx=bitmap(NULL,(int)w,(int)h);
-    if(!ctx)return;
-    memcpy(CGBitmapContextGetData(ctx),pixels,w*h*4);
-    display(panels[id],ctx);CGContextRelease(ctx);
+    CGContextRef ctx = bitmap(NULL, (int)w, (int)h);
+    if (!ctx)
+        return;
+    memcpy(CGBitmapContextGetData(ctx), pixels, w * h * 4);
+    display(panels[id], ctx);
+    CGContextRelease(ctx);
 }
-void pal_panel_close(int id){dispatch_async(dispatch_get_main_queue(),^{[panels[id] close];});}
-void pal_panel_open(int id,int x,int y,int w,int h,bool en){
-    if(!panels[id]){
-        NSUInteger style=id?NSWindowStyleMaskBorderless:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable;
-        NSWindow *panel=[[PalWindow alloc] initWithContentRect:NSMakeRect(0,0,w,h) styleMask:style backing:NSBackingStoreBuffered defer:NO];
-        panel.releasedWhenClosed=NO;panel.acceptsMouseMovedEvents=YES;
-        panel.title=en?@"Pixel Pal — Settings":@"Pixel Pal — Настройки";
-        panel.contentView=viewFor(id);[panel makeFirstResponder:panel.contentView];
-        if(id){panel.level=NSFloatingWindowLevel+4;panel.backgroundColor=NSColor.clearColor;panel.opaque=NO;}
-        else{panel.contentMinSize=NSMakeSize(680,480);[panel center];[panel setFrameAutosaveName:@"PixelPalSettings"];}
-        panels[id]=panel;
-        closeObservers[id]=[[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:panel queue:nil usingBlock:^(NSNotification *note){
-            (void)note;
-            rust_panel(id,9,0,0,0,NULL,0);panels[id]=nil;
-            [[NSNotificationCenter defaultCenter] removeObserver:closeObservers[id]];closeObservers[id]=nil;
-        }];
+void pal_panel_close(int id) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [panels[id] close];
+    });
+}
+void pal_panel_open(int id, int x, int y, int w, int h, bool en) {
+    if (!panels[id]) {
+        NSUInteger style = id ? NSWindowStyleMaskBorderless
+                              : NSWindowStyleMaskTitled | NSWindowStyleMaskClosable |
+                                    NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+        NSWindow *panel = [[PalWindow alloc] initWithContentRect:NSMakeRect(0, 0, w, h)
+                                                       styleMask:style
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+        panel.releasedWhenClosed = NO;
+        panel.acceptsMouseMovedEvents = YES;
+        panel.title = en ? @"Pixel Pal — Settings" : @"Pixel Pal — Настройки";
+        panel.contentView = viewFor(id);
+        [panel makeFirstResponder:panel.contentView];
+        if (id) {
+            panel.level = NSFloatingWindowLevel + 4;
+            panel.backgroundColor = NSColor.clearColor;
+            panel.opaque = NO;
+        } else {
+            panel.contentMinSize = NSMakeSize(680, 480);
+            [panel center];
+            [panel setFrameAutosaveName:@"PixelPalSettings"];
+        }
+        panels[id] = panel;
+        closeObservers[id] = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSWindowWillCloseNotification
+                        object:panel
+                         queue:nil
+                    usingBlock:^(NSNotification *note) {
+                      (void)note;
+                      rust_panel(id, 9, 0, 0, 0, NULL, 0);
+                      panels[id] = nil;
+                      [[NSNotificationCenter defaultCenter] removeObserver:closeObservers[id]];
+                      closeObservers[id] = nil;
+                    }];
     }
-    if(id)[panels[id] setFrame:NSMakeRect(x,top()-y-h,w,h) display:NO];
-    [NSApp activateIgnoringOtherApps:YES];[panels[id] makeKeyAndOrderFront:nil];
+    if (id)
+        [panels[id] setFrame:NSMakeRect(x, top() - y - h, w, h) display:NO];
+    [NSApp activateIgnoringOtherApps:YES];
+    [panels[id] makeKeyAndOrderFront:nil];
 }
-@interface PalDelegate:NSObject<NSApplicationDelegate>
+extern uint32_t rust_interval(void);
+static NSTimer *animationTimer;
+// A native file dialog may re-enter the AppKit run loop inside egui rendering.
+static BOOL renderingPanel;
+static void scheduleAnimation(void) {
+    double seconds = rust_interval() / 1000.;
+    if (animationTimer && animationTimer.timeInterval == seconds)
+        return;
+    [animationTimer invalidate];
+    animationTimer = [NSTimer scheduledTimerWithTimeInterval:seconds
+                                                     repeats:YES
+                                                       block:^(NSTimer *timer) {
+                                                         (void)timer;
+                                                         if (renderingPanel) return;
+                                                         rust_event(0, 0, 0);
+                                                         scheduleAnimation();
+                                                       }];
+}
+@interface PalDelegate : NSObject <NSApplicationDelegate>
 @end
 @implementation PalDelegate
-- (void)command:(NSMenuItem *)item{if(item.tag==9)[NSApp terminate:nil];else rust_event(10,(int)item.tag,0);}
-- (void)applicationDidFinishLaunching:(NSNotification*)n{
-    EventTypeSpec spec={kEventClassKeyboard,kEventHotKeyPressed};
-    InstallApplicationEventHandler(shortcut,1,&spec,NULL,NULL);
-    if(!rust_start()){exit(1);}
-    statusItem=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    statusItem.button.title=@"Pixel Pal";
+- (void)command:(NSMenuItem *)item {
+    if (item.tag == 9)
+        [NSApp terminate:nil];
+    else
+        rust_event(10, (int)item.tag, 0);
+}
+- (void)applicationDidFinishLaunching:(NSNotification *)n {
+    EventTypeSpec spec = {kEventClassKeyboard, kEventHotKeyPressed};
+    InstallApplicationEventHandler(shortcut, 1, &spec, NULL, NULL);
+    if (!rust_start()) {
+        exit(1);
+    }
+    statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    statusItem.button.title = @"Pixel Pal";
     extern void rust_menu(void);
     rust_menu();
-    if([NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"]){
-        rust_event(0,0,0);rust_event(10,2,0);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
-            fprintf(stderr,"AppKit smoke: pet=%d view=%d settings=%d view=%d\n",overlays[0].visible,overlays[0].contentView.layer.contents!=nil,panels[0].visible,panels[0].contentView.layer.contents!=nil);
-            if(!overlays[0].visible || !overlays[0].contentView.layer.contents ||
-               !panels[0].visible || !panels[0].contentView.layer.contents)exit(2);
-            [panels[0] close];
-            [NSApp terminate:nil];
+    if ([NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"]) {
+        rust_event(0, 0, 0);
+        rust_event(10, 2, 0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+          fprintf(stderr, "AppKit smoke: pet=%d view=%d settings=%d view=%d\n", overlays[0].visible,
+                  overlays[0].contentView.layer.contents != nil, panels[0].visible,
+                  panels[0].contentView.layer.contents != nil);
+          if (!overlays[0].visible || !overlays[0].contentView.layer.contents || !panels[0].visible ||
+              !panels[0].contentView.layer.contents)
+              exit(2);
+          [panels[0] close];
+          [NSApp terminate:nil];
         });
     }
-    [NSTimer scheduledTimerWithTimeInterval:1./60 repeats:YES block:^(NSTimer *timer){
-        (void)timer;
-        rust_event(0,0,0);
-    }];
-    [NSTimer scheduledTimerWithTimeInterval:0.055 repeats:YES block:^(NSTimer *timer){
-        (void)timer;
-        for(int i=0;i<3;i++)if(panels[i].visible&&!panels[i].miniaturized){
-            NSSize size=panels[i].contentView.bounds.size;
-            rust_panel(i,0,size.width,size.height,0,NULL,0);
-        }
-    }];
+    scheduleAnimation();
+    [NSTimer scheduledTimerWithTimeInterval:0.055
+                                    repeats:YES
+                                      block:^(NSTimer *timer) {
+                                        (void)timer;
+                                        if (renderingPanel) return;
+                                        for (int i = 0; i < 3; i++)
+                                            if (panels[i].visible && !panels[i].miniaturized) {
+                                                NSSize size = panels[i].contentView.bounds.size;
+                                                renderingPanel = YES;
+                                                rust_panel(i, 0, size.width, size.height, 0, NULL, 0);
+                                                renderingPanel = NO;
+                                            }
+                                      }];
 }
-- (void)applicationWillTerminate:(NSNotification*)n{rust_event(11,0,0);}
+- (void)applicationWillTerminate:(NSNotification *)n {
+    rust_event(11, 0, 0);
+}
 @end
-void pal_menu(int id,const void *p,size_t n){
-    if(id==0){statusItem.menu=[NSMenu new];return;}
-    NSMenuItem *item=[statusItem.menu addItemWithTitle:string(p,n) action:@selector(command:) keyEquivalent:@""];
-    item.target=NSApp.delegate;item.tag=id;
+void pal_menu(int id, const void *p, size_t n) {
+    if (id == 0) {
+        statusItem.menu = [NSMenu new];
+        return;
+    }
+    NSMenuItem *item = [statusItem.menu addItemWithTitle:string(p, n)
+                                                  action:@selector(command:)
+                                           keyEquivalent:@""];
+    item.target = NSApp.delegate;
+    item.tag = id;
 }
-void pal_run(void){
+void pal_run(void) {
     @autoreleasepool {
-        [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
-        static PalDelegate *delegate; delegate=[PalDelegate new];NSApp.delegate=delegate;
-        [NSApp run]; (void)delegate;
+        [NSApplication sharedApplication];
+        [NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        static PalDelegate *delegate;
+        delegate = [PalDelegate new];
+        NSApp.delegate = delegate;
+        [NSApp run];
+        (void)delegate;
     }
 }
-
 
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
-extern void rust_capture(const void *,int,int,float,int,int);
-extern void rust_editor(int,int,int,uint32_t);
+extern void rust_capture(const void *, int, int, float, int, int, const int *, size_t);
+extern void rust_editor(int, int, int, uint32_t);
 static NSRect shotFrame;
 static CGFloat shotScale;
-static NSWindow *editor;
-void pal_blend(CGContextRef dst,CGContextRef src,int x,int y){
-    CGImageRef image=CGBitmapContextCreateImage(src);
-    CGFloat h=CGImageGetHeight(image);
+static NSMutableArray<NSWindow *> *editors;
+static NSArray<NSScreen *> *shotScreens;
+// AppKit uses bottom-left points, the editor uses top-left pixels.
+static CGRect shotRect(NSRect frame) {
+    return CGRectMake(round((NSMinX(frame) - NSMinX(shotFrame)) * shotScale),
+                      round((NSMaxY(shotFrame) - NSMaxY(frame)) * shotScale),
+                      round(frame.size.width * shotScale), round(frame.size.height * shotScale));
+}
+void pal_blend(CGContextRef dst, CGContextRef src, int x, int y) {
+    CGImageRef image = CGBitmapContextCreateImage(src);
+    CGFloat h = CGImageGetHeight(image);
     CGContextSaveGState(dst);
-    CGContextTranslateCTM(dst,x,y+h);CGContextScaleCTM(dst,1,-1);
-    CGContextDrawImage(dst,CGRectMake(0,0,CGImageGetWidth(image),h),image);
-    CGContextRestoreGState(dst);CGImageRelease(image);
+    CGContextTranslateCTM(dst, x, y + h);
+    CGContextScaleCTM(dst, 1, -1);
+    CGContextDrawImage(dst, CGRectMake(0, 0, CGImageGetWidth(image), h), image);
+    CGContextRestoreGState(dst);
+    CGImageRelease(image);
 }
-void pal_triangle(CGContextRef ctx,const float *p,uint32_t c){
-    CGContextSetRGBFillColor(ctx,(c>>24)/255.,((c>>16)&255)/255.,((c>>8)&255)/255.,(c&255)/255.);
-    CGContextMoveToPoint(ctx,p[0],p[1]);CGContextAddLineToPoint(ctx,p[2],p[3]);
-    CGContextAddLineToPoint(ctx,p[4],p[5]);CGContextFillPath(ctx);
+void pal_triangle(CGContextRef ctx, const float *p, uint32_t c) {
+    CGContextSetRGBFillColor(ctx, (c >> 24) / 255., ((c >> 16) & 255) / 255., ((c >> 8) & 255) / 255.,
+                             (c & 255) / 255.);
+    CGContextMoveToPoint(ctx, p[0], p[1]);
+    CGContextAddLineToPoint(ctx, p[2], p[3]);
+    CGContextAddLineToPoint(ctx, p[4], p[5]);
+    CGContextFillPath(ctx);
 }
-void pal_dashed(CGContextRef ctx,float x,float y,float w,float h,float line,float dash,float gap,uint32_t c){
+void pal_dashed(CGContextRef ctx, float x, float y, float w, float h, float line, float dash, float gap,
+                uint32_t c) {
     CGContextSaveGState(ctx);
-    CGContextSetRGBStrokeColor(ctx,(c>>24)/255.,((c>>16)&255)/255.,((c>>8)&255)/255.,(c&255)/255.);
-    CGFloat pattern[]={dash,gap};CGContextSetLineDash(ctx,0,pattern,2);
-    CGContextStrokeRectWithWidth(ctx,CGRectMake(x,y,w,h),line);
+    CGContextSetRGBStrokeColor(ctx, (c >> 24) / 255., ((c >> 16) & 255) / 255., ((c >> 8) & 255) / 255.,
+                               (c & 255) / 255.);
+    CGFloat pattern[] = {dash, gap};
+    CGContextSetLineDash(ctx, 0, pattern, 2);
+    CGContextStrokeRectWithWidth(ctx, CGRectMake(x, y, w, h), line);
     CGContextRestoreGState(ctx);
 }
-@interface ShotView:NSView
+@interface ShotView : NSView
 @end
 @implementation ShotView
-- (BOOL)isFlipped{return YES;}
-- (BOOL)wantsUpdateLayer{return YES;}
-- (void)updateLayer{}
-- (BOOL)acceptsFirstResponder{return YES;}
-- (void)pointer:(NSEvent*)e kind:(int)kind{
-    NSPoint pos=[self convertPoint:e.locationInWindow fromView:nil];
-    rust_editor(kind,pos.x*shotScale,pos.y*shotScale,0);
+- (BOOL)isFlipped {
+    return YES;
 }
-- (void)mouseDown:(NSEvent*)e{[self pointer:e kind:e.clickCount>1?0:1];}
-- (void)mouseUp:(NSEvent*)e{[self pointer:e kind:3];}
-- (void)rightMouseDown:(NSEvent*)e{[self pointer:e kind:4];}
-- (void)mouseMoved:(NSEvent*)e{[self pointer:e kind:2];}
-- (void)mouseDragged:(NSEvent*)e{[self pointer:e kind:2];}
-- (void)scrollWheel:(NSEvent*)e{rust_editor(5,0,0,e.scrollingDeltaY>0?0x780000:0xff880000);}
-- (void)keyDown:(NSEvent*)e{
-    uint32_t key=e.keyCode<sizeof(codes)/sizeof(codes[0])?codes[e.keyCode]:0;
-    rust_editor(7,0,0,key);
-    if(key==8)rust_editor(6,0,0,8);
-    else if(!(pal_mods()&20)){
-        NSData *data=[e.characters dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
-        const uint32_t *chars=data.bytes;
-        for(size_t i=0;i<data.length/4;i++)if(chars[i]>=32&&!(chars[i]>=0xf700&&chars[i]<=0xf8ff))rust_editor(6,0,0,chars[i]);
+- (BOOL)wantsUpdateLayer {
+    return YES;
+}
+- (void)updateLayer {
+}
+- (BOOL)acceptsFirstResponder {
+    return YES;
+}
+- (void)pointer:(NSEvent *)e kind:(int)kind {
+    NSPoint pos = [self.window convertPointToScreen:e.locationInWindow];
+    rust_editor(kind, (pos.x - NSMinX(shotFrame)) * shotScale, (NSMaxY(shotFrame) - pos.y) * shotScale, 0);
+}
+- (void)mouseDown:(NSEvent *)e {
+    [self pointer:e kind:e.clickCount > 1 ? 0 : 1];
+}
+- (void)mouseUp:(NSEvent *)e {
+    [self pointer:e kind:3];
+}
+- (void)rightMouseDown:(NSEvent *)e {
+    [self pointer:e kind:4];
+}
+- (void)mouseMoved:(NSEvent *)e {
+    [self pointer:e kind:2];
+}
+- (void)mouseDragged:(NSEvent *)e {
+    [self pointer:e kind:2];
+}
+- (void)scrollWheel:(NSEvent *)e {
+    rust_editor(5, 0, 0, e.scrollingDeltaY > 0 ? 0x780000 : 0xff880000);
+}
+- (void)keyDown:(NSEvent *)e {
+    uint32_t key = e.keyCode < sizeof(codes) / sizeof(codes[0]) ? codes[e.keyCode] : 0;
+    rust_editor(7, 0, 0, key);
+    if (key == 8)
+        rust_editor(6, 0, 0, 8);
+    else if (!(pal_mods() & 20)) {
+        NSData *data = [e.characters dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
+        const uint32_t *chars = data.bytes;
+        for (size_t i = 0; i < data.length / 4; i++)
+            if (chars[i] >= 32 && !(chars[i] >= 0xf700 && chars[i] <= 0xf8ff))
+                rust_editor(6, 0, 0, chars[i]);
     }
 }
-- (void)pick:(NSColorPanel*)panel{
-    NSColor *c=[panel.color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
-    rust_editor(8,0,0,((uint32_t)round(c.redComponent*255)<<16)|((uint32_t)round(c.greenComponent*255)<<8)|(uint32_t)round(c.blueComponent*255));
+- (void)pick:(NSColorPanel *)panel {
+    NSColor *c = [panel.color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    rust_editor(8, 0, 0,
+                ((uint32_t)round(c.redComponent * 255) << 16) |
+                    ((uint32_t)round(c.greenComponent * 255) << 8) | (uint32_t)round(c.blueComponent * 255));
 }
 @end
-void pal_color(void){
-    NSColorPanel *p=NSColorPanel.sharedColorPanel;
-    [p setTarget:editor.contentView];[p setAction:@selector(pick:)];
-    p.level=editor.level+1;[p makeKeyAndOrderFront:nil];
+void pal_color(void) {
+    NSWindow *editor = editors.firstObject;
+    NSColorPanel *p = NSColorPanel.sharedColorPanel;
+    [p setTarget:editor.contentView];
+    [p setAction:@selector(pick:)];
+    p.level = editor.level + 1;
+    [p makeKeyAndOrderFront:nil];
 }
-void pal_editor(CGContextRef canvas){
-    if(!canvas){[editor orderOut:nil];return;}
-    if(!editor){
-        editor=[[PalWindow alloc] initWithContentRect:shotFrame styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
-        editor.releasedWhenClosed=NO;editor.acceptsMouseMovedEvents=YES;
-        editor.level=NSMainMenuWindowLevel+2;
-        editor.contentView=[ShotView new];editor.contentView.wantsLayer=YES;
-        [editor makeFirstResponder:editor.contentView];
+void pal_editor(CGContextRef canvas) {
+    if (!canvas) {
+        for (NSWindow *w in editors)
+            [w orderOut:nil];
+        return;
     }
-    display(editor,canvas);
-    if(!editor.visible){[NSApp activateIgnoringOtherApps:YES];[editor makeKeyAndOrderFront:nil];}
+    if (!editors) {
+        editors = [NSMutableArray new];
+        for (NSScreen *screen in shotScreens) {
+            NSWindow *w = [[PalWindow alloc] initWithContentRect:screen.frame
+                                                       styleMask:NSWindowStyleMaskBorderless
+                                                         backing:NSBackingStoreBuffered
+                                                           defer:NO];
+            w.releasedWhenClosed = NO;
+            w.acceptsMouseMovedEvents = YES;
+            w.level = NSMainMenuWindowLevel + 2;
+            w.contentView = [ShotView new];
+            w.contentView.wantsLayer = YES;
+            [w makeFirstResponder:w.contentView];
+            [editors addObject:w];
+        }
+    }
+    CGImageRef image = CGBitmapContextCreateImage(canvas);
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    NSWindow *focus = editors.firstObject;
+    for (NSWindow *w in editors) {
+        CGImageRef part = CGImageCreateWithImageInRect(image, shotRect(w.frame));
+        w.contentView.layer.contents = (__bridge id)part;
+        if (part)
+            CGImageRelease(part);
+        if (NSPointInRect(NSEvent.mouseLocation, w.frame))
+            focus = w;
+    }
+    [CATransaction commit];
+    CGImageRelease(image);
+    if (!focus.visible) {
+        [NSApp activateIgnoringOtherApps:YES];
+        for (NSWindow *w in editors)
+            [w orderFront:nil];
+        [focus makeKeyAndOrderFront:nil];
+    }
 }
-void pal_editor_close(void){
-    if(NSColorPanel.sharedColorPanelExists){[NSColorPanel.sharedColorPanel orderOut:nil];[NSColorPanel.sharedColorPanel setTarget:nil];}
-    [editor close];editor=nil;
+void pal_editor_close(void) {
+    if (NSColorPanel.sharedColorPanelExists) {
+        [NSColorPanel.sharedColorPanel orderOut:nil];
+        [NSColorPanel.sharedColorPanel setTarget:nil];
+    }
+    for (NSWindow *w in editors)
+        [w close];
+    editors = nil;
+    shotScreens = nil;
 }
-bool pal_png(const void *p,size_t n){
+bool pal_png(const void *p, size_t n) {
     [NSPasteboard.generalPasteboard clearContents];
-    return [NSPasteboard.generalPasteboard setData:[NSData dataWithBytes:p length:n] forType:NSPasteboardTypePNG];
+    return [NSPasteboard.generalPasteboard setData:[NSData dataWithBytes:p length:n]
+                                           forType:NSPasteboardTypePNG];
 }
 
 // Only the first complete frame is used. Screen pixels never leave process memory.
-@interface ShotOutput:NSObject<SCStreamOutput,SCStreamDelegate>
-@property(nonatomic,strong) SCStream *stream;
+@interface ShotOutput : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic, strong) NSMutableDictionary<NSValue *, SCStream *> *streams;
+@property(nonatomic, strong) NSMutableData *pixels;
+@property(nonatomic, strong) NSMutableData *rects;
+@property(nonatomic) int width, height;
 @end
 static ShotOutput *pendingShot;
 @implementation ShotOutput
-- (void)finish:(CVPixelBufferRef)image{
-    if(self!=pendingShot)return;
-    pendingShot=nil;
-    [self.stream stopCaptureWithCompletionHandler:nil];
-    self.stream=nil;
-    if(!image){rust_capture(NULL,0,0,1,0,0);return;}
-    int w=(int)CVPixelBufferGetWidth(image),h=(int)CVPixelBufferGetHeight(image);
-    if(CVPixelBufferLockBaseAddress(image,kCVPixelBufferLock_ReadOnly)){rust_capture(NULL,0,0,1,0,0);return;}
-    size_t stride=CVPixelBufferGetBytesPerRow(image);
-    const uint8_t *base=CVPixelBufferGetBaseAddress(image);
-    NSMutableData *copy=[NSMutableData dataWithLength:(size_t)w*h*4];
-    uint8_t *dest=copy.mutableBytes;
-    for(int y=0;y<h;y++)memcpy(dest+(size_t)y*w*4,base+y*stride,(size_t)w*4);
-    CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly);
-    NSPoint pointer=NSEvent.mouseLocation;
-    rust_capture(dest,w,h,shotScale,(pointer.x-NSMinX(shotFrame))*shotScale,(NSMaxY(shotFrame)-pointer.y)*shotScale);
+- (void)finish:(BOOL)success {
+    if (self != pendingShot)
+        return;
+    pendingShot = nil;
+    for (SCStream *s in self.streams.allValues)
+        [s stopCaptureWithCompletionHandler:nil];
+    [self.streams removeAllObjects];
+    NSPoint pointer = NSEvent.mouseLocation;
+    rust_capture(success ? self.pixels.bytes : NULL, self.width, self.height, shotScale,
+                 (pointer.x - NSMinX(shotFrame)) * shotScale, (NSMaxY(shotFrame) - pointer.y) * shotScale,
+                 self.rects.bytes, shotScreens.count);
+    self.pixels = nil;
+    if (!success)
+        shotScreens = nil;
 }
-- (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type{
-    CVPixelBufferRef image=CMSampleBufferGetImageBuffer(sample);
-    if(image&&CMSampleBufferIsValid(sample))[self finish:image];
+- (void)stream:(SCStream *)stream
+    didOutputSampleBuffer:(CMSampleBufferRef)sample
+                   ofType:(SCStreamOutputType)type {
+    if (self != pendingShot || !CMSampleBufferIsValid(sample))
+        return;
+    CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
+    if (!image)
+        return;
+    NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, NO);
+    NSNumber *status = attachments.firstObject[SCStreamFrameInfoStatus];
+    if (!status || status.integerValue != SCFrameStatusComplete)
+        return;
+    NSValue *key = [self.streams allKeysForObject:stream].firstObject;
+    if (!key)
+        return;
+    CGRect rect = key.rectValue;
+    size_t x = rect.origin.x, y = rect.origin.y, w = rect.size.width, h = rect.size.height;
+    if (x + w > self.width || y + h > self.height || CVPixelBufferGetWidth(image) != w ||
+        CVPixelBufferGetHeight(image) != h ||
+        CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_32BGRA ||
+        CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly)) {
+        [self finish:NO];
+        return;
+    }
+    size_t stride = CVPixelBufferGetBytesPerRow(image);
+    const uint8_t *base = CVPixelBufferGetBaseAddress(image);
+    uint8_t *dest = self.pixels.mutableBytes;
+    for (size_t row = 0; row < h; row++)
+        memcpy(dest + ((row + y) * self.width + x) * 4, base + row * stride, w * 4);
+    CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+    [self.streams removeObjectForKey:key];
+    [stream stopCaptureWithCompletionHandler:nil];
+    if (!self.streams.count)
+        [self finish:YES];
 }
-- (void)stream:(SCStream*)stream didStopWithError:(NSError*)error{dispatch_async(dispatch_get_main_queue(),^{[self finish:NULL];});}
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if ([self.streams.allValues containsObject:stream])
+          [self finish:NO];
+    });
+}
 @end
-void pal_capture(void){
-    NSScreen *screen=NSScreen.mainScreen;
-    for(NSScreen *s in NSScreen.screens)if(NSPointInRect(NSEvent.mouseLocation,s.frame)){screen=s;break;}
-    shotFrame=screen.frame;shotScale=screen.backingScaleFactor;
-    CGDirectDisplayID displayID=[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
-    ShotOutput *out=[ShotOutput new];pendingShot=out;
-    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content,NSError *error){
-        dispatch_async(dispatch_get_main_queue(),^{
-            if(out!=pendingShot)return;
-            SCDisplay *display=nil;
-            for(SCDisplay *d in content.displays)if(d.displayID==displayID){display=d;break;}
-            if(!display){[out finish:NULL];return;}
-            NSMutableArray *excluded=[NSMutableArray new];
-            for(SCRunningApplication *app in content.applications)if(app.processID==getpid())[excluded addObject:app];
-            SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]];
-            SCStreamConfiguration *config=[SCStreamConfiguration new];
-            config.width=NSWidth(shotFrame)*shotScale;config.height=NSHeight(shotFrame)*shotScale;
-            config.showsCursor=NO;config.pixelFormat=kCVPixelFormatType_32BGRA;
-            out.stream=[[SCStream alloc] initWithFilter:filter configuration:config delegate:out];
-            if(![out.stream addStreamOutput:out type:SCStreamOutputTypeScreen sampleHandlerQueue:dispatch_get_main_queue() error:NULL]){
-                [out finish:NULL];return;
-            }
-            [out.stream startCaptureWithCompletionHandler:^(NSError *err){
-                if(err)dispatch_async(dispatch_get_main_queue(),^{[out finish:NULL];});
-            }];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),^{[out finish:NULL];});
-        });
-    }];
+void pal_capture(void) {
+    shotScreens = NSScreen.screens;
+    shotFrame = shotScreens.firstObject.frame;
+    shotScale = 1;
+    for (NSScreen *s in shotScreens) {
+        shotFrame = NSUnionRect(shotFrame, s.frame);
+        shotScale = MAX(shotScale, s.backingScaleFactor);
+    }
+    ShotOutput *out = [ShotOutput new];
+    pendingShot = out;
+    out.streams = [NSMutableDictionary new];
+    out.rects = [NSMutableData new];
+    // Bound the canvas and its compositing buffers for sparse monitor layouts.
+    if (NSWidth(shotFrame) * NSHeight(shotFrame) * shotScale * shotScale > 48000000)
+        shotScale = 1;
+    out.width = NSWidth(shotFrame) * shotScale;
+    out.height = NSHeight(shotFrame) * shotScale;
+    if (!shotScreens.count || (int64_t)out.width * out.height > 48000000) {
+        [out finish:NO];
+        return;
+    }
+    [SCShareableContent
+        getShareableContentExcludingDesktopWindows:NO
+                               onScreenWindowsOnly:YES
+                                 completionHandler:^(SCShareableContent *content, NSError *error) {
+                                   dispatch_async(dispatch_get_main_queue(), ^{
+                                     if (out != pendingShot)
+                                         return;
+                                     if (!content) {
+                                         [out finish:NO];
+                                         return;
+                                     }
+                                     out.pixels =
+                                         [NSMutableData dataWithLength:(size_t)out.width * out.height * 4];
+                                     NSMutableArray *excluded = [NSMutableArray new];
+                                     for (SCRunningApplication *app in content.applications)
+                                         if (app.processID == getpid())
+                                             [excluded addObject:app];
+                                     for (NSScreen *screen in shotScreens) {
+                                         CGDirectDisplayID displayID =
+                                             [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+                                         SCDisplay *display = nil;
+                                         for (SCDisplay *d in content.displays)
+                                             if (d.displayID == displayID) {
+                                                 display = d;
+                                                 break;
+                                             }
+                                         if (!display) {
+                                             [out finish:NO];
+                                             return;
+                                         }
+                                         CGRect rect = shotRect(screen.frame);
+                                         int r[] = {rect.origin.x, rect.origin.y, rect.size.width,
+                                                    rect.size.height};
+                                         [out.rects appendBytes:r length:sizeof(r)];
+                                         NSValue *key = [NSValue valueWithRect:rect];
+                                         if (out.streams[key])
+                                             continue;
+                                         SCContentFilter *filter =
+                                             [[SCContentFilter alloc] initWithDisplay:display
+                                                                excludingApplications:excluded
+                                                                     exceptingWindows:@[]];
+                                         SCStreamConfiguration *config = [SCStreamConfiguration new];
+                                         config.width = r[2];
+                                         config.height = r[3];
+                                         config.showsCursor = NO;
+                                         config.pixelFormat = kCVPixelFormatType_32BGRA;
+                                         SCStream *stream = [[SCStream alloc] initWithFilter:filter
+                                                                               configuration:config
+                                                                                    delegate:out];
+                                         out.streams[key] = stream;
+                                         if (![stream addStreamOutput:out
+                                                                 type:SCStreamOutputTypeScreen
+                                                   sampleHandlerQueue:dispatch_get_main_queue()
+                                                                error:NULL]) {
+                                             [out finish:NO];
+                                             return;
+                                         }
+                                         [stream startCaptureWithCompletionHandler:^(NSError *err) {
+                                           if (err)
+                                               dispatch_async(dispatch_get_main_queue(), ^{
+                                                 [out finish:NO];
+                                               });
+                                         }];
+                                     }
+                                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC),
+                                                    dispatch_get_main_queue(), ^{
+                                                      [out finish:NO];
+                                                    });
+                                   });
+                                 }];
 }
-
-
 #import <os/lock.h>
-static os_unfair_lock audioLock=OS_UNFAIR_LOCK_INIT;
+static os_unfair_lock audioLock = OS_UNFAIR_LOCK_INIT;
 static float samples[4096];
 static size_t available;
-size_t pal_audio_read(float *dest,size_t cap){
+size_t pal_audio_read(float *dest, size_t cap) {
     os_unfair_lock_lock(&audioLock);
-    size_t n=MIN(cap,available);
-    memcpy(dest,samples,n*sizeof(float));
-    memset(samples,0,available*sizeof(float));
-    available=0;
+    size_t n = MIN(cap, available);
+    memcpy(dest, samples, n * sizeof(float));
+    memset(samples, 0, available * sizeof(float));
+    available = 0;
     os_unfair_lock_unlock(&audioLock);
     return n;
 }
-@interface BeatOutput:NSObject<SCStreamOutput,SCStreamDelegate>
-@property(nonatomic,strong) SCStream *stream;
+@interface BeatOutput : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic, strong) SCStream *stream;
 @end
 static BeatOutput *beatOutput;
 @implementation BeatOutput
-- (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type{
-    if(type!=SCStreamOutputTypeAudio||!CMSampleBufferIsValid(sample))return;
-    const AudioStreamBasicDescription *format=CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sample));
-    if(!format||!(format->mFormatFlags&kAudioFormatFlagIsFloat)||format->mBitsPerChannel!=32)return;
-    CMBlockBufferRef block=NULL;
-    struct {AudioBufferList list;AudioBuffer second;} buffers;
-    if(CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample,NULL,&buffers.list,sizeof(buffers),NULL,NULL,0,&block))return;
-    AudioBufferList *audio=&buffers.list;
-    size_t count=CMSampleBufferGetNumSamples(sample);
+- (void)stream:(SCStream *)stream
+    didOutputSampleBuffer:(CMSampleBufferRef)sample
+                   ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeAudio || !CMSampleBufferIsValid(sample))
+        return;
+    const AudioStreamBasicDescription *format =
+        CMAudioFormatDescriptionGetStreamBasicDescription(CMSampleBufferGetFormatDescription(sample));
+    if (!format || !(format->mFormatFlags & kAudioFormatFlagIsFloat) || format->mBitsPerChannel != 32)
+        return;
+    CMBlockBufferRef block = NULL;
+    struct {
+        AudioBufferList list;
+        AudioBuffer second;
+    } buffers;
+    if (CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sample, NULL, &buffers.list, sizeof(buffers),
+                                                                NULL, NULL, 0, &block))
+        return;
+    AudioBufferList *audio = &buffers.list;
+    size_t count = CMSampleBufferGetNumSamples(sample);
     os_unfair_lock_lock(&audioLock);
-    for(size_t i=0;i<count && available<4096;i++){
-        float sum=0;uint32_t channels=0;
-        for(uint32_t k=0;k<audio->mNumberBuffers;k++){
-            AudioBuffer b=audio->mBuffers[k];
-            if(!b.mData || (i+1)*b.mNumberChannels*sizeof(float)>b.mDataByteSize)continue;
-            for(uint32_t j=0;j<b.mNumberChannels;j++){
-                sum+=((const float*)b.mData)[i*b.mNumberChannels+j];channels++;
+    for (size_t i = 0; i < count && available < 4096; i++) {
+        float sum = 0;
+        uint32_t channels = 0;
+        for (uint32_t k = 0; k < audio->mNumberBuffers; k++) {
+            AudioBuffer b = audio->mBuffers[k];
+            if (!b.mData || (i + 1) * b.mNumberChannels * sizeof(float) > b.mDataByteSize)
+                continue;
+            for (uint32_t j = 0; j < b.mNumberChannels; j++) {
+                sum += ((const float *)b.mData)[i * b.mNumberChannels + j];
+                channels++;
             }
         }
-        if(channels)samples[available++]=sum/channels;
+        if (channels)
+            samples[available++] = sum / channels;
     }
     os_unfair_lock_unlock(&audioLock);
     CFRelease(block);
 }
 @end
-void pal_audio_start(bool on){
-    dispatch_async(dispatch_get_main_queue(),^{
-        [beatOutput.stream stopCaptureWithCompletionHandler:nil];
-        beatOutput.stream=nil;beatOutput=nil;
-        if(!on)return;
-        BeatOutput *out=[BeatOutput new];beatOutput=out;
-        [SCShareableContent getShareableContentExcludingDesktopWindows:YES onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content,NSError *error){
-            dispatch_async(dispatch_get_main_queue(),^{
-                if(beatOutput!=out||!content.displays.count)return;
-                SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:content.displays.firstObject excludingWindows:@[]];
-                SCStreamConfiguration *config=[SCStreamConfiguration new];
-                config.capturesAudio=YES;config.excludesCurrentProcessAudio=YES;
-                config.sampleRate=48000;config.channelCount=2;
-                config.width=2;config.height=2;config.minimumFrameInterval=CMTimeMake(1,1);
-                out.stream=[[SCStream alloc] initWithFilter:filter configuration:config delegate:out];
-                // No video output is registered for the beat monitor.
-                if([out.stream addStreamOutput:out type:SCStreamOutputTypeAudio sampleHandlerQueue:dispatch_queue_create("com.vaban.pixelpal.beat",NULL) error:NULL]){
-                    [out.stream startCaptureWithCompletionHandler:nil];
-                }
-            });
-        }];
+void pal_audio_start(bool on) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      [beatOutput.stream stopCaptureWithCompletionHandler:nil];
+      beatOutput.stream = nil;
+      beatOutput = nil;
+      if (!on)
+          return;
+      BeatOutput *out = [BeatOutput new];
+      beatOutput = out;
+      [SCShareableContent
+          getShareableContentExcludingDesktopWindows:YES
+                                 onScreenWindowsOnly:YES
+                                   completionHandler:^(SCShareableContent *content, NSError *error) {
+                                     dispatch_async(dispatch_get_main_queue(), ^{
+                                       if (beatOutput != out || !content.displays.count)
+                                           return;
+                                       SCContentFilter *filter = [[SCContentFilter alloc]
+                                            initWithDisplay:content.displays.firstObject
+                                           excludingWindows:@[]];
+                                       SCStreamConfiguration *config = [SCStreamConfiguration new];
+                                       config.capturesAudio = YES;
+                                       config.excludesCurrentProcessAudio = YES;
+                                       config.sampleRate = 48000;
+                                       config.channelCount = 2;
+                                       config.width = 2;
+                                       config.height = 2;
+                                       config.minimumFrameInterval = CMTimeMake(1, 1);
+                                       out.stream = [[SCStream alloc] initWithFilter:filter
+                                                                       configuration:config
+                                                                            delegate:out];
+                                       // No video output is registered for the beat monitor.
+                                       if ([out.stream addStreamOutput:out
+                                                                  type:SCStreamOutputTypeAudio
+                                                    sampleHandlerQueue:dispatch_queue_create(
+                                                                           "com.vaban.pixelpal.beat", NULL)
+                                                                 error:NULL]) {
+                                           [out.stream startCaptureWithCompletionHandler:nil];
+                                       }
+                                     });
+                                   }];
     });
 }
 
-
 #import <ApplicationServices/ApplicationServices.h>
 #import <ImageIO/ImageIO.h>
-static id axValue(AXUIElementRef element,CFStringRef key){
-    CFTypeRef value=NULL;
-    if(AXUIElementCopyAttributeValue(element,key,&value)!=kAXErrorSuccess)return nil;
+static id axValue(AXUIElementRef element, CFStringRef key) {
+    CFTypeRef value = NULL;
+    if (AXUIElementCopyAttributeValue(element, key, &value) != kAXErrorSuccess)
+        return nil;
     return CFBridgingRelease(value);
 }
-static void bannerText(AXUIElementRef element,NSMutableArray *lines,int depth,int *budget){
-    if(depth>9||--*budget<0)return;
-    if([axValue(element,kAXRoleAttribute) isEqual:@"AXStaticText"]){
-        id value=axValue(element,kAXValueAttribute);
-        if([value isKindOfClass:NSString.class] && [value length] && ![lines containsObject:value])[lines addObject:value];
+static void bannerText(AXUIElementRef element, NSMutableArray *lines, int depth, int *budget) {
+    if (depth > 9 || --*budget < 0)
+        return;
+    if ([axValue(element, kAXRoleAttribute) isEqual:@"AXStaticText"]) {
+        id value = axValue(element, kAXValueAttribute);
+        if ([value isKindOfClass:NSString.class] && [value length] && ![lines containsObject:value])
+            [lines addObject:value];
         return;
     }
-    for(id child in axValue(element,kAXChildrenAttribute)){
-        bannerText((__bridge AXUIElementRef)child,lines,depth+1,budget);
+    for (id child in axValue(element, kAXChildrenAttribute)) {
+        bannerText((__bridge AXUIElementRef)child, lines, depth + 1, budget);
     }
 }
 // Only inspect compact on-screen Notification Center banners. Never open history.
-char *pal_banners(void){
+char *pal_banners(void) {
     @autoreleasepool {
-        if(!AXIsProcessTrusted())return NULL;
-        NSRunningApplication *center=[NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.notificationcenterui"].firstObject;
-        if(!center)return NULL;
-        AXUIElementRef app=AXUIElementCreateApplication(center.processIdentifier);
-        AXUIElementSetMessagingTimeout(app,0.2);
-        NSArray *windows=axValue(app,kAXWindowsAttribute);
+        if (!AXIsProcessTrusted())
+            return NULL;
+        NSRunningApplication *center =
+            [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.notificationcenterui"]
+                .firstObject;
+        if (!center)
+            return NULL;
+        AXUIElementRef app = AXUIElementCreateApplication(center.processIdentifier);
+        AXUIElementSetMessagingTimeout(app, 0.2);
+        NSArray *windows = axValue(app, kAXWindowsAttribute);
         CFRelease(app);
-        NSMutableArray *items=[NSMutableArray new];
-        for(id value in windows){
-            AXUIElementRef win=(__bridge AXUIElementRef)value;
-            id size=axValue(win,kAXSizeAttribute);
+        NSMutableArray *items = [NSMutableArray new];
+        for (id value in windows) {
+            AXUIElementRef win = (__bridge AXUIElementRef)value;
+            id size = axValue(win, kAXSizeAttribute);
             CGSize bounds;
-            if(!size||CFGetTypeID((__bridge CFTypeRef)size)!=AXValueGetTypeID()||
-                !AXValueGetValue((__bridge AXValueRef)size,kAXValueCGSizeType,&bounds))continue;
-            if(bounds.width<180||bounds.width>620||bounds.height>240||bounds.height<30)continue;
-            NSMutableArray *lines=[NSMutableArray new];int budget=64;
-            bannerText(win,lines,0,&budget);
-            if(lines.count>1)[items addObject:lines];
+            if (!size || CFGetTypeID((__bridge CFTypeRef)size) != AXValueGetTypeID() ||
+                !AXValueGetValue((__bridge AXValueRef)size, kAXValueCGSizeType, &bounds))
+                continue;
+            if (bounds.width < 180 || bounds.width > 620 || bounds.height > 240 || bounds.height < 30)
+                continue;
+            NSMutableArray *lines = [NSMutableArray new];
+            int budget = 64;
+            bannerText(win, lines, 0, &budget);
+            if (lines.count > 1)
+                [items addObject:lines];
         }
-        NSData *data=[NSJSONSerialization dataWithJSONObject:items options:0 error:NULL];
-        return data?strndup(data.bytes,data.length):NULL;
+        NSData *data = [NSJSONSerialization dataWithJSONObject:items options:0 error:NULL];
+        return data ? strndup(data.bytes, data.length) : NULL;
     }
 }
-bool pal_clip_image(uint32_t *dimensions){
+bool pal_clip_image(uint32_t *dimensions) {
     @autoreleasepool {
-        NSPasteboard *pb=NSPasteboard.generalPasteboard;
-        NSString *type=[pb availableTypeFromArray:@[NSPasteboardTypePNG,NSPasteboardTypeTIFF]];
-        if(!type)return false;
-        NSData *data=[pb dataForType:type];
-        if(!data)return false;
-        CGImageSourceRef src=CGImageSourceCreateWithData((__bridge CFDataRef)data,NULL);
-        if(!src)return false;
-        NSDictionary *props=CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src,0,NULL));
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        NSString *type = [pb availableTypeFromArray:@[ NSPasteboardTypePNG, NSPasteboardTypeTIFF ]];
+        if (!type)
+            return false;
+        NSData *data = [pb dataForType:type];
+        if (!data)
+            return false;
+        CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+        if (!src)
+            return false;
+        NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
         CFRelease(src);
-        dimensions[0]=[props[(__bridge NSString*)kCGImagePropertyPixelWidth] unsignedIntValue];
-        dimensions[1]=[props[(__bridge NSString*)kCGImagePropertyPixelHeight] unsignedIntValue];
-        return dimensions[0]&&dimensions[1];
+        dimensions[0] = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntValue];
+        dimensions[1] = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntValue];
+        return dimensions[0] && dimensions[1];
     }
 }
-

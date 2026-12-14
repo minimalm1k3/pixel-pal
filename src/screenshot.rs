@@ -293,23 +293,6 @@ pub fn bind_shortcut(hwnd: HWND, id: i32, combo: &str) -> bool {
     })
 }
 
-pub fn register_startup(hwnd: HWND, s: &mut crate::storage::AppSettings) -> bool {
-    bind_shortcut(hwnd, HOTKEY_ID_REGION, &s.screenshot_hotkey);
-    bind_shortcut(hwnd, HOTKEY_ID_FULL, &s.screenshot_full_hotkey);
-    bind_shortcut(hwnd, FINDER, &s.finder.hotkey);
-    if !bind_shortcut(hwnd, REMINDER, &s.reminder_hotkey)
-        && parse_hotkey(&s.reminder_hotkey) == parse_hotkey("Alt+Shift+R")
-    {
-        for alternative in REMINDER_ALTERNATIVES {
-            if bind_shortcut(hwnd, REMINDER, alternative) {
-                s.reminder_hotkey = alternative.into();
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

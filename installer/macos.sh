@@ -54,8 +54,20 @@ if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
     mkdir -p "$HOME/Library/Application Support/com.vaban.pixel-pal"
     echo '{"remoteDisplayEnabled":false,"autoCheckUpdates":false,"audioReactive":false,"notificationsEnabled":false,"hideInFullscreen":false}' > "$HOME/Library/Application Support/com.vaban.pixel-pal/settings.json"
     python3 -c 'import subprocess,sys; subprocess.run([sys.argv[1],"--smoke-test"],check=True,timeout=45)' "$app/Contents/MacOS/pixel-pal")
+    if [[ $(uname -m) == arm64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
+        echo "Running Intel slice under Rosetta"
+        HOME="$stage/test-home" python3 -c 'import subprocess,sys; subprocess.run(["arch","-x86_64",sys.argv[1],"--smoke-test"],check=True,timeout=60)' "$app/Contents/MacOS/pixel-pal"
+    fi
     rm -rf "$stage/test-home"
 fi
 ln -s /Applications "$stage/Applications"
 hdiutil create -ov -format UDZO -volname "Pixel Pal" -srcfolder "$stage" target/Pixel-Pal.dmg
 hdiutil verify target/Pixel-Pal.dmg
+# Verify the copy inside the finished image, including its resource seal.
+mountpoint="$stage/mounted"
+mkdir -p "$mountpoint"
+hdiutil attach -nobrowse -readonly -mountpoint "$mountpoint" target/Pixel-Pal.dmg
+trap 'hdiutil detach "$mountpoint" && rm -rf "$stage"' EXIT
+codesign --verify --strict --verbose "$mountpoint/Pixel Pal.app"
+test "$(readlink "$mountpoint/Applications")" = /Applications
+shasum -a 256 target/Pixel-Pal.dmg
