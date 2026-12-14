@@ -1,4 +1,4 @@
-//! Crisp 2x2-chunky retro pixel-art sprites for all 41 new multi-tier & secret accessories.
+//! Crisp 2x2-chunky retro pixel-art sprites for all 38 new multi-tier & secret accessories.
 //! Every logical pixel becomes a 2x2 block on the 180x158 virtual stage, guaranteeing bold 2px
 //! outlines and clean readability at desktop sizes.
 
@@ -303,33 +303,12 @@ pub static ACCESSORY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> = LazyL
     );
 
     // ========================================================================
-    // NECK SLOT (9 new sprites)
-    // Anchor at top-center (`[w/2, 2]`) so it hangs cleanly right under mouth.
+    // HAND SLOT (20 new sprites)
+    // Designed for right side (flipped horizontally automatically on left side).
+    // Anchor near middle-left where the pet holds it.
     // ========================================================================
 
-    // 9. Bow Tie (Veteran Silver)
-    m.insert(
-        "accBowTie",
-        make_2x_sprite(
-            &[
-                ("k", "accInk"),
-                ("r", "accRed"),
-                ("h", "accRedHi"),
-                ("d", "accRedDk"),
-            ],
-            [7, 3],
-            &[
-                ".kkkk....kkkk.",
-                "khhrrkkkkrrddk",
-                "krrddkhhkddrrk",
-                "krrddkddkddrrk",
-                "kddddkkkkddddk",
-                ".kkkk....kkkk.",
-            ],
-        ),
-    );
-
-    // 10. Prayer Beads (Zen Breaks Silver)
+    // 9. Prayer Beads (Zen Breaks Silver) — handheld wooden rosary loop with gold tassel
     m.insert(
         "accPrayerBeads",
         make_2x_sprite(
@@ -339,45 +318,26 @@ pub static ACCESSORY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> = LazyL
                 ("h", "accBrownHi"),
                 ("d", "accBrownDk"),
                 ("g", "accGold"),
+                ("r", "accRed"),
             ],
-            [9, 2],
+            [2, 4],
             &[
-                "kk..............kk",
-                "khkk..........kkhk",
-                ".kbbkk......kkbbk.",
-                "..kkbbkk..kkbbkk..",
-                "....kkbbggbbkk....",
-                "......kkggkk......",
-                "........kk........",
+                "..kkkk..",
+                ".khhbbk.",
+                "khk..kbk",
+                "kdk..kdk",
+                "khk..kbk",
+                "kdk..kdk",
+                ".kbbddk.",
+                "..kggk..",
+                "..krrk..",
+                ".krrrrk.",
+                "..kkkk..",
             ],
         ),
     );
 
-    // 11. Gold Chain (Meloman Silver)
-    m.insert(
-        "accGoldChain",
-        make_2x_sprite(
-            &[
-                ("k", "accInk"),
-                ("g", "accGold"),
-                ("h", "accGoldHi"),
-                ("d", "accGoldDk"),
-            ],
-            [9, 2],
-            &[
-                "kk..............kk",
-                "khk............khk",
-                ".kgkk........kkgk.",
-                "..kdgkk....kkgdk..",
-                "...kkhggkkggdkk...",
-                ".....khhggddk.....",
-                "......kkggkk......",
-                "........kk........",
-            ],
-        ),
-    );
-
-    // 12. Whistle (Overseer Silver)
+    // 10. Whistle (Overseer Silver) — handheld referee whistle with compact blue wrist loop
     m.insert(
         "accWhistle",
         make_2x_sprite(
@@ -388,21 +348,20 @@ pub static ACCESSORY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> = LazyL
                 ("g", "accGray"),
                 ("b", "accBlue"),
             ],
-            [6, 1],
+            [3, 5],
             &[
-                "kk........kk",
-                ".kbk....kbk.",
-                "..kbk..kbk..",
-                "...kkkkkk...",
-                "..kwwsssggk.",
-                ".kwwssssssgk",
-                ".kgggkkkkkk.",
-                "..kkk.......",
+                "....kkkkkk..",
+                "..kkwwsssggk",
+                ".kbkwwssssgk",
+                "kb.kssggggkk",
+                "kb.kkssssk..",
+                ".kbbkggggk..",
+                "..kk.kkkk...",
             ],
         ),
     );
 
-    // 13. Gold Keycap Necklace (Typist Gold)
+    // 11. Golden Keycap (Typist Gold) — gleaming sculpted mechanical keycap held in hand
     m.insert(
         "accGoldKeyNecklace",
         make_2x_sprite(
@@ -411,46 +370,24 @@ pub static ACCESSORY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> = LazyL
                 ("g", "accGold"),
                 ("h", "accGoldHi"),
                 ("d", "accGoldDk"),
-            ],
-            [7, 1],
-            &[
-                "kk..........kk",
-                ".kgk......kgk.",
-                "..kgkkkkkkgk..",
-                "...khhhhhhk...",
-                "...khhgghhk...",
-                "...kggggggk...",
-                "...kddddddk...",
-                "....kkkkkk....",
-            ],
-        ),
-    );
-
-    // 14. Aviator Scarf (Astronaut Silver) — cream/white scarf with fluttering tail
-    m.insert(
-        "accAviatorScarf",
-        make_2x_sprite(
-            &[
-                ("k", "accInk"),
                 ("w", "accWhite"),
-                ("c", "accCream"),
-                ("s", "accSilver"),
-                ("r", "accRed"),
             ],
-            [9, 2],
+            [3, 6],
             &[
-                ".kkkkkkkkkkkkkkkk..",
-                "kwwwwwwwwwwwwwsssk.",
-                "kcccrrrrccccccsssk.",
-                ".kkkkkkkkkkkcwccsk.",
-                "...........kccwwssk",
-                "............kcrccsk",
-                ".............kkkkk.",
+                "..kkkkkk..",
+                ".khhhhhhk.",
+                "khwwhhhhgk",
+                "khwggggggk",
+                "khggddgggk",
+                "khggggggdk",
+                "kggggggddk",
+                "kddddddddk",
+                ".kkkkkkkk.",
             ],
         ),
     );
 
-    // 15. Press Badge (Reporter Gold)
+    // 12. Press Badge (Reporter Gold) — crisp handheld PRESS pass card with top clip
     m.insert(
         "accPressBadge",
         make_2x_sprite(
@@ -461,22 +398,25 @@ pub static ACCESSORY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> = LazyL
                 ("c", "accCyan"),
                 ("r", "accRed"),
                 ("g", "accGray"),
+                ("s", "accSilver"),
             ],
-            [6, 1],
+            [2, 6],
             &[
-                "kk........kk",
-                ".kbk....kbk.",
-                "..kkkkkkkk..",
-                "..kbbbbbbk..",
-                "..kwwrrwwk..",
-                "..kwcwwggk..",
-                "..kwwwwwwk..",
-                "..kkkkkkkk..",
+                "...kkkk...",
+                "..kssssk..",
+                ".kkkkkkkk.",
+                "kbbbbbbbbk",
+                "krrrrrrrrk",
+                "kwwccwwggk",
+                "kwwccwwggk",
+                "kwwwwggggk",
+                "kwwwwwwwwk",
+                ".kkkkkkkk.",
             ],
         ),
     );
 
-    // 16. Lifebuoy (Secret: Seasick) — red & white rescue ring
+    // 13. Lifebuoy (Secret: Seasick) — bold red & white rescue ring held at the side
     m.insert(
         "accLifebuoy",
         make_2x_sprite(
@@ -487,20 +427,24 @@ pub static ACCESSORY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> = LazyL
                 ("w", "accWhite"),
                 ("s", "accSilver"),
             ],
-            [9, 3],
+            [3, 6],
             &[
-                "...kkkkkkkkkkkk...",
-                ".kkwwwrrrrrrwwwkk.",
-                "krrwwkkkkkkkkwwrrk",
-                "krrwk........kwrrk",
-                "ksswwkkkkkkkkwwssk",
-                ".kksssrrrrrrssskk.",
-                "...kkkkkkkkkkkk...",
+                "...kkkkkk...",
+                ".kkhhrrwwkk.",
+                ".khhrrrrwwk.",
+                "kwwkkkkkkrrk",
+                "kwwk....krrk",
+                "krrk....kwwk",
+                "krrk....kssk",
+                "krrkkkkkkssk",
+                ".kssrrrrssk.",
+                ".kkssrrsskk.",
+                "...kkkkkk...",
             ],
         ),
     );
 
-    // 17. Measuring Tape (Secret: Couturier) — yellow tailor tape with black tick marks
+    // 14. Measuring Tape (Secret: Couturier) — coiled yellow tailor tape with unrolled ribbon
     m.insert(
         "accTapeMeasure",
         make_2x_sprite(
@@ -510,26 +454,22 @@ pub static ACCESSORY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> = LazyL
                 ("h", "accYellowHi"),
                 ("d", "accYellowDk"),
             ],
-            [8, 1],
+            [3, 5],
             &[
-                "..kk........kk..",
-                ".kyyk......kyyk.",
-                ".kykdk....kykdk.",
-                ".kyyyk....kyyyk.",
-                ".kykdkkkkkkykdk.",
-                ".kyyyk....kyyyk.",
-                ".kykdk....kykdk.",
-                ".kdddk....kdddk.",
-                "..kkk......kkk..",
+                "..kkkkkk...",
+                ".khhhyyyk..",
+                "khykkykyyk.",
+                "kyk..kydyk.",
+                "kydkkykyyk.",
+                ".kyyyyyyyk.",
+                "..kkkkkykdk",
+                "......kyyyk",
+                "......kykdk",
+                "......kdddk",
+                ".......kkk.",
             ],
         ),
     );
-
-    // ========================================================================
-    // HAND SLOT (14 new sprites)
-    // Designed for right side (flipped horizontally automatically on left side).
-    // Anchor near middle-left where the pet holds it.
-    // ========================================================================
 
     // 18. Gentleman's Cane (Veteran Gold)
     m.insert(

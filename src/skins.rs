@@ -431,11 +431,11 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
     if let Some(attach_val) = obj.get("attach") {
         if !attach_val.is_null() {
             match attach_val.as_object() {
-                None => errors.push("Поле \"attach\" должно быть объектом { head, neck, hand, back }.".to_string()),
+                None => errors.push("Поле \"attach\" должно быть объектом { head, hand, back }.".to_string()),
                 Some(aobj) => {
                     for (k, v) in aobj {
                         if !matches!(k.as_str(), "head" | "neck" | "hand" | "back") {
-                            warnings.push(format!("Поле \"attach.{k}\" неизвестно (поддерживаются head, neck, hand, back)."));
+                            warnings.push(format!("Поле \"attach.{k}\" неизвестно (поддерживаются head, hand, back)."));
                             continue;
                         }
                         if v.is_null() {
@@ -511,7 +511,7 @@ Read my message and any attached images, then return ONE valid JSON file that dr
   - frames without a pupil ("shut", "happy", "heart", "star", "glitch"): { "pupil": null }.
 - Mouth: "mouth" sprite with frames: "neutral" (required), "happy", "grin", "frown", "flat", "small", "o", "talkA", "talkB".
 - Optional "attach" object to fine-tune accessory slot anchors (relative to head center `(0, 0)`, coordinates in `[-90, 90]`):
-  `"attach": { "head": [0, -36], "neck": [0, 24], "hand": [52, 22], "back": [0, 4] }` (any field may be omitted; Pixel Pal computes defaults from the silhouette automatically).
+  `"attach": { "head": [0, -36], "hand": [52, 22], "back": [0, 4] }` (any field may be omitted; Pixel Pal computes defaults from the silhouette automatically).
 - If you draw "headphones", also add top-level "headphones": "headphones", otherwise they are never shown.
 - Name the main body color "body" and its highlight "hi" in "colors": Pixel Pal tints the paws on the keyboard and other props with them.
 - Palette "colors": up to 14 colors in "#RRGGBB". Every character except "." in any sprite MUST exist in that sprite's "keys" and map to "colors".

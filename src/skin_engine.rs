@@ -81,7 +81,6 @@ pub enum IdleSceneKind {
 pub struct EquippedSlots {
     pub head: Option<String>,
     pub eyes: Option<String>,
-    pub neck: Option<String>,
     pub hand: Option<String>,
     pub back: Option<String>,
     pub aura: Option<String>,
@@ -97,7 +96,6 @@ impl EquippedSlots {
         Self {
             head: get(EquipSlot::Head),
             eyes: get(EquipSlot::Eyes),
-            neck: get(EquipSlot::Neck),
             hand: get(EquipSlot::Hand),
             back: get(EquipSlot::Back),
             aura: get(EquipSlot::Aura),
@@ -110,7 +108,6 @@ impl EquippedSlots {
             match it.slot {
                 EquipSlot::Head => s.head = Some(item_id.to_string()),
                 EquipSlot::Eyes => s.eyes = Some(item_id.to_string()),
-                EquipSlot::Neck => s.neck = Some(item_id.to_string()),
                 EquipSlot::Hand => s.hand = Some(item_id.to_string()),
                 EquipSlot::Back => s.back = Some(item_id.to_string()),
                 EquipSlot::Aura => s.aura = Some(item_id.to_string()),
@@ -268,7 +265,6 @@ pub struct CompiledSkin {
     pub rel_top: i32,
     pub rel_bottom: i32,
     pub attach_head: [i32; 2],
-    pub attach_neck: [i32; 2],
     pub attach_hand_right: [i32; 2],
     pub attach_hand_left: [i32; 2],
     pub attach_back: [i32; 2],
@@ -550,23 +546,6 @@ impl CompiledSkin {
             .and_then(|a| a.head)
             .unwrap_or([0, rel_top]);
 
-        // Neck attachment: center, just below bottom edge of neutral mouth
-        let mouth_bot_rel = sprites
-            .get(&mouth_name)
-            .map(|m| {
-                let b = m
-                    .frames
-                    .get("neutral")
-                    .map(compute_bounds)
-                    .unwrap_or(m.bounds);
-                mouth_offset[1] + (b.max_y - m.anchor[1])
-            })
-            .unwrap_or(mouth_offset[1] + 4);
-        let default_neck_y = (mouth_bot_rel + 3).clamp(rel_top + 12, (rel_bottom - 3).max(rel_top + 12));
-        let attach_neck = custom_attach
-            .and_then(|a| a.neck)
-            .unwrap_or([mouth_offset[0], default_neck_y]);
-
         // Hand attachment: side edge of silhouette in lower third
         let default_hand_y = rel_top + ((rel_bottom - rel_top) * 72 / 100);
         let (computed_l_edge, computed_r_edge) = sprites
@@ -630,7 +609,6 @@ impl CompiledSkin {
             rel_top,
             rel_bottom,
             attach_head,
-            attach_neck,
             attach_hand_right,
             attach_hand_left,
             attach_back,
@@ -1232,6 +1210,168 @@ fn draw_aligned_glasses(
         return;
     }
 
+    if mode == "monocle" {
+        // Gentleman's golden monocle over right eye + dangling gold chain
+        let (x0, y0, x1, y1) = (rx0 - 1, ry0 - 1, rx1 + 1, ry1 + 1);
+        let ink = Rgba(0x11, 0x18, 0x27, 255);
+        let gold = Rgba(0xfb, 0xbf, 0x24, 255);
+        let gold_hi = Rgba(0xfe, 0xf0, 0x8a, 255);
+        let gold_dk = Rgba(0xb4, 0x53, 0x09, 255);
+        let glass = Rgba(0xba, 0xe6, 0xfd, 96);
+        let inner_w = (x1 - x0 - 3).max(1);
+        let inner_h = (y1 - y0 - 3).max(1);
+        stage.fill_rect(x0 + 2, y0 + 2, inner_w, inner_h, glass);
+        for x in (x0 + 2)..=(x1 - 2) {
+            stage.blend_px(x, y0, ink);
+            stage.blend_px(x, y0 + 1, gold);
+            stage.blend_px(x, y1, ink);
+            stage.blend_px(x, y1 - 1, gold);
+        }
+        for y in (y0 + 2)..=(y1 - 2) {
+            stage.blend_px(x0, y, ink);
+            stage.blend_px(x0 + 1, y, gold);
+            stage.blend_px(x1, y, ink);
+            stage.blend_px(x1 - 1, y, gold);
+        }
+        // Rounded corners
+        for &(cx_c, cy_c, gx, gy) in &[
+            (x0 + 1, y0 + 1, x0 + 2, y0 + 2),
+            (x1 - 1, y0 + 1, x1 - 2, y0 + 2),
+            (x0 + 1, y1 - 1, x0 + 2, y1 - 2),
+            (x1 - 1, y1 - 1, x1 - 2, y1 - 2),
+        ] {
+            stage.blend_px(cx_c, cy_c, ink);
+            stage.blend_px(gx, gy, gold);
+        }
+        // Top highlight + crisp glass glint
+        stage.fill_rect(x0 + 3, y0 + 1, 3, 1, gold_hi);
+        stage.fill_rect(x0 + 3, y0 + 3, 2, 2, Rgba(0xff, 0xff, 0xff, 220));
+        stage.blend_px(x0 + 5, y0 + 5, Rgba(0xe0, 0xf2, 0xfe, 190));
+        // Dangling chain from right outer rim downward
+        let chain_y0 = (y0 + y1) / 2;
+        stage.fill_rect(x1 + 1, chain_y0, 2, 2, ink);
+        for i in 0..6 {
+            let cy_p = chain_y0 + 2 + i * 2;
+            let cx_p = x1 + 2 - (i / 3);
+            let link = if i % 2 == 0 { gold } else { gold_dk };
+            stage.blend_px(cx_p - 1, cy_p, ink);
+            stage.blend_px(cx_p + 1, cy_p, ink);
+            stage.blend_px(cx_p, cy_p, link);
+            stage.blend_px(cx_p, cy_p + 1, gold_hi);
+        }
+        return;
+    }
+
+    if mode == "star_glasses" {
+        // Rockstar 5-pointed pixel star shades over both eyes with golden bridge
+        const STAR_ROWS: &[&str] = &[
+            "....kk....",
+            "....kp....",
+            "...kppk...",
+            "kkkppppkkk",
+            "kphhpppppk",
+            ".kppppppk.",
+            "..kppppk..",
+            ".kppkkppk.",
+            ".kpkkkkpk.",
+            "kk......kk",
+        ];
+        let ink = Rgba(0x11, 0x18, 0x27, 255);
+        let pink = Rgba(0xec, 0x48, 0x99, 255);
+        let hi = Rgba(0xfb, 0xcf, 0xe8, 255);
+        let gold = Rgba(0xfb, 0xbf, 0x24, 255);
+        let lc_x = (lx0 + lx1) / 2;
+        let lc_y = (ly0 + ly1) / 2;
+        let rc_x = (rx0 + rx1) / 2;
+        let rc_y = (ry0 + ry1) / 2;
+        // Bridge & temples behind stars
+        let by = (lc_y + rc_y) / 2 - 1;
+        for x in (lc_x + 4)..=(rc_x - 4) {
+            stage.blend_px(x, by - 1, ink);
+            stage.blend_px(x, by, gold);
+            stage.blend_px(x, by + 1, ink);
+        }
+        for i in 1..=3 {
+            stage.blend_px(lc_x - 9 - i, by, ink);
+            stage.blend_px(lc_x - 9 - i, by + 1, gold);
+            stage.blend_px(rc_x + 9 + i, by, ink);
+            stage.blend_px(rc_x + 9 + i, by + 1, gold);
+        }
+        for &(scx, scy) in &[(lc_x, lc_y), (rc_x, rc_y)] {
+            let ox = scx - 10;
+            let oy = scy - 10;
+            for (r, row) in STAR_ROWS.iter().enumerate() {
+                for (c, ch) in row.chars().enumerate() {
+                    let col = match ch {
+                        'k' => ink,
+                        'p' => pink,
+                        'h' => hi,
+                        _ => continue,
+                    };
+                    stage.fill_rect(ox + c as i32 * 2, oy + r as i32 * 2, 2, 2, col);
+                }
+            }
+        }
+        return;
+    }
+
+    if mode == "aviator_goggles" {
+        // Chunky brass & leather pilot goggles with warm amber lenses
+        let ink = Rgba(0x11, 0x18, 0x27, 255);
+        let brass = Rgba(0xd9, 0x77, 0x06, 255);
+        let brass_hi = Rgba(0xfb, 0xbf, 0x24, 255);
+        let leather = Rgba(0x78, 0x35, 0x0f, 255);
+        let leather_dk = Rgba(0x45, 0x1a, 0x03, 255);
+        let amber = Rgba(0xf5, 0x9e, 0x0b, 155);
+        let glint = Rgba(0xfe, 0xf3, 0xc7, 235);
+        let mid_y = (ly0 + ly1) / 2;
+        // Thick leather strap extending to both sides
+        for i in 1..=5 {
+            stage.fill_rect(lx0 - 1 - i, mid_y - 2, 1, 5, leather);
+            stage.blend_px(lx0 - 1 - i, mid_y - 3, ink);
+            stage.blend_px(lx0 - 1 - i, mid_y + 3, ink);
+            stage.fill_rect(rx1 + 1 + i, mid_y - 2, 1, 5, leather);
+            stage.blend_px(rx1 + 1 + i, mid_y - 3, ink);
+            stage.blend_px(rx1 + 1 + i, mid_y + 3, ink);
+        }
+        // Leather bridge between lenses
+        for x in (lx1 + 1)..=(rx0 - 1) {
+            stage.blend_px(x, mid_y - 2, ink);
+            stage.blend_px(x, mid_y - 1, leather);
+            stage.blend_px(x, mid_y, leather_dk);
+            stage.blend_px(x, mid_y + 1, ink);
+        }
+        // Rounded brass lens frames
+        for &(gx0, gy0, gx1, gy1) in &[(lx0 - 1, ly0 - 1, lx1 + 1, ly1 + 1), (rx0 - 1, ry0 - 1, rx1 + 1, ry1 + 1)] {
+            stage.fill_rect(gx0 + 2, gy0 + 2, (gx1 - gx0 - 3).max(1), (gy1 - gy0 - 3).max(1), amber);
+            for x in (gx0 + 2)..=(gx1 - 2) {
+                stage.blend_px(x, gy0, ink);
+                stage.blend_px(x, gy0 + 1, brass_hi);
+                stage.blend_px(x, gy1, ink);
+                stage.blend_px(x, gy1 - 1, brass);
+            }
+            for y in (gy0 + 2)..=(gy1 - 2) {
+                stage.blend_px(gx0, y, ink);
+                stage.blend_px(gx0 + 1, y, brass);
+                stage.blend_px(gx1, y, ink);
+                stage.blend_px(gx1 - 1, y, brass);
+            }
+            for &(cx_c, cy_c, bx_c, by_c) in &[
+                (gx0 + 1, gy0 + 1, gx0 + 2, gy0 + 2),
+                (gx1 - 1, gy0 + 1, gx1 - 2, gy0 + 2),
+                (gx0 + 1, gy1 - 1, gx0 + 2, gy1 - 2),
+                (gx1 - 1, gy1 - 1, gx1 - 2, gy1 - 2),
+            ] {
+                stage.blend_px(cx_c, cy_c, ink);
+                stage.blend_px(bx_c, by_c, brass_hi);
+            }
+            // Diagonal reflective sheen on amber glass
+            stage.fill_rect(gx0 + 3, gy0 + 3, 3, 2, glint);
+            stage.fill_rect(gx0 + 5, gy0 + 5, 2, 2, Rgba(0xfe, 0xf3, 0xc7, 175));
+        }
+        return;
+    }
+
     if mode == "deal" {
         for (x0, y0, x1, y1) in [(lx0, ly0, lx1, ly1), (rx0, ry0, rx1, ry1)] {
             stage.fill_rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1, Rgba(0x0b, 0x0f, 0x19, 255));
@@ -1663,15 +1803,6 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     };
     stage.draw_sprite(mouth, mouth_frame, mouth_x, mouth_y, None, body_alpha, 0.0, vfx_time);
 
-    // 3.5. Neck equipment slot (center, just below lower edge of mouth)
-    if let Some(ref neck_id) = state.equipped.neck {
-        if let Some(sp_key) = achievements::item_by_id(neck_id).and_then(|i| i.sprite_key) {
-            let nx = cx + compiled.attach_neck[0];
-            let ny = cy + compiled.attach_neck[1];
-            stage.draw_sprite_clamped(compiled.get_prop(sp_key), "on", nx, ny, false, state.trick_alpha);
-        }
-    }
-
     // 4. Reactive eyewear (activity glasses override Eyes slot)
     let frame_key = if state.anim_frame % 2 == 0 { "a" } else { "b" };
     if !state.is_cleaning {
@@ -1687,6 +1818,9 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                     Some("deal_glasses") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "deal"),
                     Some("neon_visor") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "visor"),
                     Some("eyepatch") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "eyepatch"),
+                    Some("monocle") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "monocle"),
+                    Some("star_glasses") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "star_glasses"),
+                    Some("aviator_goggles") => draw_aligned_glasses(stage, el, er, eye_lx, eye_rx, eye_y, "aviator_goggles"),
                     _ => {}
                 }
             }
@@ -2918,7 +3052,6 @@ mod tests {
             }
             // Also verify tall hat clamp: no top-row clipping panic & attach points within stage
             assert!((STAGE_CY + comp.attach_head[1]) >= 0);
-            assert!((STAGE_CY + comp.attach_neck[1]) < STAGE_H as i32);
             assert!((STAGE_CX + comp.attach_hand_right[0]) < STAGE_W as i32);
             assert!((STAGE_CX + comp.attach_hand_left[0]) >= 0);
         }
@@ -3055,12 +3188,10 @@ mod tests {
                 .filter(|i| !matches!(i.id, "crown" | "night_cap" | "halo" | "top_hat" | "gold_headphones" | "deal_glasses"))
                 .map(|i| i.id)
                 .collect();
-            let neck: Vec<&str> = achievements::ITEMS.iter().filter(|i| i.slot == EquipSlot::Neck).map(|i| i.id).collect();
             let hand: Vec<&str> = achievements::ITEMS.iter().filter(|i| i.slot == EquipSlot::Hand).map(|i| i.id).collect();
             let back: Vec<&str> = achievements::ITEMS.iter().filter(|i| i.slot == EquipSlot::Back).map(|i| i.id).collect();
 
             export_sheet("stage4_head_eyes.png", &head_eyes, &skins);
-            export_sheet("stage4_neck.png", &neck, &skins);
             export_sheet("stage4_hand.png", &hand, &skins);
             export_sheet("stage4_back.png", &back, &skins);
         }

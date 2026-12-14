@@ -7061,10 +7061,10 @@ fn achievement_bubbles_dnd_deferral_and_best_friend_tricks_vs_punishment() {
     assert!(c.bubbles[0].actions.iter().any(|a| a.id == "ach_equip:lifebuoy"));
     assert!(c.bubbles[0].actions.iter().any(|a| a.id == "ach_later"));
 
-    // Clicking "Equip" equips lifebuoy in Neck slot immediately
+    // Clicking "Equip" equips lifebuoy in Hand slot immediately
     c.handle_hit_action(HitAction::BubbleAction(0, "ach_equip:lifebuoy".to_string()));
     assert_eq!(
-        achievements::equipped_in(&c.achievements, achievements::EquipSlot::Neck),
+        achievements::equipped_in(&c.achievements, achievements::EquipSlot::Hand),
         Some("lifebuoy")
     );
 

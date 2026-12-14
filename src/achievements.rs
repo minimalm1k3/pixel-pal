@@ -1,5 +1,5 @@
-//! Multi-tier achievement branches, 12 secret achievements, 6-slot equipment wardrobe,
-//! daily anti-farm limits, legacy v2.3.x migration, and friendship ranks.
+//! Multi-tier achievement branches, 12 secret achievements, 5-slot equipment wardrobe,
+//! daily anti-farm limits, legacy v2.3.x / v2.4.0 migration, and friendship ranks.
 
 use chrono::NaiveDate;
 
@@ -28,17 +28,15 @@ pub const WELCOME_BACK_DAYS: i64 = 7;
 pub enum EquipSlot {
     Head,
     Eyes,
-    Neck,
     Hand,
     Back,
     Aura,
 }
 
 impl EquipSlot {
-    pub const ALL: [EquipSlot; 6] = [
+    pub const ALL: [EquipSlot; 5] = [
         EquipSlot::Head,
         EquipSlot::Eyes,
-        EquipSlot::Neck,
         EquipSlot::Hand,
         EquipSlot::Back,
         EquipSlot::Aura,
@@ -48,7 +46,6 @@ impl EquipSlot {
         match self {
             Self::Head => "head",
             Self::Eyes => "eyes",
-            Self::Neck => "neck",
             Self::Hand => "hand",
             Self::Back => "back",
             Self::Aura => "aura",
@@ -59,7 +56,6 @@ impl EquipSlot {
         match s {
             "head" => Some(Self::Head),
             "eyes" => Some(Self::Eyes),
-            "neck" => Some(Self::Neck),
             "hand" => Some(Self::Hand),
             "back" => Some(Self::Back),
             "aura" => Some(Self::Aura),
@@ -74,8 +70,6 @@ impl EquipSlot {
             (Self::Head, true) => "Head",
             (Self::Eyes, false) => "Глаза",
             (Self::Eyes, true) => "Eyes",
-            (Self::Neck, false) => "Шея",
-            (Self::Neck, true) => "Neck",
             (Self::Hand, false) => "Рука",
             (Self::Hand, true) => "Hand",
             (Self::Back, false) => "Спина",
@@ -482,36 +476,34 @@ pub const ITEMS: &[ItemDef] = &[
     ItemDef { id: "tangerine", slot: EquipSlot::Head, sprite_key: Some("accTangerine"), name_ru: "Мандарин", name_en: "Tangerine" },
     ItemDef { id: "party_hat", slot: EquipSlot::Head, sprite_key: Some("accPartyHat"), name_ru: "Праздничный колпак", name_en: "Party Hat" },
 
-    // --- EYES (3: 2 branch + 1 secret) ---
+    // --- EYES (6: 5 branch + 1 secret) ---
     ItemDef { id: "deal_glasses", slot: EquipSlot::Eyes, sprite_key: None, name_ru: "Очки «Deal With It»", name_en: "Deal With It Shades" },
     ItemDef { id: "neon_visor", slot: EquipSlot::Eyes, sprite_key: None, name_ru: "Неоновый визор", name_en: "Neon Visor" },
     ItemDef { id: "eyepatch", slot: EquipSlot::Eyes, sprite_key: None, name_ru: "Повязка на глаз", name_en: "Eyepatch" },
+    ItemDef { id: "monocle", slot: EquipSlot::Eyes, sprite_key: None, name_ru: "Монокль", name_en: "Monocle" },
+    ItemDef { id: "star_glasses", slot: EquipSlot::Eyes, sprite_key: None, name_ru: "Звёздные очки", name_en: "Star Shades" },
+    ItemDef { id: "aviator_goggles", slot: EquipSlot::Eyes, sprite_key: None, name_ru: "Очки пилота", name_en: "Aviator Goggles" },
 
-    // --- NECK (9: 7 branch + 2 secret) ---
-    ItemDef { id: "bow_tie", slot: EquipSlot::Neck, sprite_key: Some("accBowTie"), name_ru: "Бабочка", name_en: "Bow Tie" },
-    ItemDef { id: "prayer_beads", slot: EquipSlot::Neck, sprite_key: Some("accPrayerBeads"), name_ru: "Чётки", name_en: "Prayer Beads" },
-    ItemDef { id: "gold_chain", slot: EquipSlot::Neck, sprite_key: Some("accGoldChain"), name_ru: "Цепь", name_en: "Gold Chain" },
-    ItemDef { id: "whistle", slot: EquipSlot::Neck, sprite_key: Some("accWhistle"), name_ru: "Свисток", name_en: "Whistle" },
-    ItemDef { id: "gold_key_necklace", slot: EquipSlot::Neck, sprite_key: Some("accGoldKeyNecklace"), name_ru: "Золотая клавиша", name_en: "Golden Keycap" },
-    ItemDef { id: "aviator_scarf", slot: EquipSlot::Neck, sprite_key: Some("accAviatorScarf"), name_ru: "Шарф", name_en: "Aviator Scarf" },
-    ItemDef { id: "press_badge", slot: EquipSlot::Neck, sprite_key: Some("accPressBadge"), name_ru: "Бейдж прессы", name_en: "Press Badge" },
-    ItemDef { id: "lifebuoy", slot: EquipSlot::Neck, sprite_key: Some("accLifebuoy"), name_ru: "Спасательный круг", name_en: "Lifebuoy" },
-    ItemDef { id: "tape_measure", slot: EquipSlot::Neck, sprite_key: Some("accTapeMeasure"), name_ru: "Портняжный сантиметр", name_en: "Measuring Tape" },
-
-    // --- HAND (14: 11 branch + 3 secret) ---
+    // --- HAND (20: 15 branch + 5 secret) ---
     ItemDef { id: "cane", slot: EquipSlot::Hand, sprite_key: Some("accCane"), name_ru: "Трость", name_en: "Cane" },
     ItemDef { id: "energy_can", slot: EquipSlot::Hand, sprite_key: Some("accEnergyCan"), name_ru: "Банка энергетика", name_en: "Energy Can" },
+    ItemDef { id: "prayer_beads", slot: EquipSlot::Hand, sprite_key: Some("accPrayerBeads"), name_ru: "Чётки", name_en: "Prayer Beads" },
     ItemDef { id: "tea_cup", slot: EquipSlot::Hand, sprite_key: Some("accTeaCup"), name_ru: "Чашка чая", name_en: "Cup of Tea" },
     ItemDef { id: "feather_duster", slot: EquipSlot::Hand, sprite_key: Some("accFeatherDuster"), name_ru: "Метёлка из перьев", name_en: "Feather Duster" },
     ItemDef { id: "golden_broom", slot: EquipSlot::Hand, sprite_key: Some("accGoldenBroom"), name_ru: "Золотая метла", name_en: "Golden Broom" },
     ItemDef { id: "vinyl", slot: EquipSlot::Hand, sprite_key: Some("accVinyl"), name_ru: "Винил", name_en: "Vinyl Record" },
+    ItemDef { id: "whistle", slot: EquipSlot::Hand, sprite_key: Some("accWhistle"), name_ru: "Свисток", name_en: "Whistle" },
     ItemDef { id: "clipboard_tablet", slot: EquipSlot::Hand, sprite_key: Some("accClipboardTablet"), name_ru: "Планшет", name_en: "Clipboard" },
     ItemDef { id: "walkie_talkie", slot: EquipSlot::Hand, sprite_key: Some("accWalkieTalkie"), name_ru: "Рация", name_en: "Walkie-Talkie" },
     ItemDef { id: "hand_gripper", slot: EquipSlot::Hand, sprite_key: Some("accHandGripper"), name_ru: "Эспандер", name_en: "Hand Gripper" },
+    ItemDef { id: "gold_key_necklace", slot: EquipSlot::Hand, sprite_key: Some("accGoldKeyNecklace"), name_ru: "Золотая клавиша", name_en: "Golden Keycap" },
     ItemDef { id: "camera", slot: EquipSlot::Hand, sprite_key: Some("accCamera"), name_ru: "Фотоаппарат", name_en: "Camera" },
+    ItemDef { id: "press_badge", slot: EquipSlot::Hand, sprite_key: Some("accPressBadge"), name_ru: "Бейдж прессы", name_en: "Press Badge" },
     ItemDef { id: "flashlight", slot: EquipSlot::Hand, sprite_key: Some("accFlashlight"), name_ru: "Фонарик", name_en: "Flashlight" },
     ItemDef { id: "bsod_sign", slot: EquipSlot::Hand, sprite_key: Some("accBsodSign"), name_ru: "Табличка «:(»", name_en: "\":(\" Sign" },
+    ItemDef { id: "lifebuoy", slot: EquipSlot::Hand, sprite_key: Some("accLifebuoy"), name_ru: "Спасательный круг", name_en: "Lifebuoy" },
     ItemDef { id: "flower", slot: EquipSlot::Hand, sprite_key: Some("accFlower"), name_ru: "Цветок", name_en: "Flower" },
+    ItemDef { id: "tape_measure", slot: EquipSlot::Hand, sprite_key: Some("accTapeMeasure"), name_ru: "Портняжный сантиметр", name_en: "Measuring Tape" },
     ItemDef { id: "suitcase", slot: EquipSlot::Hand, sprite_key: Some("accSuitcase"), name_ru: "Чемодан", name_en: "Suitcase" },
 
     // --- BACK (10: 9 branch + 1 secret) ---
@@ -552,7 +544,7 @@ pub const BRANCHES: &[BranchDef] = &[
         desc_en: "Bronze for 2h active time, then days together (10+ min/day)",
         tiers: &[
             BranchTierDef { tier: Tier::Bronze, target: 2 * 3600, unit: MetricUnit::Seconds, reward: "top_hat" },
-            BranchTierDef { tier: Tier::Silver, target: 7, unit: MetricUnit::Days, reward: "bow_tie" },
+            BranchTierDef { tier: Tier::Silver, target: 7, unit: MetricUnit::Days, reward: "monocle" },
             BranchTierDef { tier: Tier::Gold, target: 30, unit: MetricUnit::Days, reward: "cane" },
             BranchTierDef { tier: Tier::Platinum, target: 100, unit: MetricUnit::Days, reward: "cape" },
             BranchTierDef { tier: Tier::Legend, target: 365, unit: MetricUnit::Days, reward: "aura_gold_outline" },
@@ -608,7 +600,7 @@ pub const BRANCHES: &[BranchDef] = &[
         desc_en: "Time listening to music together (up to 8h/day)",
         tiers: &[
             BranchTierDef { tier: Tier::Bronze, target: 30 * 60, unit: MetricUnit::Seconds, reward: "gold_headphones" },
-            BranchTierDef { tier: Tier::Silver, target: 10 * 3600, unit: MetricUnit::Seconds, reward: "gold_chain" },
+            BranchTierDef { tier: Tier::Silver, target: 10 * 3600, unit: MetricUnit::Seconds, reward: "star_glasses" },
             BranchTierDef { tier: Tier::Gold, target: 50 * 3600, unit: MetricUnit::Seconds, reward: "vinyl" },
             BranchTierDef { tier: Tier::Platinum, target: 200 * 3600, unit: MetricUnit::Seconds, reward: "speakers" },
             BranchTierDef { tier: Tier::Legend, target: 500 * 3600, unit: MetricUnit::Seconds, reward: "aura_notes" },
@@ -650,7 +642,7 @@ pub const BRANCHES: &[BranchDef] = &[
         desc_en: "Throws across the screen (up to 30/day)",
         tiers: &[
             BranchTierDef { tier: Tier::Bronze, target: 10, unit: MetricUnit::Count, reward: "flight_helmet" },
-            BranchTierDef { tier: Tier::Silver, target: 100, unit: MetricUnit::Count, reward: "aviator_scarf" },
+            BranchTierDef { tier: Tier::Silver, target: 100, unit: MetricUnit::Count, reward: "aviator_goggles" },
             BranchTierDef { tier: Tier::Gold, target: 500, unit: MetricUnit::Count, reward: "parachute" },
             BranchTierDef { tier: Tier::Platinum, target: 2000, unit: MetricUnit::Count, reward: "jetpack" },
             BranchTierDef { tier: Tier::Legend, target: 5000, unit: MetricUnit::Count, reward: "aura_star_trail" },
@@ -784,8 +776,8 @@ pub const SECRETS: &[SecretDef] = &[
         title_en: "Dressed to the Nines",
         hint_ru: "Надень всё",
         hint_en: "Wear everything",
-        desc_ru: "Занять все шесть слотов экипировки",
-        desc_en: "Fill all six equipment slots at once",
+        desc_ru: "Занять все пять слотов экипировки",
+        desc_en: "Fill all five equipment slots at once",
         reward: "aura_garland",
     },
     SecretDef {
@@ -1018,16 +1010,40 @@ pub fn evaluate_achievements(data: &mut AchievementsData) -> Vec<UnlockNotice> {
     newly
 }
 
+fn sanitize_equipped(data: &mut AchievementsData) {
+    if let Some(neck_id) = data.equipped.remove("neck") {
+        let mapped = match neck_id.as_str() {
+            "bow_tie" => "monocle",
+            "gold_chain" => "star_glasses",
+            "aviator_scarf" => "aviator_goggles",
+            other => other,
+        };
+        if let Some(item) = item_by_id(mapped) {
+            if is_item_unlocked(data, item.id) {
+                data.equipped
+                    .entry(item.slot.key().to_string())
+                    .or_insert_with(|| item.id.to_string());
+            }
+        }
+    }
+    data.equipped.retain(|slot_key, item_id| {
+        EquipSlot::from_key(slot_key)
+            .and_then(|slot| item_by_id(item_id).map(|it| it.slot == slot))
+            .unwrap_or(false)
+    });
+}
+
 pub fn migrate_if_needed(
     data: &mut AchievementsData,
     daily_stats: &DailyStatsData,
     today_date: &str,
 ) -> Vec<UnlockNotice> {
     if data.schema_version >= CURRENT_SCHEMA_VERSION {
-        // Still ensure today date is initialized
+        // Still ensure today date is initialized and stale v2.4.0 neck slots are migrated
         if data.today.date.is_empty() {
             data.today.date = today_date.to_string();
         }
+        sanitize_equipped(data);
         sync_legacy_fields(data);
         return Vec::new();
     }
@@ -1360,12 +1376,11 @@ mod tests {
         }
         assert_eq!(reward_ids.len(), 60);
 
-        // Slot distribution matches plan table
+        // Slot distribution across 5 anatomical slots
         let count_slot = |slot: EquipSlot| ITEMS.iter().filter(|i| i.slot == slot).count();
         assert_eq!(count_slot(EquipSlot::Head), 13);
-        assert_eq!(count_slot(EquipSlot::Eyes), 3);
-        assert_eq!(count_slot(EquipSlot::Neck), 9);
-        assert_eq!(count_slot(EquipSlot::Hand), 14);
+        assert_eq!(count_slot(EquipSlot::Eyes), 6);
+        assert_eq!(count_slot(EquipSlot::Hand), 20);
         assert_eq!(count_slot(EquipSlot::Back), 10);
         assert_eq!(count_slot(EquipSlot::Aura), 11);
 
@@ -1593,20 +1608,46 @@ mod tests {
         record_active_second(&mut d, "2027-01-01", 10, false, false, false);
         assert!(has_secret(&d, "happy_new_year"));
 
-        // 10. christmas_tree (equip all 6 slots — unlock night_owl gold for aura_moon + deal_glasses)
+        // 10. christmas_tree (equip all 5 slots — unlock night_owl gold for aura_moon)
         d.stats.vibe_sec = 20 * 60;
         d.stats.night_work_sec = 3 * 3600;
         evaluate_achievements(&mut d);
         equip_item(&mut d, "bucket");
         equip_item(&mut d, "eyepatch");
         equip_item(&mut d, "lifebuoy");
-        equip_item(&mut d, "bsod_sign");
         equip_item(&mut d, "extra_paws");
         assert!(!has_secret(&d, "christmas_tree"));
         equip_item(&mut d, "aura_moon");
         assert!(has_secret(&d, "christmas_tree"));
 
         assert_eq!(d.secrets.len(), 12);
+    }
+
+    #[test]
+    fn migrates_v240_neck_slot_into_five_slots() {
+        let mut d = AchievementsData::default();
+        d.schema_version = CURRENT_SCHEMA_VERSION;
+        d.levels.insert("veteran".into(), 2); // monocle (was bow_tie)
+        d.secrets.push("seasick".into()); // lifebuoy
+        d.equipped.insert("neck".into(), "bow_tie".into());
+        migrate_if_needed(&mut d, &DailyStatsData::default(), "2026-12-14");
+        assert!(!d.equipped.contains_key("neck"));
+        assert_eq!(equipped_in(&d, EquipSlot::Eyes), Some("monocle"));
+
+        // If neck had lifebuoy and hand is empty -> moves lifebuoy to hand
+        d.equipped.clear();
+        d.equipped.insert("neck".into(), "lifebuoy".into());
+        migrate_if_needed(&mut d, &DailyStatsData::default(), "2026-12-14");
+        assert!(!d.equipped.contains_key("neck"));
+        assert_eq!(equipped_in(&d, EquipSlot::Hand), Some("lifebuoy"));
+
+        // If hand is already occupied -> keeps hand item, drops neck cleanly
+        d.secrets.push("blue_screen".into());
+        d.equipped.insert("hand".into(), "bsod_sign".into());
+        d.equipped.insert("neck".into(), "lifebuoy".into());
+        migrate_if_needed(&mut d, &DailyStatsData::default(), "2026-12-14");
+        assert!(!d.equipped.contains_key("neck"));
+        assert_eq!(equipped_in(&d, EquipSlot::Hand), Some("bsod_sign"));
     }
 
     #[test]
