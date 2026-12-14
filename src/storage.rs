@@ -34,11 +34,15 @@ fn default_sys_monitor_interval() -> u32 {
 }
 
 fn default_sys_monitor_disk() -> String {
-    "C:".to_string()
+    if cfg!(target_os = "macos") { "/".into() } else { "C:".into() }
 }
 
 pub fn normalize_drive_letter(input: &str) -> Option<String> {
     let trimmed = input.trim();
+    #[cfg(target_os = "macos")]
+    if trimmed == "/" || trimmed.strip_prefix("/Volumes/").is_some_and(|s| !s.is_empty() && !s.contains('/') && s != ".." && s != ".") {
+        return Some(trimmed.to_owned());
+    }
     let first = trimmed.chars().next()?;
     if first.is_ascii_alphabetic() {
         Some(format!("{}:", first.to_ascii_uppercase()))
@@ -408,7 +412,10 @@ pub fn data_dir() -> Result<PathBuf, String> {
     #[cfg(test)]
     let dir = std::env::temp_dir().join("pixel-pal-unit-tests");
 
-    #[cfg(not(test))]
+    #[cfg(all(target_os = "macos", not(test)))]
+    let dir = PathBuf::from(std::env::var_os("HOME").ok_or("HOME unavailable")?)
+        .join("Library/Application Support/com.vaban.pixel-pal");
+    #[cfg(all(windows, not(test)))]
     let dir = {
         let base = std::env::var_os("APPDATA")
             .map(PathBuf::from)
@@ -464,6 +471,7 @@ pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
     #[cfg(not(test))]
     {
         let _ = crate::win_monitor::set_autostart(settings.autostart);
+        #[cfg(windows)]
         let _ = crate::win_monitor::set_windows_toasts_suppressed(settings.replace_windows_toasts);
     }
     Ok(())

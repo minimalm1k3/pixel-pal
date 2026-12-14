@@ -4,26 +4,36 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE};
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{
     eAll, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
+#[cfg(windows)]
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+#[cfg(windows)]
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+#[cfg(windows)]
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
     IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
 };
+#[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
+#[cfg(windows)]
 use windows::Win32::System::Memory::{
     GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
 };
+#[cfg(windows)]
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+#[cfg(windows)]
 use windows::Win32::UI::Input::{GetRawInputDeviceList, RAWINPUTDEVICELIST};
 
 use crate::events::{AppEvent, EventBus};
@@ -40,6 +50,7 @@ pub fn mark_self_clipboard_change(seq: u32) {
 }
 
 /// Copy UTF-8 text to the Windows clipboard reliably without triggering our own clipboard watcher.
+#[cfg(windows)]
 pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let byte_len = wide.len() * std::mem::size_of::<u16>();
@@ -126,7 +137,7 @@ const WATCHED_PROCESSES: &[(&str, &str)] = &[
 ];
 
 fn downloads_dir() -> Option<PathBuf> {
-    if let Ok(profile) = std::env::var("USERPROFILE") {
+    if let Ok(profile) = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
         let p = PathBuf::from(profile).join("Downloads");
         if p.is_dir() {
             return Some(p);
@@ -142,7 +153,7 @@ fn scan_partial_downloads(dir: &PathBuf) -> HashMap<String, String> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if !path.is_file() && !(cfg!(target_os = "macos") && path.extension().is_some_and(|e| e == "download")) {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -168,6 +179,7 @@ fn scan_partial_downloads(dir: &PathBuf) -> HashMap<String, String> {
     found
 }
 
+#[cfg(windows)]
 fn scan_watched_processes() -> HashSet<String> {
     let mut running = HashSet::new();
     unsafe {
@@ -206,6 +218,7 @@ enum ClipboardSnapshot {
     Image { width: u32, height: u32 },
 }
 
+#[cfg(windows)]
 fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
     unsafe {
         if OpenClipboard(None).is_err() {
@@ -1018,6 +1031,7 @@ fn parse_clipboard_reaction(snapshot: ClipboardSnapshot) -> Option<ClipboardReac
     }
 }
 
+#[cfg(windows)]
 fn query_removable_drives() -> HashSet<char> {
     let mut drives = HashSet::new();
     let mask = unsafe { GetLogicalDrives() };
@@ -1035,6 +1049,7 @@ fn query_removable_drives() -> HashSet<char> {
     drives
 }
 
+#[cfg(windows)]
 fn query_hid_device_count() -> u32 {
     let mut count = 0u32;
     let sz = std::mem::size_of::<RAWINPUTDEVICELIST>() as u32;
@@ -1044,6 +1059,7 @@ fn query_hid_device_count() -> u32 {
     count
 }
 
+#[cfg(windows)]
 fn query_audio_endpoint_count() -> Option<u32> {
     unsafe {
         let enumerator: IMMDeviceEnumerator =
@@ -1138,6 +1154,7 @@ impl BatteryMonitor {
 
 pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
     std::thread::spawn(move || {
+        #[cfg(windows)]
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -1208,12 +1225,12 @@ pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
             let now_dev = Instant::now();
             let mut dev_ev: Option<SystemEventPayload> = None;
 
-            if let Some(&added_drive) = cur_drives.difference(&last_drives).next() {
+            if let Some(added_drive) = cur_drives.difference(&last_drives).next() {
                 dev_ev = Some(SystemEventPayload {
                     kind: "usb_drive_in".to_string(),
                     detail: format!("{added_drive}:"),
                 });
-            } else if let Some(&removed_drive) = last_drives.difference(&cur_drives).next() {
+            } else if let Some(removed_drive) = last_drives.difference(&cur_drives).next() {
                 dev_ev = Some(SystemEventPayload {
                     kind: "usb_drive_out".to_string(),
                     detail: format!("{removed_drive}:"),
@@ -1351,3 +1368,6 @@ pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
         }
     });
 }
+
+#[cfg(target_os = "macos")]
+include!("macos/watcher.rs");

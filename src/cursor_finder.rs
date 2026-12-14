@@ -7,6 +7,7 @@ use std::{
     collections::VecDeque,
     time::{Duration, Instant},
 };
+#[cfg(windows)]
 use windows::{
     core::w,
     Win32::{
@@ -49,6 +50,7 @@ pub struct Finder {
     moved: Option<Instant>,
     start: Option<Instant>,
     pub requested: bool,
+    #[cfg(windows)]
     overlay: Option<(HWND, LayeredSurface)>,
     visible: bool,
 }
@@ -85,6 +87,7 @@ fn shakes(points: &VecDeque<(Instant, i32, i32)>, scale: f32) -> bool {
     let (length, turns) = if x.0 >= y.0 { x } else { y };
     turns >= 4 && length >= 400. * scale
 }
+#[cfg(windows)]
 impl Finder {
     pub fn fast(&self) -> bool {
         self.visible || self.moved.is_some_and(|t| t.elapsed().as_millis() < 160)
@@ -281,6 +284,7 @@ fn gesture() {
 }
 
 #[test]
+#[cfg(windows)]
 fn overlay_is_click_through_and_does_not_activate() {
     unsafe {
         let _ = windows::Win32::System::Com::CoInitializeEx(

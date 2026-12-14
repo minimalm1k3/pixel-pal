@@ -1,5 +1,6 @@
 use serde::Deserialize;
 use std::fs;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::Command;
@@ -52,7 +53,10 @@ fn parse_semver(v: &str) -> (u32, u32, u32) {
 }
 
 pub fn check_for_updates() -> Result<UpdateInfo, String> {
-    let output = Command::new("curl.exe")
+    let mut curl = Command::new(if cfg!(windows) { "curl.exe" } else { "/usr/bin/curl" });
+    #[cfg(windows)]
+    curl.creation_flags(CREATE_NO_WINDOW);
+    let output = curl
         .args([
             "-sSL",
             "--max-time",
@@ -63,7 +67,6 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
             "User-Agent: pixel-pal-updater",
             RELEASES_LATEST_API,
         ])
-        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| format!("Failed to run curl: {e}"))?;
 
@@ -82,7 +85,7 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
     let download_url = release
         .assets
         .into_iter()
-        .find(|a| a.name.eq_ignore_ascii_case("pixel-pal.exe"))
+        .find(|a| a.name.eq_ignore_ascii_case(if cfg!(windows) { "pixel-pal.exe" } else { "Pixel-Pal.dmg" }))
         .map(|a| a.browser_download_url);
 
     Ok(UpdateInfo {
@@ -95,6 +98,7 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
     })
 }
 
+#[cfg(windows)]
 pub fn install_update(bus: &EventBus, download_url: String) -> Result<(), String> {
     if !download_url.starts_with("https://github.com/vaban-ru/pixel-pal/releases/download/") {
         return Err("Untrusted download URL".to_string());
@@ -162,4 +166,12 @@ pub fn install_update(bus: &EventBus, download_url: String) -> Result<(), String
 
     bus.send(AppEvent::Quit);
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn install_update(_: &EventBus, url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/vaban-ru/pixel-pal/releases/download/") || !url.ends_with("/Pixel-Pal.dmg") {
+        return Err("Untrusted download URL".into());
+    }
+    Command::new("/usr/bin/open").arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
 }

@@ -1,4 +1,14 @@
 fn main() {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
+        println!("cargo:rerun-if-changed=src/macos/native.m");
+        if cfg!(target_os = "macos") {
+            cc::Build::new().file("src/macos/native.m").flag("-fobjc-arc").compile("pixel_native");
+            for framework in ["AppKit", "CoreGraphics", "CoreAudio", "IOKit", "Carbon", "QuartzCore"] {
+                println!("cargo:rustc-link-lib=framework={framework}");
+            }
+        }
+        return;
+    }
     println!("cargo:rerun-if-changed=app.manifest");
     println!("cargo:rerun-if-changed=icons/icon.ico");
     let mut res = winresource::WindowsResource::new();

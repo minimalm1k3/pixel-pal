@@ -5879,6 +5879,7 @@ fn build_drop_target_glow(pbgra: &[u8], src_w: usize, src_h: usize, intensity: f
 mod tests {
     use super::*;
     use crate::win_monitor::MonitorRect;
+    #[cfg(windows)]
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
 
     #[test]
@@ -5961,6 +5962,7 @@ mod tests {
 
     #[test]
     fn verifies_drop_glow_dnd_sleep_and_overlay_screen_clamping() {
+        #[cfg(windows)]
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }
@@ -6089,7 +6091,9 @@ mod tests {
         assert!(area1.y + area1.h < area0.y, "Upper stacked bubble must sit cleanly above bottom bubble");
 
         // Dump stacked bubbles PNG for visual inspection
-        let dump_dir = std::path::PathBuf::from(r"C:\Users\vaban\.gemini\antigravity\brain\4bc87f9f-7cfb-4891-8584-7ced612955b8\scratch");
+        let dump_dir = std::env::var_os("PIXEL_PAL_RENDER_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("pixel-pal-render-test"));
         let _ = std::fs::create_dir_all(&dump_dir);
         let _ = surf.end_draw_to_dib();
         save_pbgra_png(&dump_dir.join("verify_stacked_bubbles.png"), &surf);

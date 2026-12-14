@@ -15,18 +15,26 @@ use egui::{
     Shape, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, Visuals,
 };
 use egui_software_backend::{BufferMutRef, ColorFieldOrder, EguiSoftwareRender};
+#[cfg(windows)]
 use windows::core::w;
+#[cfg(windows)]
 use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
     DIB_RGB_COLORS, PAINTSTRUCT,
 };
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowPlacement, IsIconic,
     KillTimer, LoadCursorW, LoadIconW, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
@@ -52,8 +60,11 @@ use crate::sys_monitor::{self, SysMetricsPayload};
 use crate::sys_monitor_fmt::{build_hud_rows, LevelClass};
 use crate::updater::{self, UpdateInfo};
 
+#[cfg(windows)]
 const FILE_CLASS: windows::core::PCWSTR = w!("PixelPalFileMenu");
+#[cfg(windows)]
 const QUICK_CLASS: windows::core::PCWSTR = w!("PixelPalQuickReminder");
+#[cfg(windows)]
 const SETTINGS_CLASS: windows::core::PCWSTR = w!("PixelPalNativeSettings");
 const SETTINGS_TIMER_ID: usize = 42;
 const WM_MOUSELEAVE: u32 = 0x02A3;
@@ -268,7 +279,10 @@ struct SettingsWindow {
     popup: popup::Panel,
     search: navigation::Search,
     personal: personal::Panel,
+    #[cfg(windows)]
     hwnd: HWND,
+    #[cfg(target_os = "macos")]
+    hwnd: i32,
     bus: EventBus,
     shared_settings: Arc<Mutex<AppSettings>>,
     preview_flag: Arc<AtomicBool>,
@@ -342,6 +356,7 @@ pub fn push_sys_metrics(m: &SysMetricsPayload) {
             win.last_metrics = Some(m.clone());
             if win.tab == SettingsTab::Monitor {
                 win.dirty = true;
+                #[cfg(windows)]
                 unsafe {
                     let _ = InvalidateRect(win.hwnd, None, false);
                 }
@@ -354,6 +369,7 @@ pub fn notify_remote_changed() {
     SETTINGS_WIN.with(|c| {
         if let Some(win) = c.borrow_mut().as_mut() {
             win.dirty = true;
+            #[cfg(windows)]
             unsafe {
                 let _ = InvalidateRect(win.hwnd, None, false);
             }
@@ -366,6 +382,7 @@ pub fn push_achievements(data: &AchievementsData) {
         if let Some(win) = c.borrow_mut().as_mut() {
             win.achievements = data.clone();
             win.dirty = true;
+            #[cfg(windows)]
             unsafe {
                 let _ = InvalidateRect(win.hwnd, None, false);
             }
@@ -390,6 +407,7 @@ pub fn push_dnd(dnd: bool) {
             if win.settings.dnd != dnd {
                 win.settings.dnd = dnd;
                 win.dirty = true;
+                #[cfg(windows)]
                 unsafe {
                     let _ = InvalidateRect(win.hwnd, None, false);
                 }
@@ -408,6 +426,7 @@ pub fn push_quick_toggles(sys_monitor_enabled: bool, dock_to_taskbar: bool) {
                     win.settings.sys_monitor_enabled = sys_monitor_enabled;
                     win.settings.dock_to_taskbar = dock_to_taskbar;
                     win.dirty = true;
+                    #[cfg(windows)]
                     unsafe {
                         let _ = InvalidateRect(win.hwnd, None, false);
                     }
@@ -423,6 +442,7 @@ pub fn push_toast(msg: String) {
             if let Some(win) = guard.as_mut() {
                 win.set_toast(msg);
                 win.dirty = true;
+                #[cfg(windows)]
                 unsafe {
                     let _ = InvalidateRect(win.hwnd, None, false);
                 }
@@ -437,6 +457,7 @@ pub fn reload_skins() {
             win.skins = load_all_skins();
             win.skin_thumbs.clear();
             win.dirty = true;
+            #[cfg(windows)]
             unsafe {
                 let _ = InvalidateRect(win.hwnd, None, false);
             }
@@ -444,6 +465,7 @@ pub fn reload_skins() {
     });
 }
 
+#[cfg(windows)]
 fn apply_dwm_dark_titlebar(hwnd: HWND, dark: bool) {
     let val: BOOL = if dark { BOOL(1) } else { BOOL(0) };
     unsafe {
@@ -472,13 +494,16 @@ pub fn open_or_focus(
     let quick = tab == Some(SettingsTab::Quick);
     let is_files = files.is_some();
     let slot = if is_files { &FILE_WIN } else if quick { &QUICK_WIN } else { &SETTINGS_WIN };
+    #[cfg(windows)]
     if is_files {
         let old = FILE_WIN.with_borrow(|w| w.as_ref().map(|w| w.hwnd));
         if let Some(hwnd) = old {
             unsafe { let _ = DestroyWindow(hwnd); }
         }
     }
+    #[cfg(windows)]
     let existing = slot.with(|c| c.borrow().as_ref().map(|w| w.hwnd));
+    #[cfg(windows)]
     if let Some(hwnd) = existing {
         slot.with(|c| {
             if let Some(win) = c.borrow_mut().as_mut() {
@@ -508,7 +533,8 @@ pub fn open_or_focus(
     let settings = shared_settings.lock().unwrap().clone();
     let start_tab = tab.unwrap_or(SettingsTab::Skins);
 
-    unsafe {
+    #[cfg(windows)]
+    let (hwnd, w, h, dpi_scale, popup, saved_max) = unsafe {
         let Ok(hmod) = GetModuleHandleW(None) else {
             return;
         };
@@ -625,8 +651,32 @@ pub fn open_or_focus(
         let w = (rc.right - rc.left).max(1) as usize;
         let h = (rc.bottom - rc.top).max(1) as usize;
 
+        (hwnd,w,h,dpi_scale,popup,saved_max)
+    };
+    #[cfg(target_os = "macos")]
+    let (hwnd,w,h,dpi_scale,popup) = {
+        let id = if is_files { 2 } else if quick { 1 } else { 0 };
+        let mut popup = popup::Panel::new(files);
+        let (x,y,w,h) = if quick {
+            popup.layout(pet, crate::win_monitor::area(pet.0,pet.1).work,1.)
+        } else {
+            (0,0,settings.settings_win_w.unwrap_or(1000) as i32,settings.settings_win_h.unwrap_or(740) as i32)
+        };
+        unsafe { pal_panel_open(id,x,y,w,h,settings.is_en()); }
+        if !is_files && slot.with_borrow_mut(|slot| {
+            if let Some(win) = slot {
+                if let Some(t)=tab { win.navigate(t,None); win.sync_preview_flag(); }
+                win.personal.focus=true;
+                win.dirty=true;
+                return true;
+            }
+            false
+        }) { return; }
+        (id,w as usize,h as usize,1.,popup)
+    };
+    {
         let ctx = Context::default();
-        install_windows_fonts(&ctx);
+        install_fonts(&ctx);
         let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
             .with_caching(true)
             .with_allow_raster_opt(true);
@@ -705,16 +755,19 @@ pub fn open_or_focus(
             *c.borrow_mut() = Some(win);
         });
 
+        #[cfg(windows)]
+        unsafe {
         let _ = SetTimer(hwnd, SETTINGS_TIMER_ID, 55, None);
         let _ = ShowWindow(hwnd, if saved_max { SW_SHOWMAXIMIZED } else { SW_SHOW });
         let _ = SetForegroundWindow(hwnd);
         let _ = InvalidateRect(hwnd, None, false);
+        }
     }
 }
 
-fn install_windows_fonts(ctx: &Context) {
+fn install_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
+    if let Ok(bytes) = std::fs::read(if cfg!(windows) { r"C:\Windows\Fonts\segoeui.ttf" } else { "/System/Library/Fonts/Supplemental/Arial.ttf" }) {
         fonts
             .font_data
             .insert("segoeui".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -724,7 +777,7 @@ fn install_windows_fonts(ctx: &Context) {
             .or_default()
             .insert(0, "segoeui".to_owned());
     }
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\seguisym.ttf") {
+    if let Ok(bytes) = std::fs::read(if cfg!(windows) { r"C:\Windows\Fonts\seguisym.ttf" } else { "/System/Library/Fonts/Supplemental/Arial Unicode.ttf" }) {
         fonts
             .font_data
             .insert("seguisym".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -739,7 +792,7 @@ fn install_windows_fonts(ctx: &Context) {
             .or_default()
             .push("seguisym".to_owned());
     }
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consola.ttf") {
+    if let Ok(bytes) = std::fs::read(if cfg!(windows) { r"C:\Windows\Fonts\consola.ttf" } else { "/System/Library/Fonts/Supplemental/Courier New.ttf" }) {
         fonts
             .font_data
             .insert("consola".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -1903,6 +1956,7 @@ impl SettingsWindow {
 
         let dark = self.tab == SettingsTab::Quick || self.is_dark();
         if self.last_dark_titlebar != Some(dark) {
+            #[cfg(windows)]
             apply_dwm_dark_titlebar(self.hwnd, dark);
             self.last_dark_titlebar = Some(dark);
         }
@@ -2903,6 +2957,7 @@ impl SettingsWindow {
 
         let unit_sec = i18n::tr(lang, "сек", "sec");
         let mut changed = false;
+        #[cfg(windows)]
         let mut toast_supp_changed = false;
         let mut send_test = false;
 
@@ -2922,7 +2977,9 @@ impl SettingsWindow {
                     &mut self.settings.notifications_enabled,
                     false,
                 );
+                #[cfg(windows)]
                 self.search.anchor(ui, K::Banner);
+                #[cfg(windows)]
                 if tg_switch_row(
                     ui,
                     pal,
@@ -3026,6 +3083,7 @@ impl SettingsWindow {
         if send_test {
             self.bus.send(AppEvent::TriggerTestNotification);
         }
+        #[cfg(windows)]
         if toast_supp_changed {
             let _ = crate::win_monitor::set_windows_toasts_suppressed(
                 self.settings.replace_windows_toasts,
@@ -5117,6 +5175,9 @@ impl SettingsWindow {
                 return true;
             };
             let mods = current_modifiers();
+            #[cfg(target_os = "macos")]
+            let win_key = mods.mac_cmd;
+            #[cfg(windows)]
             let win_key = unsafe { GetKeyState(0x5B) < 0 || GetKeyState(0x5C) < 0 };
             let has_mod = mods.ctrl || mods.alt || mods.shift || win_key;
             let standalone_ok = matches!(vk, 0x2C | 0x13 | 0x91 | 0x2D | 0x70..=0x87);
@@ -5232,6 +5293,7 @@ fn interface_button(ui: &mut egui::Ui, pal: Palette, icon: NavIcon, label: &str)
     resp.clicked()
 }
 
+#[cfg(windows)]
 fn current_modifiers() -> Modifiers {
     unsafe {
         let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
@@ -5343,6 +5405,10 @@ fn vk_to_hotkey_name(vk: u32) -> Option<String> {
     }
 }
 
+#[cfg(target_os = "macos")]
+include!("macos/settings_ui.rs");
+
+#[cfg(windows)]
 fn loword_i16(l: isize) -> f32 {
     ((l as u16) as i16) as f32
 }
@@ -5351,6 +5417,7 @@ fn hiword_i16(l: isize) -> f32 {
     (((l >> 16) as u16) as i16) as f32
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn settings_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -5360,6 +5427,7 @@ unsafe extern "system" fn settings_wnd_proc(
     panel_proc(&SETTINGS_WIN, hwnd, msg, wparam, lparam)
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn file_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS || msg == WM_RBUTTONUP {
         let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -5368,10 +5436,12 @@ unsafe extern "system" fn file_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lp
     panel_proc(&FILE_WIN, hwnd, msg, wparam, lparam)
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn quick_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     panel_proc(&QUICK_WIN, hwnd, msg, wparam, lparam)
 }
 
+#[cfg(windows)]
 unsafe fn panel_proc(
     slot: &'static std::thread::LocalKey<RefCell<Option<Box<SettingsWindow>>>>,
     hwnd: HWND,
@@ -5737,6 +5807,7 @@ unsafe fn panel_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
+#[cfg(windows)]
 fn read_clipboard_text_simple() -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{
@@ -5793,12 +5864,13 @@ mod tests {
     }
 
     #[test]
+#[cfg(windows)]
     fn renders_all_settings_tabs_cleanly() {
         let out_dir = std::env::var("PIXEL_PAL_UI_AUDIT_DIR").ok();
         let w = 1040usize;
         let h = 1120usize;
         let ctx = Context::default();
-        install_windows_fonts(&ctx);
+        install_fonts(&ctx);
         let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
             .with_caching(false)
             .with_allow_raster_opt(true);
@@ -6124,6 +6196,7 @@ mod tests {
 }
 
 #[test]
+#[cfg(windows)]
 fn separate_quick_window_and_enter() {
     let (bus, _rx) = EventBus::new();
     let shared = Arc::new(Mutex::new(AppSettings::default()));

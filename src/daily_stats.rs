@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use chrono::{Datelike, Timelike};
 
 use crate::storage;
 
@@ -52,13 +52,13 @@ impl Default for DailyStatsData {
 }
 
 pub fn local_date_key() -> String {
-    let t = unsafe { GetLocalTime() };
-    format!("{:04}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay)
+    let t = chrono::Local::now();
+    format!("{:04}-{:02}-{:02}", t.year(), t.month(), t.day())
 }
 
 pub fn local_hour_min() -> (u16, u16) {
-    let t = unsafe { GetLocalTime() };
-    (t.wHour, t.wMinute)
+    let t = chrono::Local::now();
+    (t.hour() as u16, t.minute() as u16)
 }
 
 fn empty_day(date: String) -> DayStats {
@@ -254,30 +254,15 @@ pub fn format_day_label(date_key: &str, lang: &str) -> String {
 
 /// Formats Unix epoch milliseconds into local short date + HH:MM (matching JS toLocaleString).
 pub fn format_epoch_ms_short(epoch_ms: u64, lang: &str) -> String {
-    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-    use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
-    use windows::Win32::System::Time::FileTimeToSystemTime;
-
-    // Windows FILETIME epoch is 1601-01-01; offset from 1970-01-01 is 11644473600 seconds
-    let ft_100ns = (epoch_ms.saturating_mul(10_000)).saturating_add(116_444_736_000_000_000);
-    let ft = FILETIME {
-        dwLowDateTime: (ft_100ns & 0xFFFF_FFFF) as u32,
-        dwHighDateTime: (ft_100ns >> 32) as u32,
-    };
-    let mut local_ft = FILETIME::default();
-    let mut st = SYSTEMTIME::default();
-    unsafe {
-        if FileTimeToLocalFileTime(&ft, &mut local_ft).is_ok()
-            && FileTimeToSystemTime(&local_ft, &mut st).is_ok()
-        {
-            let mi = (st.wMonth.clamp(1, 12) - 1) as usize;
-            if lang == "en" {
-                const MOS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-                return format!("{} {}, {:02}:{:02}", MOS[mi], st.wDay, st.wHour, st.wMinute);
-            } else {
-                const MOS: [&str; 12] = ["янв.", "февр.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сент.", "окт.", "нояб.", "дек."];
-                return format!("{} {}, {:02}:{:02}", st.wDay, MOS[mi], st.wHour, st.wMinute);
-            }
+    if let Some(st) = i64::try_from(epoch_ms).ok().and_then(chrono::DateTime::from_timestamp_millis) {
+        let st = st.with_timezone(&chrono::Local);
+        let mi = (st.month().clamp(1, 12) - 1) as usize;
+        if lang == "en" {
+            const MOS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+            return format!("{} {}, {:02}:{:02}", MOS[mi], st.day(), st.hour(), st.minute());
+        } else {
+            const MOS: [&str; 12] = ["янв.", "февр.", "мар.", "апр.", "мая", "июн.", "июл.", "авг.", "сент.", "окт.", "нояб.", "дек."];
+            return format!("{} {}, {:02}:{:02}", st.day(), MOS[mi], st.hour(), st.minute());
         }
     }
     "—".to_string()

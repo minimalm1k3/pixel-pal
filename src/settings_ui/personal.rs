@@ -394,6 +394,9 @@ impl SettingsWindow {
         changed
     }
     pub(super) fn close_quick(&self) {
+        #[cfg(target_os = "macos")]
+        unsafe { pal_panel_close(self.hwnd); }
+        #[cfg(windows)]
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 self.hwnd,

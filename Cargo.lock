@@ -1304,6 +1304,7 @@ dependencies = [
 name = "pixel-pal"
 version = "2.2.3"
 dependencies = [
+ "cc",
  "chrono",
  "egui",
  "egui_software_backend",

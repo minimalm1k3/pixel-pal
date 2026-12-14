@@ -6,7 +6,7 @@ Pixel Pal has no accounts, analytics, telemetry or ads. The developer receives n
 
 ## Internet connections
 
-The Windows app connects only to GitHub, and only for updates:
+The Windows and macOS apps connects only to GitHub, and only for updates:
 
 - **Update check.** Shortly after launch, the app asks the GitHub API for the latest release. You can turn this off with "Auto-check for updates on startup" in the settings. You can also run the check by hand.
 - **Update download.** The new version is downloaded from GitHub Releases only when you choose to install it.
@@ -21,7 +21,9 @@ After you pair a device with a QR code or PIN, the app sends it the character's 
 
 ## Data on your computer
 
-Settings, custom characters, achievements, activity statistics, reminders and the optional memory are stored in `%APPDATA%\com.vaban.pixel-pal`. Memory is off until you enable it. Uninstalling the app does not delete this folder; you can delete it yourself.
+On macOS, data is stored in `~/Library/Application Support/com.vaban.pixel-pal`. Enabling launch at login creates `~/Library/LaunchAgents/com.vaban.pixel-pal.plist`. The app uses local system APIs for activity, clipboard and system metrics. When Music or Spotify is running, macOS may request Automation access for track details and playback controls.
+
+On Windows, settings, custom characters, achievements, activity statistics, reminders and the optional memory are stored in `%APPDATA%\com.vaban.pixel-pal`. Memory is off until you enable it. Uninstalling the app does not delete this folder; you can delete it yourself.
 
 - **Typing:** the app notices that a key was pressed, not which one, and never records text.
 - **Notifications, media and active windows:** read on your computer so the character can react to them.
@@ -40,7 +42,7 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 
 ## Подключения к интернету
 
-Приложение для Windows обращается только к GitHub и только за обновлениями:
+Приложения для Windows и macOS обращаются только к GitHub и только за обновлениями:
 
 - **Проверка обновлений.** Вскоре после запуска приложение запрашивает у GitHub API последний релиз. Это можно отключить в настройках: «Автопроверка обновлений при запуске». Проверку можно запустить и вручную.
 - **Загрузка обновления.** Новая версия скачивается с GitHub Releases, только когда вы сами решите её установить.
@@ -55,7 +57,9 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 
 ## Данные на вашем компьютере
 
-Настройки, свои персонажи, достижения, статистика активности, напоминания и память хранятся в `%APPDATA%\com.vaban.pixel-pal`. Память выключена, пока вы её не включите. При удалении приложения эта папка остаётся, её можно удалить вручную.
+В macOS данные хранятся в `~/Library/Application Support/com.vaban.pixel-pal`. При включении автозапуска создаётся файл `~/Library/LaunchAgents/com.vaban.pixel-pal.plist`. Приложение получает данные об активности, буфере обмена и нагрузке локально через системные функции. Когда запущена «Музыка» или Spotify, macOS может запросить разрешение на автоматизацию для получения сведений о треке и управления воспроизведением.
+
+В Windows настройки, свои персонажи, достижения, статистика активности, напоминания и память хранятся в `%APPDATA%\com.vaban.pixel-pal`. Память выключена, пока вы её не включите. При удалении приложения эта папка остаётся, её можно удалить вручную.
 
 - **Печать:** приложение замечает сам факт нажатия, но не знает, какая клавиша нажата, и не записывает текст.
 - **Уведомления, медиа и активные окна:** читаются на вашем компьютере, чтобы персонаж на них реагировал.

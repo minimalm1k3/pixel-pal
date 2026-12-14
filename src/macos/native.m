@@ -1,0 +1,441 @@
+#import <AppKit/AppKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <unistd.h>
+#import <CoreAudio/CoreAudio.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <ifaddrs.h>
+#import <arpa/inet.h>
+
+static NSString *string(const void *p, size_t n) {
+    return [[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @"";
+}
+static NSColor *color(uint32_t c) {
+    return [NSColor colorWithSRGBRed:(c>>24)/255. green:((c>>16)&255)/255.
+        blue:((c>>8)&255)/255. alpha:(c&255)/255.];
+}
+static CGContextRef bitmap(void *pixels,int w,int h) {
+    CGColorSpaceRef space = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+    CGContextRef ctx = CGBitmapContextCreate(pixels,w,h,8,w*4,space,
+        kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst);
+    CGColorSpaceRelease(space);
+    return ctx;
+}
+CGContextRef pal_canvas(int w,int h) {
+    CGContextRef ctx = bitmap(NULL,w,h);
+    if (ctx) {
+        CGContextTranslateCTM(ctx,0,h);
+        CGContextScaleCTM(ctx,1,-1);
+    }
+    return ctx;
+}
+void pal_free(CGContextRef c) { CGContextRelease(c); }
+void *pal_bytes(CGContextRef c) { return CGBitmapContextGetData(c); }
+
+void pal_shape(CGContextRef c,int kind,float x,float y,float w,float h,float r,float l,uint32_t rgba) {
+    CGRect rect=CGRectMake(x,y,w,h);
+    if (kind==0) { CGContextClearRect(c,rect); return; }
+    if (kind==7) { CGContextSaveGState(c); CGContextClipToRect(c,rect); return; }
+    if (kind==8) { CGContextRestoreGState(c); return; }
+    if (kind==9) {
+        CGContextSaveGState(c); CGContextTranslateCTM(c,x,y); CGContextRotateCTM(c,M_PI_4); return;
+    }
+    CGFloat red=(rgba>>24)/255.,green=((rgba>>16)&255)/255.,blue=((rgba>>8)&255)/255.,a=(rgba&255)/255.;
+    CGContextSetRGBFillColor(c,red,green,blue,a);
+    CGContextSetRGBStrokeColor(c,red,green,blue,a);
+    CGContextSetLineWidth(c,l);
+    if (kind==3 || kind==4) {
+        CGContextSetLineCap(c,kind==4?kCGLineCapRound:kCGLineCapButt);
+        CGContextMoveToPoint(c,x,y); CGContextAddLineToPoint(c,w,h); CGContextStrokePath(c);
+    } else if (kind>=5) {
+        CGContextAddEllipseInRect(c,CGRectMake(x-r,y-r,2*r,2*r));
+        CGContextDrawPath(c,kind==5?kCGPathFill:kCGPathStroke);
+    } else {
+        if (kind==2) rect=CGRectInset(rect,l/2,l/2);
+        if (CGRectIsEmpty(rect)) return;
+        if (r>0) {
+            r=MIN(r,MIN(rect.size.width,rect.size.height)/2);
+            CGPathRef path=CGPathCreateWithRoundedRect(rect,r,r,NULL);
+            CGContextAddPath(c,path); CGPathRelease(path);
+        } else CGContextAddRect(c,rect);
+        CGContextDrawPath(c,kind==1?kCGPathFill:kCGPathStroke);
+    }
+}
+void pal_bitmap(CGContextRef c,void *data,uint32_t sw,uint32_t sh,float x,float y,float w,float h,float a,bool linear) {
+    CGContextRef source=bitmap(data,sw,sh);
+    if (!source) return;
+    CGImageRef image=CGBitmapContextCreateImage(source);
+    CGContextSaveGState(c);
+    CGContextSetInterpolationQuality(c,linear?kCGInterpolationLow:kCGInterpolationNone);
+    CGContextSetAlpha(c,a);
+    CGContextTranslateCTM(c,x,y+h); CGContextScaleCTM(c,1,-1);
+    CGContextDrawImage(c,CGRectMake(0,0,w,h),image);
+    CGContextRestoreGState(c);
+    CGImageRelease(image); CGContextRelease(source);
+}
+typedef struct {float size; int weight,align; bool center,wrap,mono;} Format;
+void pal_text(CGContextRef c,const void *p,size_t n,const Format *f,float x,float y,float w,float h,uint32_t rgba,float *size) {
+    @autoreleasepool {
+        NSFontWeight wt=f->weight==2?NSFontWeightBold:f->weight?NSFontWeightSemibold:NSFontWeightRegular;
+        NSFont *font=f->mono?[NSFont monospacedSystemFontOfSize:f->size weight:wt]:[NSFont systemFontOfSize:f->size weight:wt];
+        NSMutableParagraphStyle *style=[NSMutableParagraphStyle new];
+        style.alignment=f->align==1?NSTextAlignmentCenter:f->align==2?NSTextAlignmentRight:NSTextAlignmentLeft;
+        style.lineBreakMode=f->wrap?NSLineBreakByWordWrapping:NSLineBreakByTruncatingTail;
+        NSDictionary *attrs=@{NSFontAttributeName:font,NSParagraphStyleAttributeName:style,NSForegroundColorAttributeName:color(rgba)};
+        NSString *s=string(p,n);
+        NSStringDrawingOptions opts=NSStringDrawingUsesLineFragmentOrigin|NSStringDrawingUsesFontLeading;
+        NSRect bounds=[s boundingRectWithSize:NSMakeSize(w,h) options:opts attributes:attrs];
+        if (size) {size[0]=ceil(bounds.size.width);size[1]=ceil(bounds.size.height);return;}
+        if (f->center) y+=MAX(0,(h-ceil(bounds.size.height))/2);
+        [NSGraphicsContext saveGraphicsState];
+        NSGraphicsContext.currentContext=[NSGraphicsContext graphicsContextWithCGContext:c flipped:YES];
+        [s drawWithRect:NSMakeRect(x,y,w,h) options:opts attributes:attrs];
+        [NSGraphicsContext restoreGraphicsState];
+    }
+}
+static NSSound *chime;
+void pal_sound(const void *p,size_t n) {
+    NSData *data=[NSData dataWithBytes:p length:n];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [chime stop]; chime=[[NSSound alloc] initWithData:data]; [chime play];
+    });
+}
+
+// The shared engine uses top-left coordinates in logical screen points.
+static CGFloat top(void) {return NSMaxY(NSScreen.screens.firstObject.frame);}
+static void rect(int *out,NSRect frame) {
+    out[0]=NSMinX(frame);out[1]=top()-NSMaxY(frame);out[2]=NSWidth(frame);out[3]=NSHeight(frame);
+}
+void pal_screen(int x,int y,int *out) {
+    NSScreen *best=NSScreen.screens.firstObject;
+    double distance=DBL_MAX;
+    for(NSScreen *s in NSScreen.screens) {
+        NSRect f=s.frame;
+        double dx=MAX(0,MAX(NSMinX(f)-x,x-NSMaxX(f)));
+        double dy=MAX(0,MAX(NSMinY(f)-(top()-y),(top()-y)-NSMaxY(f)));
+        if (dx*dx+dy*dy<distance) {best=s; distance=dx*dx+dy*dy;}
+    }
+    rect(out,best.frame);rect(out+4,best.visibleFrame);
+}
+void pal_cursor(int *out) {
+    NSPoint pos=NSEvent.mouseLocation;out[0]=pos.x;out[1]=top()-pos.y;
+}
+void pal_eat(int x,int y,int dx,uint64_t ms) {
+    CGWarpMouseCursorPosition(CGPointMake(x,y));
+    CGDisplayHideCursor(kCGDirectMainDisplay);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,ms*NSEC_PER_MSEC),dispatch_get_main_queue(),^{
+        CGDisplayShowCursor(kCGDirectMainDisplay);
+        CGWarpMouseCursorPosition(CGPointMake(x+dx,y));
+    });
+}
+bool pal_dark(void) {
+    return [[NSApp.effectiveAppearance bestMatchFromAppearancesWithNames:@[NSAppearanceNameAqua,NSAppearanceNameDarkAqua]] isEqual:NSAppearanceNameDarkAqua];
+}
+uint64_t pal_idle(void) {return 1000*CGEventSourceSecondsSinceLastEventType(kCGEventSourceStateCombinedSessionState,kCGAnyInputEventType);}
+uint32_t pal_count(int type) {return CGEventSourceCounterForEventType(kCGEventSourceStateCombinedSessionState,type);}
+bool pal_mic(void) {
+    AudioObjectPropertyAddress addr={kAudioHardwarePropertyDefaultInputDevice,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
+    AudioDeviceID dev=0; UInt32 size=sizeof(dev),running=0;
+    if(AudioObjectGetPropertyData(kAudioObjectSystemObject,&addr,0,NULL,&size,&dev))return false;
+    addr.mSelector=kAudioDevicePropertyDeviceIsRunningSomewhere;
+    return !AudioObjectGetPropertyData(dev,&addr,0,NULL,&size,&running) && running;
+}
+uint32_t pal_clip_seq(void) {@autoreleasepool {return (uint32_t)NSPasteboard.generalPasteboard.changeCount;}}
+bool pal_copy(const void *p,size_t n) {
+    NSPasteboard *pb=NSPasteboard.generalPasteboard;
+    [pb clearContents];return [pb setString:string(p,n) forType:NSPasteboardTypeString];
+}
+int pal_power(void) {
+    @autoreleasepool {
+        CFTypeRef info=IOPSCopyPowerSourcesInfo();
+        if (!info) return -1;
+        NSArray *items=CFBridgingRelease(IOPSCopyPowerSourcesList(info));
+        int value=-1;
+        for(id item in items) {
+            NSDictionary *d=(__bridge NSDictionary *)IOPSGetPowerSourceDescription(info,(__bridge CFTypeRef)item);
+            int max=[d[@"Max Capacity"] intValue];
+            if (max>0) {
+                value=100*[d[@"Current Capacity"] intValue]/max;
+                if ([d[@"Power Source State"] isEqual:@"AC Power"]) value+=256;
+                break;
+            }
+        }
+        CFRelease(info); return value;
+    }
+}
+char *pal_string(int key) {
+    @autoreleasepool {
+        NSString *s=nil;
+        if(key==5)s=NSProcessInfo.processInfo.hostName;
+        if(key==0)s=NSWorkspace.sharedWorkspace.frontmostApplication.localizedName;
+        if(key==1)s=[NSPasteboard.generalPasteboard stringForType:NSPasteboardTypeString];
+        if(key==2) {
+            struct ifaddrs *list=NULL;
+            NSMutableArray *ips=[NSMutableArray new];
+            if(!getifaddrs(&list)) {
+                for(struct ifaddrs *p=list;p;p=p->ifa_next) {
+                    if(!p->ifa_addr || p->ifa_addr->sa_family!=AF_INET)continue;
+                    char buf[INET_ADDRSTRLEN];
+                    if(inet_ntop(AF_INET,&((struct sockaddr_in*)p->ifa_addr)->sin_addr,buf,sizeof(buf)))
+                        [ips addObject:[NSString stringWithUTF8String:buf]];
+                }
+                freeifaddrs(list);
+            }
+            s=[ips componentsJoinedByString:@" "];
+        }
+        if(key==3)s=[[[NSWorkspace.sharedWorkspace.runningApplications valueForKey:@"localizedName"] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF != nil AND SELF != %@",NSNull.null]] componentsJoinedByString:@"\n"];
+        return s?strdup(s.UTF8String):NULL;
+    }
+}
+bool pal_trash(const void *p,size_t n) {
+    NSURL *url=[NSURL fileURLWithPath:string(p,n)];
+    return [NSFileManager.defaultManager trashItemAtURL:url resultingItemURL:NULL error:NULL];
+}
+
+
+#import <IOKit/IOKitLib.h>
+#import <mach/mach.h>
+#import <net/if.h>
+#import <sys/mount.h>
+#import <Carbon/Carbon.h>
+
+uint32_t pal_devices(bool audio) {
+    if(audio) {
+        AudioObjectPropertyAddress addr={kAudioHardwarePropertyDevices,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
+        UInt32 size=0;
+        AudioObjectGetPropertyDataSize(kAudioObjectSystemObject,&addr,0,NULL,&size);
+        return size/sizeof(AudioDeviceID);
+    }
+    uint32_t count=0;io_iterator_t it;
+    if(!IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching("IOHIDDevice"),&it)) {
+        io_object_t obj;
+        while((obj=IOIteratorNext(it))) {count++;IOObjectRelease(obj);}
+        IOObjectRelease(it);
+    }
+    return count;
+}
+bool pal_disk(const void *p,size_t n,uint64_t *v) {
+    @autoreleasepool {
+        struct statfs fs;
+        if(statfs(string(p,n).fileSystemRepresentation,&fs))return false;
+        v[0]=fs.f_bavail*fs.f_bsize;v[1]=fs.f_blocks*fs.f_bsize;return true;
+    }
+}
+void pal_metrics(uint64_t *v) {
+    @autoreleasepool {
+        host_cpu_load_info_data_t cpu={0};mach_msg_type_number_t n=HOST_CPU_LOAD_INFO_COUNT;
+        mach_port_t host=mach_host_self();
+        host_statistics(host,HOST_CPU_LOAD_INFO,(host_info_t)&cpu,&n);
+        v[0]=(uint64_t)cpu.cpu_ticks[CPU_STATE_USER]+cpu.cpu_ticks[CPU_STATE_SYSTEM]+cpu.cpu_ticks[CPU_STATE_NICE];
+        v[1]=v[0]+cpu.cpu_ticks[CPU_STATE_IDLE];
+        vm_statistics64_data_t vm={0};n=HOST_VM_INFO64_COUNT;
+        host_statistics64(host,HOST_VM_INFO64,(host_info64_t)&vm,&n);
+        mach_port_deallocate(mach_task_self(),host);
+        v[2]=(uint64_t)vm_page_size*(vm.active_count+vm.wire_count+vm.compressor_page_count);
+        v[3]=NSProcessInfo.processInfo.physicalMemory;
+        v[6]=NSProcessInfo.processInfo.systemUptime;
+        struct ifaddrs *list=NULL;
+        if(!getifaddrs(&list)) {
+            for(struct ifaddrs *p=list;p;p=p->ifa_next) {
+                if(!p->ifa_addr||p->ifa_addr->sa_family!=AF_LINK||!p->ifa_data||(p->ifa_flags&IFF_LOOPBACK))continue;
+                struct if_data *d=p->ifa_data;
+                v[4]+=d->ifi_ibytes;v[5]+=d->ifi_obytes;
+            }
+            freeifaddrs(list);
+        }
+        io_iterator_t it;
+        if(!IOServiceGetMatchingServices(kIOMainPortDefault,IOServiceMatching("IOBlockStorageDriver"),&it)){
+            io_object_t obj;
+            while((obj=IOIteratorNext(it))){
+                NSDictionary *d=CFBridgingRelease(IORegistryEntryCreateCFProperty(obj,CFSTR("Statistics"),NULL,0));
+                v[7]+=[d[@"Bytes (Read)"] unsignedLongLongValue];v[8]+=[d[@"Bytes (Write)"] unsignedLongLongValue];
+                IOObjectRelease(obj);
+            }
+            IOObjectRelease(it);
+        }
+    }
+}
+bool pal_fullscreen(void) {
+    pid_t pid=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+    if(pid==getpid())return false;
+    NSArray *windows=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
+    for (NSDictionary *win in windows) {
+        if([win[@"kCGWindowOwnerPID"] intValue]!=pid || [win[@"kCGWindowLayer"] intValue]!=0)continue;
+        CGRect bounds;
+        if(!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)win[@"kCGWindowBounds"],&bounds))continue;
+        for(NSScreen *screen in NSScreen.screens){
+            int f[4];rect(f,screen.frame);
+            if(CGRectContainsRect(bounds,CGRectMake(f[0]+1,f[1]+1,f[2]-2,f[3]-2)))return true;
+        }
+    }
+    return false;
+}
+
+extern bool rust_start(void);
+extern void rust_event(int,int,float);
+extern void rust_files(const char **,size_t);
+extern void rust_panel(int,int,float,float,uint32_t,const void *,size_t);
+static NSPanel *overlays[4];
+static NSWindow *panels[3];
+static NSStatusItem *statusItem;
+static EventHotKeyRef keys[4];
+static const int codes[]={
+65,83,68,70,72,71,90,88,67,86,0,66,81,87,69,82,89,84,49,50,51,52,54,53,187,57,55,189,56,48,221,79,
+85,219,73,80,13,76,74,222,75,186,220,188,191,78,77,190,9,32,192,8,0,27,0,0,0,0,0,0,0,0,0,0,
+128,110,0,106,0,107,0,0,0,0,0,111,13,0,109,129,130,0,96,97,98,99,100,101,102,103,0,104,105,0,0,0,0,0,
+116,117,118,114,119,120,0,122,0,124,127,125,0,121,0,123,0,126,45,36,33,46,115,35,113,34,112,37,39,40,38
+};
+bool pal_bind(int id,uint32_t mods,uint32_t vk){
+    int i=id-1001;if(i<0||i>3)return false;
+    EventHotKeyRef next=NULL;
+    if(vk){
+        int k=0;
+        while(k<sizeof(codes)/sizeof(int)&&codes[k]!=vk)k++;
+        if(k==sizeof(codes)/sizeof(int))return false;
+        EventHotKeyID hot={'PPal',(UInt32)id};
+        if(RegisterEventHotKey(k,mods,hot,GetApplicationEventTarget(),0,&next))return false;
+    }
+    if(keys[i])UnregisterEventHotKey(keys[i]);
+    keys[i]=next;return true;
+}
+static OSStatus shortcut(EventHandlerCallRef handler,EventRef e,void *user) {
+    EventHotKeyID key;
+    if(GetEventParameter(e,kEventParamDirectObject,typeEventHotKeyID,NULL,sizeof(key),NULL,&key))return eventNotHandledErr;
+    rust_event(10,key.id,0);return noErr;
+}
+uint32_t pal_mods(void) {return (uint32_t)(NSEvent.modifierFlags>>16);}
+@interface PalView : NSView <NSDraggingDestination>
+@property int panel;
+@end
+@implementation PalView
+- (BOOL)isFlipped{return YES;}
+- (BOOL)acceptsFirstResponder{return YES;}
+- (BOOL)acceptsFirstMouse:(NSEvent*)e{return YES;}
+- (void)pointer:(NSEvent*)e kind:(int)kind {
+    NSPoint pos=[self convertPoint:e.locationInWindow fromView:nil];
+    if(self.panel>=0)rust_panel(self.panel,kind,pos.x,pos.y,0,NULL,0);
+    else if(kind==2||kind==3)rust_event(kind==2?1:3,0,0);
+}
+- (void)mouseDown:(NSEvent*)e{[self pointer:e kind:2];}
+- (void)mouseUp:(NSEvent*)e{[self pointer:e kind:3];}
+- (void)mouseMoved:(NSEvent*)e{[self pointer:e kind:1];}
+- (void)mouseDragged:(NSEvent*)e{if(self.panel<0)rust_event(2,0,0);else [self mouseMoved:e];}
+- (void)rightMouseUp:(NSEvent*)e{if(self.panel<0)rust_event(4,0,0);}
+- (void)scrollWheel:(NSEvent*)e{
+    float factor=e.hasPreciseScrollingDeltas?1:42;
+    if(self.panel>=0)rust_panel(self.panel,4,e.scrollingDeltaX*factor,e.scrollingDeltaY*factor,0,NULL,0);
+    else rust_event((e.modifierFlags&(NSEventModifierFlagCommand|NSEventModifierFlagControl))?6:5,0,e.scrollingDeltaY*factor);
+}
+- (void)key:(NSEvent*)e kind:(int)kind {
+    if(self.panel<0)return;
+    const char *s=e.characters.UTF8String;
+    rust_panel(self.panel,kind,0,0,e.keyCode<sizeof(codes)/sizeof(int)?codes[e.keyCode]:0,s,s?strlen(s):0);
+}
+- (void)keyDown:(NSEvent*)e{[self key:e kind:5];}
+- (void)keyUp:(NSEvent*)e{[self key:e kind:6];}
+- (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender{rust_event(7,0,0);return NSDragOperationCopy;}
+- (void)draggingExited:(id<NSDraggingInfo>)sender{rust_event(8,0,0);}
+- (BOOL)performDragOperation:(id<NSDraggingInfo>)sender{
+    rust_event(8,0,0);
+    NSArray *urls=[sender.draggingPasteboard readObjectsForClasses:@[NSURL.class] options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    if(!urls.count)return NO;
+    const char **files=calloc(urls.count,sizeof(char*));
+    if(!files)return NO;
+    for(NSUInteger i=0;i<urls.count;i++)files[i]=[urls[i] fileSystemRepresentation];
+    rust_files(files,urls.count);free(files);return YES;
+}
+@end
+@interface PalWindow:NSWindow
+@end
+@implementation PalWindow
+- (BOOL)canBecomeKeyWindow{return YES;}
+@end
+static PalView *viewFor(int id){
+    PalView *v=[PalView new];v.panel=id;v.wantsLayer=YES;
+    v.layer.magnificationFilter=@"nearest";v.layer.minificationFilter=@"nearest";
+    return v;
+}
+static void display(NSWindow *window,CGContextRef c){
+    CGImageRef image=CGBitmapContextCreateImage(c);
+    window.contentView.layer.contents=(__bridge id)image;
+    CGImageRelease(image);
+}
+void pal_present(CGContextRef canvas,int id,int x,int y,float alpha,bool interactive){
+    if(!canvas){if(overlays[id].visible)[overlays[id] orderOut:nil];return;}
+    NSRect frame=NSMakeRect(x,top()-y-CGBitmapContextGetHeight(canvas),CGBitmapContextGetWidth(canvas),CGBitmapContextGetHeight(canvas));
+    NSPanel *panel=overlays[id];
+    if(!panel){
+        panel=[[NSPanel alloc] initWithContentRect:frame styleMask:NSWindowStyleMaskBorderless|NSWindowStyleMaskNonactivatingPanel backing:NSBackingStoreBuffered defer:NO];
+        panel.opaque=NO;panel.backgroundColor=NSColor.clearColor;panel.hasShadow=NO;panel.hidesOnDeactivate=NO;
+        panel.level=NSFloatingWindowLevel+id;
+        panel.collectionBehavior=NSWindowCollectionBehaviorCanJoinAllSpaces|NSWindowCollectionBehaviorFullScreenAuxiliary|NSWindowCollectionBehaviorStationary;
+        panel.contentView=viewFor(-1);
+        if(id==0)[panel.contentView registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+        overlays[id]=panel;
+    }
+    if(!NSEqualRects(panel.frame,frame))[panel setFrame:frame display:NO];
+    panel.alphaValue=alpha;panel.ignoresMouseEvents=!interactive;
+    display(panel,canvas);
+    if(!panel.visible)[panel orderFrontRegardless];
+}
+void pal_panel_frame(int id,void *pixels,size_t w,size_t h){
+    // Snapshot egui's transient buffer before returning to Rust.
+    CGContextRef ctx=bitmap(NULL,(int)w,(int)h);
+    if(!ctx)return;
+    memcpy(CGBitmapContextGetData(ctx),pixels,w*h*4);
+    display(panels[id],ctx);CGContextRelease(ctx);
+}
+void pal_panel_close(int id){dispatch_async(dispatch_get_main_queue(),^{[panels[id] close];});}
+void pal_panel_open(int id,int x,int y,int w,int h,bool en){
+    if(!panels[id]){
+        NSUInteger style=id?NSWindowStyleMaskBorderless:NSWindowStyleMaskTitled|NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable;
+        NSWindow *panel=[[PalWindow alloc] initWithContentRect:NSMakeRect(0,0,w,h) styleMask:style backing:NSBackingStoreBuffered defer:NO];
+        panel.releasedWhenClosed=NO;panel.acceptsMouseMovedEvents=YES;
+        panel.title=en?@"Pixel Pal — Settings":@"Pixel Pal — Настройки";
+        panel.contentView=viewFor(id);[panel makeFirstResponder:panel.contentView];
+        if(id){panel.level=NSFloatingWindowLevel+4;panel.backgroundColor=NSColor.clearColor;panel.opaque=NO;}
+        else{panel.contentMinSize=NSMakeSize(680,480);[panel center];[panel setFrameAutosaveName:@"PixelPalSettings"];}
+        panels[id]=panel;
+        [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowWillCloseNotification object:panel queue:nil usingBlock:^(NSNotification *note){
+            rust_panel(id,9,0,0,0,NULL,0);panels[id]=nil;
+        }];
+    }
+    if(id)[panels[id] setFrame:NSMakeRect(x,top()-y-h,w,h) display:NO];
+    [NSApp activateIgnoringOtherApps:YES];[panels[id] makeKeyAndOrderFront:nil];
+}
+@interface PalDelegate:NSObject<NSApplicationDelegate>
+@end
+@implementation PalDelegate
+- (void)command:(NSMenuItem *)item{if(item.tag==9)[NSApp terminate:nil];else rust_event(10,(int)item.tag,0);}
+- (void)applicationDidFinishLaunching:(NSNotification*)n{
+    EventTypeSpec spec={kEventClassKeyboard,kEventHotKeyPressed};
+    InstallApplicationEventHandler(shortcut,1,&spec,NULL,NULL);
+    if(!rust_start()){[NSApp terminate:nil];return;}
+    statusItem=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
+    statusItem.button.title=@"Pixel Pal";
+    extern void rust_menu(void);
+    rust_menu();
+    [NSTimer scheduledTimerWithTimeInterval:1./60 repeats:YES block:^(NSTimer *timer){
+        rust_event(0,0,0);
+    }];
+    [NSTimer scheduledTimerWithTimeInterval:0.055 repeats:YES block:^(NSTimer *timer){
+        for(int i=0;i<3;i++)if(panels[i].visible&&!panels[i].miniaturized){
+            NSSize size=panels[i].contentView.bounds.size;
+            rust_panel(i,0,size.width,size.height,0,NULL,0);
+        }
+    }];
+}
+- (void)applicationWillTerminate:(NSNotification*)n{rust_event(11,0,0);}
+@end
+void pal_menu(int id,const void *p,size_t n){
+    if(id==0){statusItem.menu=[NSMenu new];return;}
+    NSMenuItem *item=[statusItem.menu addItemWithTitle:string(p,n) action:@selector(command:) keyEquivalent:@""];
+    item.target=NSApp.delegate;item.tag=id;
+}
+void pal_run(void){
+    @autoreleasepool {
+        [NSApplication sharedApplication];[NSApp setActivationPolicy:NSApplicationActivationPolicyAccessory];
+        static PalDelegate *delegate; delegate=[PalDelegate new];NSApp.delegate=delegate;
+        [NSApp run]; (void)delegate;
+    }
+}
+

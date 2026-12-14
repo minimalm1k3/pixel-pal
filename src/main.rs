@@ -1,35 +1,54 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 #![allow(dead_code)]
 
 mod achievements;
 mod activity;
 mod activity_sprites;
+#[cfg_attr(target_os = "macos", path = "macos/audio_beat.rs")]
 mod audio_beat;
 mod companion;
 mod cursor_finder;
+#[cfg_attr(target_os = "macos", path = "macos/d2d.rs")]
 mod d2d;
 mod daily_stats;
 mod events;
 mod file_actions;
 mod i18n;
 mod memory;
+#[cfg_attr(target_os = "macos", path = "macos/notifications.rs")]
 mod notifications;
+mod pointer;
 mod radial_menu;
 mod reminders;
 mod remote_display;
+#[cfg_attr(target_os = "macos", path = "macos/screenshot.rs")]
 mod screenshot;
+#[cfg(windows)]
 mod screenshot_ui;
 mod settings_ui;
 mod skin_engine;
 mod skins;
 mod sound;
 mod storage;
+#[cfg_attr(target_os = "macos", path = "macos/sys_monitor.rs")]
 mod sys_monitor;
 mod sys_monitor_fmt;
 mod updater;
 mod watcher;
+#[cfg_attr(target_os = "macos", path = "macos/win_monitor.rs")]
 mod win_monitor;
 
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+fn main() { macos::run(); }
+
+#[cfg(windows)]
+fn main() { desktop::run(); }
+
+#[cfg(windows)]
+mod desktop {
+use super::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -296,7 +315,7 @@ fn parse_cli_hub_arg() -> Option<HubTab> {
     None
 }
 
-fn main() {
+pub(super) fn run() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
@@ -1769,91 +1788,7 @@ unsafe extern "system" fn main_wnd_proc(
                     app.mouse_tracked = true;
                 }
 
-                // Active Pixel Hub resize drag
-                if let Some(dir) = app.companion.hub_resizing {
-                    let cur = win_monitor::get_cursor_pos();
-                    let d = app.companion.dpi_scale.max(1.0);
-                    let dx = (cur.0 - app.companion.hub_resize_start_cursor.0) as f32 / d;
-                    let dy = (cur.1 - app.companion.hub_resize_start_cursor.1) as f32 / d;
-                    let (sw, sh) = app.companion.hub_resize_start_size;
-                    let mut next_w = sw as f32;
-                    let mut next_h = sh as f32;
-                    match dir {
-                        HubResizeDir::W => next_w -= dx,
-                        HubResizeDir::E => next_w += dx,
-                        HubResizeDir::N => next_h -= dy,
-                        HubResizeDir::NW => {
-                            next_w -= dx;
-                            next_h -= dy;
-                        }
-                        HubResizeDir::NE => {
-                            next_w += dx;
-                            next_h -= dy;
-                        }
-                        HubResizeDir::SW => {
-                            next_w -= dx;
-                            next_h += dy;
-                        }
-                    }
-                    let max_w = ((app.companion.win_w as f32 / d) * 0.96).floor().clamp(210.0, 680.0);
-                    let max_h = ((app.companion.win_h as f32 / d) * 0.66).floor().clamp(150.0, 480.0);
-                    app.companion.settings.hub_width = Some(next_w.round().clamp(210.0, max_w) as u32);
-                    app.companion.settings.hub_height = Some(next_h.round().clamp(130.0, max_h) as u32);
-                    app.present_main();
-                    return;
-                }
-
-                if app.companion.dragging {
-                    let cur = win_monitor::get_cursor_pos();
-                    let wa = win_monitor::get_monitor_work_area_for_point(cur.0, cur.1);
-                    let dx = cur.0 - app.companion.drag_start_cursor.0;
-                    let dy = cur.1 - app.companion.drag_start_cursor.1;
-                    if (dx as f32).hypot(dy as f32) > 4.0 {
-                        app.companion.drag_moved = true;
-                    }
-                    let min_x = wa.work.x - (app.companion.win_w * 33 / 100);
-                    let max_x = wa.work.x + wa.work.w - (app.companion.win_w * 67 / 100);
-                    let min_y = wa.work.y - (app.companion.win_h * 64 / 100);
-                    let max_y = wa.monitor.y + wa.monitor.h - app.companion.win_h + 16;
-                    app.companion.win_x = (app.companion.drag_start_win.0 + dx).clamp(min_x, max_x.max(min_x));
-                    app.companion.win_y = (app.companion.drag_start_win.1 + dy).clamp(min_y, max_y.max(min_y));
-
-                    // Track shake velocity for dizzy easter egg & throw velocity
-                    let now = Instant::now();
-                    if let Some(&(_, px, _)) = app.companion.drag_samples.back() {
-                        let step_dx = (cur.0 - px) as f32;
-                        if step_dx.abs() > 14.0 {
-                            app.companion.shake_accum += step_dx.abs();
-                            if app.companion.shake_accum > 420.0 {
-                                app.companion.shake_accum = 0.0;
-                                app.companion.drag_dizzy_triggered = true;
-                                let lang = app.companion.lang();
-                                app.companion.set_mood(skin_engine::CompanionMood::Dizzy, 4000);
-                                app.companion.show_bubble(companion::BubbleState {
-                                    badge: i18n::tr(lang, "Укачало!", "So Dizzy!").to_string(),
-                                    title: String::new(),
-                                    text: i18n::pick_lang(lang, i18n::DIZZY_RU, i18n::DIZZY_EN).to_string(),
-                                    color_swatch: None,
-                                    accent_border: None,
-                                    actions: Vec::new(),
-                                    copyable_text: None,
-                                    click_notif: None,
-                                    click_open_settings_tab: None,
-                                    click_open_hub_tab: None,
-                                    expires_at: Some(now + Duration::from_secs(4)),
-                                    is_break: false,
-                                });
-                            }
-                        }
-                    }
-                    app.companion.drag_samples.push_back((now, cur.0, cur.1));
-                    while app.companion.drag_samples.len() > 2
-                        && now.duration_since(app.companion.drag_samples.front().unwrap().0)
-                            > Duration::from_millis(95)
-                    {
-                        app.companion.drag_samples.pop_front();
-                    }
-
+                if app.companion.pointer_motion(win_monitor::get_cursor_pos()) {
                     app.present_main();
                     app.update_hud();
                     return;
@@ -2005,58 +1940,7 @@ unsafe extern "system" fn main_wnd_proc(
                     return;
                 }
 
-                let moved_dist = ((app.companion.win_x - app.companion.drag_start_win.0) as f32)
-                    .hypot((app.companion.win_y - app.companion.drag_start_win.1) as f32);
-
-                if app.companion.settings.dock_to_taskbar {
-                    // Exact v1.8.2 velocity calculation (physical px/sec over 95ms window)
-                    let now_up = Instant::now();
-                    let mut vx = 0.0f32;
-                    let mut vy = 0.0f32;
-                    if app.companion.drag_samples.len() >= 2 {
-                        let first = app.companion.drag_samples.front().unwrap();
-                        let last = app.companion.drag_samples.back().unwrap();
-                        let dt_sec = last.0.duration_since(first.0).as_secs_f32();
-                        let stale_ms = now_up.duration_since(last.0).as_millis();
-                        if stale_ms <= 80 && dt_sec >= 0.008 {
-                            vx = (last.1 - first.1) as f32 / dt_sec;
-                            vy = (last.2 - first.2) as f32 / dt_sec;
-                        }
-                    }
-                    app.companion.drag_samples.clear();
-                    app.companion.launch_throw_or_drop(wa, vx, vy);
-                } else {
-                    app.companion.drag_samples.clear();
-                    app.companion.save_position();
-                }
-
-                // Occasional comment on relocating far across the screen without getting dizzy (matching v1.8.2)
-                let now = Instant::now();
-                if !app.companion.drag_dizzy_triggered
-                    && moved_dist > 180.0
-                    && !app.companion.flying
-                    && !app.companion.settings.dnd
-                    && now.duration_since(app.companion.last_drag_remark) >= Duration::from_secs(45)
-                {
-                    app.companion.last_drag_remark = now;
-                    let lang = app.companion.lang();
-                    app.companion.set_mood(skin_engine::CompanionMood::Surprised, 1400);
-                    app.companion.show_bubble(companion::BubbleState {
-                        badge: i18n::tr(lang, "Переезд", "Relocating").to_string(),
-                        title: String::new(),
-                        text: i18n::pick_lang(lang, i18n::DRAG_RU, i18n::DRAG_EN).to_string(),
-                        color_swatch: None,
-                        accent_border: None,
-                        actions: Vec::new(),
-                        copyable_text: None,
-                        click_notif: None,
-                        click_open_settings_tab: None,
-                        click_open_hub_tab: None,
-                        expires_at: Some(now + Duration::from_secs(3)),
-                        is_break: false,
-                    });
-                }
-
+                app.companion.finish_drag(wa);
                 app.adjust_timer_rate();
                 app.present_main();
                 app.update_hud();
@@ -2153,4 +2037,6 @@ unsafe extern "system" fn main_wnd_proc(
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
 }

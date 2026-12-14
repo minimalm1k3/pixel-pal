@@ -1,0 +1,291 @@
+use std::ffi::c_void;
+include!("../draw_types.rs");
+include!("../pixel_widgets.rs");
+
+type Canvas = *mut c_void;
+extern "C" {
+    fn pal_canvas(w: i32, h: i32) -> Canvas;
+    fn pal_free(canvas: Canvas);
+    fn pal_bytes(canvas: Canvas) -> *const u8;
+    fn pal_shape(
+        canvas: Canvas,
+        kind: i32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        r: f32,
+        line: f32,
+        color: u32,
+    );
+    fn pal_bitmap(
+        canvas: Canvas,
+        ptr: *const u8,
+        sw: u32,
+        sh: u32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        a: f32,
+        linear: bool,
+    );
+    fn pal_text(
+        canvas: Canvas,
+        ptr: *const u8,
+        len: usize,
+        fmt: &Format,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        color: u32,
+        size: *mut f32,
+    );
+    fn pal_present(canvas: Canvas, id: i32, x: i32, y: i32, alpha: f32, interactive: bool);
+}
+impl ColorF {
+    fn packed(self) -> u32 {
+        u32::from_be_bytes([self.r, self.g, self.b, self.a].map(|v| (v * 255.).round() as u8))
+    }
+}
+#[repr(C)]
+pub struct Format {
+    size: f32,
+    weight: i32,
+    align: i32,
+    center: bool,
+    wrap: bool,
+    mono: bool,
+}
+pub struct D2dContext;
+impl D2dContext {
+    pub fn new() -> Result<Self, String> {
+        Ok(Self)
+    }
+    pub fn make_text_format(
+        &self,
+        family: &str,
+        size: f32,
+        bold: bool,
+        semibold: bool,
+        align: TextAlign,
+        center: bool,
+        wrap: bool,
+    ) -> Result<Format, String> {
+        Ok(Format {
+            size,
+            weight: if bold { 2 } else { semibold as i32 },
+            align: align as i32,
+            center,
+            wrap,
+            mono: family.contains("Consolas"),
+        })
+    }
+    pub fn measure_text(&self, t: &str, f: &Format, w: f32, h: f32) -> (f32, f32) {
+        let mut size = [0.; 2];
+        unsafe {
+            pal_text(
+                std::ptr::null_mut(),
+                t.as_ptr(),
+                t.len(),
+                f,
+                0.,
+                0.,
+                w,
+                h,
+                0,
+                size.as_mut_ptr(),
+            )
+        };
+        (size[0], size[1])
+    }
+}
+// The bitmap owns its pixels. AppKit takes a snapshot before the next draw.
+pub struct LayeredSurface {
+    canvas: Canvas,
+    pub width: i32,
+    pub height: i32,
+}
+impl Drop for LayeredSurface {
+    fn drop(&mut self) {
+        unsafe { pal_free(self.canvas) }
+    }
+}
+impl LayeredSurface {
+    pub fn new(_: &D2dContext, width: i32, height: i32) -> Result<Self, String> {
+        if width <= 0 || height <= 0 {
+            return Err("Invalid surface size".into());
+        }
+        let canvas = unsafe { pal_canvas(width, height) };
+        if canvas.is_null() {
+            return Err("Bitmap allocation failed".into());
+        }
+        Ok(Self {
+            canvas,
+            width,
+            height,
+        })
+    }
+    pub fn resize_if_needed(&mut self, ctx: &D2dContext, w: i32, h: i32) -> Result<(), String> {
+        if (w, h) != (self.width, self.height) {
+            *self = Self::new(ctx, w, h)?
+        }
+        Ok(())
+    }
+    pub fn copy_bgra_bytes(&self) -> Vec<u8> {
+        unsafe {
+            std::slice::from_raw_parts(
+                pal_bytes(self.canvas),
+                self.width as usize * self.height as usize * 4,
+            )
+            .to_vec()
+        }
+    }
+    pub fn present(&self, id: i32, x: i32, y: i32, alpha: f32, interactive: bool) {
+        unsafe { pal_present(self.canvas, id, x, y, alpha, interactive) }
+    }
+    pub fn hide(id: i32) {
+        unsafe { pal_present(std::ptr::null_mut(), id, 0, 0, 0., false) }
+    }
+    pub fn begin_draw(&self) {
+        unsafe {
+            pal_shape(
+                self.canvas,
+                0,
+                0.,
+                0.,
+                self.width as f32,
+                self.height as f32,
+                0.,
+                0.,
+                0,
+            )
+        }
+    }
+    pub fn end_draw_to_dib(&self) -> Result<(), String> {
+        Ok(())
+    }
+    pub fn draw_text(&self, t: &str, f: &Format, x: f32, y: f32, w: f32, h: f32, c: ColorF) {
+        unsafe {
+            pal_text(
+                self.canvas,
+                t.as_ptr(),
+                t.len(),
+                f,
+                x,
+                y,
+                w,
+                h,
+                c.packed(),
+                std::ptr::null_mut(),
+            )
+        }
+    }
+    pub fn draw_polyline_round(
+        &self,
+        ctx: &D2dContext,
+        pts: &[(f32, f32)],
+        ox: f32,
+        oy: f32,
+        l: f32,
+        c: ColorF,
+    ) {
+        for pair in pts.windows(2) {
+            self.draw_line_round(
+                ctx,
+                ox + pair[0].0,
+                oy + pair[0].1,
+                ox + pair[1].0,
+                oy + pair[1].1,
+                l,
+                c,
+            )
+        }
+    }
+    pub fn fill_rect(&self, x: f32, y: f32, w: f32, h: f32, c: ColorF) {
+        unsafe { pal_shape(self.canvas, 1, x, y, w, h, 0., 0., c.packed()) }
+    }
+    pub fn stroke_rect(&self, x: f32, y: f32, w: f32, h: f32, l: f32, c: ColorF) {
+        unsafe { pal_shape(self.canvas, 2, x, y, w, h, 0., l, c.packed()) }
+    }
+    pub fn fill_rounded_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, c: ColorF) {
+        unsafe { pal_shape(self.canvas, 1, x, y, w, h, r, 0., c.packed()) }
+    }
+    pub fn stroke_rounded_rect(&self, x: f32, y: f32, w: f32, h: f32, r: f32, l: f32, c: ColorF) {
+        unsafe { pal_shape(self.canvas, 2, x, y, w, h, r, l, c.packed()) }
+    }
+    pub fn draw_line(&self, x: f32, y: f32, w: f32, h: f32, l: f32, c: ColorF) {
+        unsafe { pal_shape(self.canvas, 3, x, y, w, h, 0., l, c.packed()) }
+    }
+    pub fn draw_line_round(
+        &self,
+        _: &D2dContext,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        l: f32,
+        c: ColorF,
+    ) {
+        unsafe { pal_shape(self.canvas, 4, x, y, w, h, 0., l, c.packed()) }
+    }
+    pub fn fill_circle(&self, x: f32, y: f32, r: f32, c: ColorF) {
+        unsafe { pal_shape(self.canvas, 5, x, y, 0., 0., r, 0., c.packed()) }
+    }
+    pub fn stroke_circle(&self, x: f32, y: f32, r: f32, l: f32, c: ColorF) {
+        unsafe { pal_shape(self.canvas, 6, x, y, 0., 0., r, l, c.packed()) }
+    }
+    pub fn push_clip(&self, x: f32, y: f32, w: f32, h: f32) {
+        unsafe { pal_shape(self.canvas, 7, x, y, w, h, 0., 0., 0) }
+    }
+    pub fn pop_clip(&self) {
+        unsafe { pal_shape(self.canvas, 8, 0., 0., 0., 0., 0., 0., 0) }
+    }
+    pub fn begin_diamond(&self, x: f32, y: f32) {
+        unsafe { pal_shape(self.canvas, 9, x, y, 0., 0., 0., 0., 0) }
+    }
+    pub fn end_diamond(&self) {
+        unsafe { pal_shape(self.canvas, 8, 0., 0., 0., 0., 0., 0., 0) }
+    }
+    pub fn draw_pbgra_nearest(
+        &self,
+        sw: u32,
+        sh: u32,
+        data: &[u8],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        a: f32,
+    ) {
+        if sw > 0
+            && sh > 0
+            && (sw as usize)
+                .checked_mul(sh as usize)
+                .is_some_and(|n| n <= data.len() / 4)
+        {
+            unsafe { pal_bitmap(self.canvas, data.as_ptr(), sw, sh, x, y, w, h, a, false) }
+        }
+    }
+    pub fn draw_pbgra_linear(
+        &self,
+        sw: u32,
+        sh: u32,
+        data: &[u8],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        a: f32,
+    ) {
+        if sw > 0
+            && sh > 0
+            && (sw as usize)
+                .checked_mul(sh as usize)
+                .is_some_and(|n| n <= data.len() / 4)
+        {
+            unsafe { pal_bitmap(self.canvas, data.as_ptr(), sw, sh, x, y, w, h, a, true) }
+        }
+    }
+}

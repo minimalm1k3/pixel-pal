@@ -1,21 +1,29 @@
 use serde::Serialize;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
+#[cfg(windows)]
 use windows::core::{PCWSTR, PWSTR};
+#[cfg(windows)]
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus,
 };
+#[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, ERROR_NO_MORE_ITEMS};
+#[cfg(windows)]
 use windows::Win32::System::Registry::{
     RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER,
     KEY_ENUMERATE_SUB_KEYS, KEY_READ, REG_QWORD,
 };
+#[cfg(windows)]
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
@@ -126,6 +134,7 @@ pub struct ActivityTracker {
 impl ActivityTracker {
     pub fn new() -> Self {
         // Prime GetAsyncKeyState low-order "pressed since last call" bits once on startup.
+        #[cfg(windows)]
         if !cfg!(test) {
             unsafe {
                 for &vk in TYPING_VKS.iter().chain(EXPLICIT_NON_TYPING_VKS.iter()) {
@@ -154,6 +163,8 @@ impl ActivityTracker {
 
     /// Call every ~50ms to detect key press edges cleanly without hooks or keylogging.
     pub fn poll_keyboard(&mut self) {
+        #[cfg(windows)]
+        let (pressed_now, presses, any_explicit) = {
         let mut pressed_now = false;
         let mut presses: u32 = 0;
         let mut any_explicit = false;
@@ -177,6 +188,10 @@ impl ActivityTracker {
                 }
             }
         }
+        (pressed_now, presses, any_explicit)
+        };
+        #[cfg(target_os = "macos")]
+        let (pressed_now, presses, any_explicit) = crate::macos::input_counts();
         if any_explicit {
             EXPLICIT_INPUT_SEQ.fetch_add(1, Ordering::Relaxed);
         }
@@ -373,10 +388,12 @@ fn is_call_window(app: &str, title: &str) -> bool {
     false
 }
 
+#[cfg(windows)]
 fn to_wide_str(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[cfg(windows)]
 fn read_reg_qword(hkey: HKEY, name: &str) -> Option<u64> {
     let wname = to_wide_str(name);
     let mut buf = [0u8; 8];
@@ -401,6 +418,7 @@ fn read_reg_qword(hkey: HKEY, name: &str) -> Option<u64> {
     }
 }
 
+#[cfg(windows)]
 fn check_mic_consent_branch(subkey_path: &str) -> bool {
     let wpath = to_wide_str(subkey_path);
     let mut root = HKEY::default();
@@ -499,6 +517,7 @@ fn check_mic_consent_branch(subkey_path: &str) -> bool {
 }
 
 /// Checks Windows 11 microphone ConsentStore to detect active voice/video calls even in background.
+#[cfg(windows)]
 fn is_call_mic_active() -> bool {
     const BASE: &str =
         "Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\microphone";
@@ -507,6 +526,7 @@ fn is_call_mic_active() -> bool {
     check_mic_consent_branch(NON_PACKAGED) || check_mic_consent_branch(BASE)
 }
 
+#[cfg(windows)]
 fn query_recycle_bin_count() -> Option<i64> {
     let mut info = SHQUERYRBINFO {
         cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
@@ -522,6 +542,7 @@ fn query_recycle_bin_count() -> Option<i64> {
     }
 }
 
+#[cfg(windows)]
 fn query_playing_media() -> MediaInfo {
     let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
         return MediaInfo::default();
@@ -563,6 +584,7 @@ fn query_playing_media() -> MediaInfo {
     fallback_paused.unwrap_or_default()
 }
 
+#[cfg(windows)]
 fn inspect_media_session(
     session: &windows::Media::Control::GlobalSystemMediaTransportControlsSession,
 ) -> Option<MediaInfo> {
@@ -655,6 +677,7 @@ fn parse_media_action(action: &str) -> Option<MediaAction> {
     }
 }
 
+#[cfg(windows)]
 fn select_control_session(
     manager: &GlobalSystemMediaTransportControlsSessionManager,
 ) -> Option<windows::Media::Control::GlobalSystemMediaTransportControlsSession> {
@@ -706,6 +729,7 @@ fn select_control_session(
         .or(fallback_any)
 }
 
+#[cfg(windows)]
 pub fn control_media(action: &str) -> Result<(), String> {
     let parsed = parse_media_action(action)
         .ok_or_else(|| format!("Unknown media action: {action}"))?;
@@ -764,6 +788,7 @@ pub fn control_media(action: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn get_foreground_app() -> (String, String) {
     unsafe {
         let hwnd = GetForegroundWindow();
@@ -819,7 +844,7 @@ fn get_foreground_app() -> (String, String) {
 fn is_browser_app(app: &str) -> bool {
     matches!(
         app,
-        "chrome" | "msedge" | "firefox" | "opera" | "opera_gx" | "brave" | "vivaldi" | "browser" | "arc" | "zen"
+        "safari" | "chrome" | "msedge" | "firefox" | "opera" | "opera_gx" | "brave" | "vivaldi" | "browser" | "arc" | "zen"
     ) || app.contains("chrome")
         || app.contains("msedge")
         || app.contains("firefox")
@@ -946,6 +971,7 @@ fn is_vibecoding_app(app: &str, title: &str) -> bool {
 }
 
 fn is_coding_app(app: &str) -> bool {
+    if matches!(app, "xcode" | "iterm2" | "terminal") { return true; }
     const APPS: &[&str] = &[
         "code",
         "idea64",
@@ -1095,3 +1121,6 @@ mod tests {
         assert_eq!(parse_media_action("unknown"), None);
     }
 }
+
+#[cfg(target_os = "macos")]
+include!("macos/activity.rs");

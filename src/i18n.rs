@@ -779,3 +779,22 @@ pub const PERSONAL:[(&str,&str);100]=[
 ("К {} мне стоит размять пальцы.","I should warm up my fingers by {}."),
 ("Знаю, когда готовить кофе для работы. К {}!","I know when to make coffee for work. By {}!"),
 ];
+
+#[cfg(target_os = "macos")]
+pub fn mac_menu(lang: Lang) -> [(i32, &'static str); 13] {
+    [
+        (0, ""),
+        (1, tr(lang,"Показать / скрыть питомца","Show / hide pet")),
+        (2, tr(lang,"Настройки…","Settings…")),
+        (12, tr(lang,"Напомнить…","Add reminder…")),
+        (5, tr(lang,"Снимок области","Capture region")),
+        (3, tr(lang,"Системный монитор","System monitor")),
+        (4, tr(lang,"Не беспокоить","Do not disturb")),
+        (10, tr(lang,"Начать / завершить перерыв","Start / end break")),
+        (6, tr(lang,"Тест перерыва","Test break")),
+        (7, tr(lang,"Сбросить таймер","Reset timer")),
+        (8, tr(lang,"Вернуть питомца","Reset position")),
+        (11, tr(lang,"Внешний экран…","External display…")),
+        (9, tr(lang,"Выйти","Quit")),
+    ]
+}

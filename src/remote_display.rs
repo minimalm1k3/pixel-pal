@@ -224,6 +224,9 @@ fn fnv1a_bytes(bytes: &[u8]) -> u64 {
 }
 
 fn get_pc_name() -> String {
+    #[cfg(target_os = "macos")]
+    { crate::macos::string(5) }
+    #[cfg(windows)]
     std::env::var("COMPUTERNAME")
         .ok()
         .filter(|s| !s.trim().is_empty())
@@ -267,6 +270,7 @@ fn ip_lan_priority(ip: Ipv4Addr) -> u8 {
 }
 
 pub fn list_local_ipv4s() -> Vec<String> {
+    #[cfg(windows)]
     use windows::Win32::NetworkManagement::IpHelper::{GetIpAddrTable, MIB_IPADDRTABLE};
 
     let mut ips: Vec<Ipv4Addr> = Vec::new();
@@ -275,6 +279,11 @@ pub fn list_local_ipv4s() -> Vec<String> {
         ips.push(p);
     }
 
+    #[cfg(target_os = "macos")]
+    for ip in crate::macos::local_ips() {
+        if ip.is_private() && !ips.contains(&ip) { ips.push(ip); }
+    }
+    #[cfg(windows)]
     unsafe {
         let mut size: u32 = 0;
         let _ = GetIpAddrTable(None, &mut size, false);

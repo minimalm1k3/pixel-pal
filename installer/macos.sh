@@ -1,0 +1,43 @@
+#!/bin/bash
+set -euo pipefail
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+version=$(awk -F '"' '/^version = /{print $2;exit}' Cargo.toml)
+for arch in aarch64 x86_64; do
+    cargo build --locked --release --target "$arch-apple-darwin"
+done
+stage=$(mktemp -d)
+trap 'rm -rf "$stage"' EXIT
+app="$stage/Pixel Pal.app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+lipo -create target/{aarch64,x86_64}-apple-darwin/release/pixel-pal -output "$app/Contents/MacOS/pixel-pal"
+lipo -verify_arch arm64 x86_64 "$app/Contents/MacOS/pixel-pal"
+icon=target/PixelPal.iconset
+mkdir -p "$icon"
+for size in 16 32 128 256 512; do
+    sips -z "$size" "$size" icons/128x128.png --out "$icon/icon_${size}x${size}.png"
+    sips -z "$((size*2))" "$((size*2))" icons/128x128.png --out "$icon/icon_${size}x${size}@2x.png"
+done
+iconutil -c icns "$icon" -o "$app/Contents/Resources/PixelPal.icns"
+cat > "$app/Contents/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>Pixel Pal</string>
+<key>CFBundleIdentifier</key><string>com.vaban.pixel-pal</string>
+<key>CFBundleExecutable</key><string>pixel-pal</string>
+<key>CFBundleIconFile</key><string>PixelPal</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleVersion</key><string>$version</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+<key>LSUIElement</key><true/>
+<key>NSHighResolutionCapable</key><true/>
+<key>NSLocalNetworkUsageDescription</key><string>Connect Pixel Pal to your Android display over the local network.</string>
+<key>NSAppleEventsUsageDescription</key><string>Show track details and control playback in Music and Spotify.</string>
+</dict></plist>
+EOF
+plutil -lint "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --strict --verbose "$app"
+ln -s /Applications "$stage/Applications"
+hdiutil create -ov -format UDZO -volname "Pixel Pal" -srcfolder "$stage" target/Pixel-Pal.dmg
+hdiutil verify target/Pixel-Pal.dmg

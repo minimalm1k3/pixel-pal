@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{mpsc, Arc};
+#[cfg(windows)]
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::activity::{ActivityPayload, TypingSession};
@@ -16,7 +18,9 @@ use crate::watcher::{
     WatcherStatusPayload,
 };
 
+#[cfg(windows)]
 pub const WM_APP_EVENT: u32 = WM_APP + 1;
+#[cfg(windows)]
 pub const WM_APP_TRAY: u32 = WM_APP + 2;
 
 #[derive(Debug, Clone)]
@@ -68,17 +72,24 @@ impl EventBus {
         )
     }
 
+    #[cfg(target_os = "macos")]
+    pub fn main_hwnd(&self) {}
+
+    #[cfg(windows)]
     pub fn main_hwnd(&self) -> HWND {
         HWND(self.hwnd.load(Ordering::Acquire) as _)
     }
 
+    #[cfg(windows)]
     pub fn bind_hwnd(&self, hwnd: HWND) {
         self.hwnd.store(hwnd.0 as isize, Ordering::Release);
     }
 
     pub fn send(&self, ev: AppEvent) {
         let _ = self.tx.send(ev);
+        #[cfg(windows)]
         let h = self.hwnd.load(Ordering::Acquire);
+        #[cfg(windows)]
         if h != 0 {
             unsafe {
                 let _ = PostMessageW(HWND(h as _), WM_APP_EVENT, WPARAM(0), LPARAM(0));

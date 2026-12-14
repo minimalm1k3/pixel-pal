@@ -8,14 +8,13 @@ license = "MIT"
 repository = "https://github.com/vaban-ru/pixel-pal"
 
 [build-dependencies]
+cc = "1"
 winresource = "0.1"
 
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-rusqlite = { version = "0.32", features = ["bundled"] }
-quick-xml = "0.37"
 rfd = "0.15"
 png = "0.17"
 egui = { version = "0.34", default-features = false }
@@ -23,6 +22,11 @@ egui_software_backend = { version = "0.0.3", default-features = false, features 
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 flate2 = "1"
 qrcode = { version = "0.14", default-features = false }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
+
+[target.'cfg(windows)'.dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+quick-xml = "0.37"
 windows-core = "0.58"
 windows = { version = "0.58", features = [
     "Win32_Foundation",
@@ -64,7 +68,6 @@ windows = { version = "0.58", features = [
     "Foundation_Numerics",
     "implement",
 ] }
-image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 
 [profile.release]
 opt-level = 3

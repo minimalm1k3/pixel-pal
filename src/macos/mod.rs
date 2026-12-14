@@ -1,0 +1,613 @@
+use std::ffi::{c_char, CStr};
+extern "C" {
+    fn pal_string(key: i32) -> *mut c_char;
+    fn free(ptr: *mut c_char);
+    fn pal_count(kind: i32) -> u32;
+    fn pal_run();
+}
+pub fn string(key: i32) -> String {
+    unsafe {
+        let p = pal_string(key);
+        if p.is_null() {
+            return String::new();
+        }
+        let s = CStr::from_ptr(p).to_string_lossy().into_owned();
+        free(p);
+        s
+    }
+}
+pub fn local_ips() -> Vec<std::net::Ipv4Addr> {
+    string(2)
+        .split_whitespace()
+        .filter_map(|s| s.parse().ok())
+        .collect()
+}
+pub fn input_counts() -> (bool, u32, bool) {
+    thread_local! {static PREV:std::cell::Cell<Option<(u32,u32)>>=const{std::cell::Cell::new(None)}}
+    let keys = unsafe { pal_count(10) };
+    let clicks = unsafe {
+        pal_count(1)
+            .wrapping_add(pal_count(3))
+            .wrapping_add(pal_count(25))
+    };
+    let (k, c) = PREV
+        .with(|p| p.replace(Some((keys, clicks))))
+        .unwrap_or((keys, clicks));
+    let delta = keys.wrapping_sub(k).min(100);
+    (delta > 0, delta, delta > 0 || clicks != c)
+}
+pub fn run() {
+    unsafe { pal_run() }
+}
+
+use crate::{
+    activity::ActivityTracker,
+    companion::{CompanionState, HitAction},
+    d2d::{D2dContext, LayeredSurface},
+    events::{AppEvent, EventBus},
+    file_actions,
+    radial_menu::{RadialAction, RadialMenuState},
+    remote_display::{self, RemoteCommand, RemoteServerHandle},
+    screenshot, settings_ui, skin_engine,
+    storage::{self, AppSettings},
+    win_monitor::{self, MonitorWorkArea},
+};
+use std::{
+    cell::RefCell,
+    sync::{atomic::AtomicBool, mpsc::Receiver, Arc, Mutex},
+    time::{Duration, Instant},
+};
+thread_local! {static APP:RefCell<Option<Desktop>>=const{RefCell::new(None)};}
+struct Desktop {
+    pet: CompanionState,
+    ctx: D2dContext,
+    main: LayeredSurface,
+    hud: LayeredSurface,
+    menu: LayeredSurface,
+    radial: RadialMenuState,
+    rx: Receiver<AppEvent>,
+    shared: Arc<Mutex<AppSettings>>,
+    remote: RemoteServerHandle,
+    preview: Arc<AtomicBool>,
+    force: Arc<AtomicBool>,
+    last: Instant,
+    heartbeat: Instant,
+    hidden: bool,
+}
+impl Desktop {
+    fn new() -> Result<Self, String> {
+        let mut s = storage::load_settings();
+        if s.remote_display_token.is_empty() {
+            s.remote_display_token = remote_display::generate_token();
+            storage::save_settings_file(&s)?;
+        }
+        for (id, key) in [
+            (1001, &s.screenshot_hotkey),
+            (1002, &s.screenshot_full_hotkey),
+            (1003, &s.reminder_hotkey),
+            (1004, &s.finder.hotkey),
+        ] {
+            screenshot::bind_shortcut((), id, key);
+        }
+        let (bus, rx) = EventBus::new();
+        let mut pet = CompanionState::new(bus.clone(), s.clone(), storage::load_achievements(), 1.);
+        let wa = win_monitor::area(s.pos_x.unwrap_or(0), s.pos_y.unwrap_or(0));
+        pet.last_wa = wa;
+        pet.win_x = s
+            .pos_x
+            .unwrap_or(wa.work.x + wa.work.w - pet.win_w - 28)
+            .clamp(
+                wa.work.x - pet.win_w / 3,
+                wa.work.x + wa.work.w - pet.win_w / 2,
+            );
+        pet.win_y = s
+            .pos_y
+            .unwrap_or(wa.work.y + wa.work.h - pet.win_h - 10)
+            .clamp(
+                wa.work.y - pet.win_h * 2 / 3,
+                (wa.work.y + wa.work.h - pet.win_h + 16).max(wa.work.y - pet.win_h * 2 / 3),
+            );
+        if s.dock_to_taskbar {
+            pet.snap_to_taskbar(wa)
+        }
+        let remote = RemoteServerHandle::start(
+            bus.clone(),
+            s.remote_display_enabled,
+            s.remote_display_port,
+            s.remote_display_token.clone(),
+            pet.compiled_skin.skin.name.clone(),
+        );
+        pet.remote_handle = Some(remote.clone());
+        let shared = Arc::new(Mutex::new(s));
+        crate::watcher::spawn_watcher(bus.clone(), shared.clone());
+        let preview = Arc::new(AtomicBool::new(false));
+        let force = Arc::new(AtomicBool::new(false));
+        crate::sys_monitor::spawn(bus.clone(), shared.clone(), preview.clone(), force.clone());
+        let activity = bus.clone();
+        std::thread::spawn(move || {
+            let mut tracker = ActivityTracker::new();
+            let mut last = None;
+            let mut next = Instant::now();
+            loop {
+                tracker.poll_keyboard();
+                if let Some(session) = tracker.take_typing_session() {
+                    activity.send(AppEvent::TypingSession(session))
+                }
+                if Instant::now() >= next || crate::activity::has_pending_media_refresh() {
+                    let sample = tracker.sample();
+                    if last.as_ref() != Some(&sample) {
+                        last = Some(sample.clone());
+                        activity.send(AppEvent::ActivityChanged(sample))
+                    }
+                    next = Instant::now() + Duration::from_millis(400);
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        if pet.settings.auto_check_updates {
+            std::thread::spawn(move || {
+                if let Ok(update) = crate::updater::check_for_updates() {
+                    if update.has_update && update.download_url.is_some() {
+                        bus.send(AppEvent::UpdateAvailable(update))
+                    }
+                }
+            });
+        }
+        let ctx = D2dContext::new()?;
+        Ok(Self {
+            main: LayeredSurface::new(&ctx, pet.win_w, pet.win_h)?,
+            hud: LayeredSurface::new(&ctx, 1, 1)?,
+            menu: LayeredSurface::new(&ctx, 1, 1)?,
+            ctx,
+            pet,
+            rx,
+            shared,
+            remote,
+            preview,
+            force,
+            radial: Default::default(),
+            last: Instant::now(),
+            heartbeat: Instant::now(),
+            hidden: true,
+        })
+    }
+    fn area(&self) -> MonitorWorkArea {
+        let c = &self.pet;
+        win_monitor::area(c.win_x + c.win_w / 2, c.win_y + c.win_h / 2)
+    }
+    fn open(&self, tab: Option<&str>, files: Option<file_actions::DropMenu>) {
+        let c = &self.pet;
+        let b = c.pet_screen_bounds();
+        settings_ui::open_or_focus(
+            c.bus.clone(),
+            self.shared.clone(),
+            self.preview.clone(),
+            self.force.clone(),
+            self.remote.clone(),
+            c.achievements.clone(),
+            c.last_sys_metrics.clone(),
+            (b.0, b.3, b.5),
+            tab,
+            files,
+        )
+    }
+    fn change(&mut self, edit: impl FnOnce(&mut AppSettings)) {
+        let mut s = self.pet.settings.clone();
+        edit(&mut s);
+        s.clamp_fields();
+        let _ = storage::save_settings_file(&s);
+        *self.shared.lock().unwrap() = s.clone();
+        settings_ui::push_dnd(s.dnd);
+        settings_ui::push_quick_toggles(s.sys_monitor_enabled, s.dock_to_taskbar);
+        self.pet
+            .handle_event(AppEvent::SettingsUpdated(s), self.area());
+    }
+    fn command(&mut self, id: i32) {
+        if (1001..=1004).contains(&id) && settings_ui::capture_registered_shortcut(id) {
+            return;
+        }
+        match id {
+            1 => self.pet.user_hidden = !self.pet.user_hidden,
+            2 => self.open(None, None),
+            3 => self.change(|s| s.sys_monitor_enabled = !s.sys_monitor_enabled),
+            4 => self.change(|s| s.dnd = !s.dnd),
+            5 | 1001 | 1002 => screenshot::capture(self.pet.bus.clone(), id == 1002),
+            6 => self.pet.show_break_bubble(false),
+            7 => self
+                .pet
+                .handle_event(AppEvent::ResetBreakTimer, self.area()),
+            8 => self
+                .pet
+                .handle_event(AppEvent::ResetWindowPosition, self.area()),
+            10 => self.pet.toggle_away_break(),
+            11 => self.open(Some("remote"), None),
+            12 | 1003 => self.open(Some("quick"), None),
+            13 => self.change(|s| s.dock_to_taskbar = !s.dock_to_taskbar),
+            1004 => self.pet.found_cursor(win_monitor::get_cursor_pos()),
+            _ => {}
+        }
+        self.pet.needs_redraw = true;
+    }
+    fn remote_event(&mut self, cmd: RemoteCommand) {
+        use RemoteCommand::*;
+        let wa = self.area();
+        let c = &mut self.pet;
+        match cmd {
+            ClientConnected { .. } | ClientDisconnected => settings_ui::notify_remote_changed(),
+            PetTap => c.on_pet_poke(wa),
+            PetShake => c.trigger_remote_shake(),
+            BubbleClose(i) => {
+                if !c.bubbles.get(i).is_some_and(|b| b.alarm().is_some()) {
+                    c.handle_hit_action(HitAction::BubbleClose(i))
+                }
+            }
+            BubbleCopy(i) => c.handle_hit_action(HitAction::BubbleCopy(i)),
+            BubbleBodyClick(i) => c.handle_hit_action(HitAction::BubbleBodyClick(i)),
+            BubbleAction(i, a) => c.handle_hit_action(HitAction::BubbleAction(i, a)),
+            MediaControl(m) => {
+                let _ = crate::activity::control_media(&m);
+            }
+            HubRequest => {}
+            HubClear(tab) => match tab.as_str() {
+                "notifs" => c.notif_history.clear(),
+                "clip" => c.clip_history.clear(),
+                _ => {}
+            },
+            HubNotifClick(i) => c.handle_hit_action(HitAction::HubNotifClick(i)),
+            HubNotifCopy(i) => c.handle_hit_action(HitAction::HubNotifCopy(i)),
+            HubClipCopy(i) => c.handle_hit_action(HitAction::HubClipClick(i)),
+            ToggleDnd => self.command(4),
+            ToggleAway => self.command(10),
+            ResetBreak => self.command(7),
+            ToggleSysMonitor => self.command(3),
+        }
+        self.pet.needs_redraw = true;
+        if self.remote.is_connected() {
+            self.remote
+                .push_state_json(self.pet.build_remote_state_json(), true);
+            self.remote.push_hub_json(self.pet.build_remote_hub_json())
+        }
+    }
+    fn drain(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                AppEvent::OpenSettings(t) => self.open(t.as_deref(), None),
+                AppEvent::RemoteCommand(cmd) => self.remote_event(cmd),
+                AppEvent::TakeScreenshot { full } => {
+                    screenshot::capture(self.pet.bus.clone(), full)
+                }
+                AppEvent::FilesDropped(paths)
+                    if self.pet.settings.file_actions && file_actions::use_menu(&paths) =>
+                {
+                    self.open(
+                        Some("quick"),
+                        Some(file_actions::DropMenu {
+                            paths,
+                            lang: self.pet.lang(),
+                            trash: self.pet.settings.drop_to_trash,
+                            bus: self.pet.bus.clone(),
+                        }),
+                    )
+                }
+                other => {
+                    match &other {
+                        AppEvent::SettingsUpdated(s) => {
+                            self.remote.set_enabled(s.remote_display_enabled)
+                        }
+                        AppEvent::SysMetrics(m) => settings_ui::push_sys_metrics(m),
+                        AppEvent::AchievementsUpdated(d) => settings_ui::push_achievements(d),
+                        AppEvent::SkinsUpdated => settings_ui::reload_skins(),
+                        _ => {}
+                    }
+                    self.pet.handle_event(other, self.area())
+                }
+            }
+        }
+    }
+    fn hit(&self, p: (i32, i32)) -> Option<HitAction> {
+        let c = &self.pet;
+        c.hit_zones
+            .iter()
+            .rev()
+            .find(|z| {
+                z.rect
+                    .contains((p.0 - c.win_x) as f32, (p.1 - c.win_y) as f32)
+            })
+            .map(|z| z.action.clone())
+    }
+    fn mouse(&mut self, kind: i32, delta: f32) {
+        let p = win_monitor::get_cursor_pos();
+        let hit = self.hit(p);
+        let wa = self.area();
+        let r = &mut self.radial;
+        let action = r
+            .hit_test((p.0 - r.win_x) as f32, (p.1 - r.win_y) as f32)
+            .filter(|_| r.progress > 0.1);
+        let c = &mut self.pet;
+        match kind {
+            1 if action.is_some() => r.pressed_action = action,
+            1 => match hit {
+                Some(HitAction::PetBody) => {
+                    c.dragging = true;
+                    c.drag_moved = false;
+                    c.drag_dizzy_triggered = false;
+                    c.flying = false;
+                    c.gravity_dropping = false;
+                    c.drag_start_cursor = p;
+                    c.drag_start_win = (c.win_x, c.win_y);
+                    c.drag_samples.clear();
+                    c.drag_samples.push_back((Instant::now(), p.0, p.1));
+                    c.shake_accum = 0.;
+                }
+                Some(HitAction::HubResize(d)) => {
+                    c.hub_resizing = Some(d);
+                    c.hub_resize_start_cursor = p;
+                    c.hub_resize_start_size = c
+                        .hub_rect
+                        .map(|r| (r.w as u32, r.h as u32))
+                        .unwrap_or((270, 220));
+                }
+                Some(a) => c.handle_hit_action(a),
+                None => {}
+            },
+            2 => {
+                c.pointer_motion(p);
+            }
+            3 if r.pressed_action.is_some() => {
+                if let Some(a) = r.release(action) {
+                    self.command(match a {
+                        RadialAction::Screenshot => 5,
+                        RadialAction::ToggleMonitor => 3,
+                        RadialAction::ToggleDock => 13,
+                        RadialAction::AwayBreak => 10,
+                        RadialAction::Reminder => 12,
+                    })
+                }
+            }
+            3 if c.hub_resizing.take().is_some() => {
+                let _ = storage::save_settings_file(&c.settings);
+                *self.shared.lock().unwrap() = c.settings.clone();
+            }
+            3 if c.dragging => {
+                c.dragging = false;
+                if c.drag_moved {
+                    c.finish_drag(wa)
+                } else {
+                    c.radial_suppressed = true;
+                    c.hovered_pet = false;
+                    c.on_pet_poke(wa)
+                }
+            }
+            4 => {
+                c.hub_open = !c.hub_open;
+                if c.hub_open {
+                    c.bubbles.retain(|b| b.is_break);
+                    c.hub_scroll = 0.;
+                }
+            }
+            5 if c.hub_open => c.hub_scroll = (c.hub_scroll - delta).clamp(0., c.hub_max_scroll),
+            6 => self.change(|s| s.scale += delta.signum() as f64 * 0.1),
+            7 | 8 => c.set_file_drag_over(kind == 7),
+            _ => {}
+        }
+        self.pet.needs_redraw = true;
+    }
+    fn frame(&mut self) {
+        self.drain();
+        let p = win_monitor::get_cursor_pos();
+        let wa = self.area();
+        let hit = self.hit(p);
+        let c = &mut self.pet;
+        let r = &mut self.radial;
+        let now = Instant::now();
+        let dt = (now - self.last).as_secs_f32().min(0.06);
+        self.last = now;
+        let pulse = self.heartbeat.elapsed() >= Duration::from_secs(1);
+        if pulse {
+            self.heartbeat = now;
+            extern "C" {
+                fn pal_fullscreen() -> bool;
+            }
+            c.fullscreen = unsafe { pal_fullscreen() };
+            c.hidden_for_fs = c.settings.hide_in_fullscreen && c.fullscreen;
+        }
+        c.remote_hidden = match c.settings.remote_display_mode.as_str() {
+            "phone_only" => true,
+            "both" => false,
+            _ => self.remote.is_connected(),
+        };
+        let over = matches!(hit, Some(HitAction::PetBody));
+        let ui = matches!(
+            hit,
+            Some(
+                HitAction::MiniPlayerArea
+                    | HitAction::MiniPlayerNext
+                    | HitAction::MiniPlayerPrev
+                    | HitAction::MiniPlayerPlayPause
+            )
+        );
+        c.cursor_local = hit
+            .as_ref()
+            .map(|_| ((p.0 - c.win_x) as f32, (p.1 - c.win_y) as f32));
+        c.set_bubble_hovered(matches!(
+            hit,
+            Some(
+                HitAction::BubbleArea(_)
+                    | HitAction::BubbleClose(_)
+                    | HitAction::BubbleAction(..)
+                    | HitAction::BubbleBodyClick(_)
+                    | HitAction::BubbleCopy(_)
+            )
+        ));
+        r.hovered_action = r
+            .hit_test((p.0 - r.win_x) as f32, (p.1 - r.win_y) as f32)
+            .filter(|_| r.progress > 0.1);
+        c.hovered_radial = r.hovered_action.is_some();
+        if !over {
+            c.radial_suppressed = false
+        }
+        if over || ui || c.hovered_radial {
+            c.hovered_pet = over;
+            c.hovered_ui = ui;
+            c.hover_leave_at = None
+        } else if c.hovered_pet || c.hovered_ui {
+            if now
+                >= *c
+                    .hover_leave_at
+                    .get_or_insert(now + Duration::from_millis(280))
+            {
+                c.hovered_pet = false;
+                c.hovered_ui = false;
+                c.hover_leave_at = None;
+                c.needs_redraw = true
+            }
+        }
+        let invite = c.settings.memory.consent.is_none();
+        let moved = c.tick(wa, p, win_monitor::get_idle_ms());
+        if invite && c.settings.memory.consent == Some(false) {
+            self.shared.lock().unwrap().memory.consent = Some(false);
+            settings_ui::invitation_shown();
+            let _ = storage::save_settings_file(&c.settings);
+        }
+        let hidden = c.is_desktop_hidden();
+        let redraw = moved || c.needs_redraw || self.hidden != hidden || pulse;
+        self.hidden = hidden;
+        if hidden {
+            for id in 0..3 {
+                LayeredSurface::hide(id)
+            }
+            if self.remote.is_connected() && redraw {
+                c.render_skin_stage();
+            }
+        } else {
+            c.last_wa = wa;
+            if redraw
+                && self
+                    .main
+                    .resize_if_needed(&self.ctx, c.win_w, c.win_h)
+                    .is_ok()
+            {
+                c.render_main(&self.ctx, &mut self.main);
+            }
+            self.main.present(
+                0,
+                c.win_x,
+                c.win_y,
+                c.settings.opacity as f32,
+                hit.is_some() || c.dragging || c.hub_resizing.is_some(),
+            );
+            if c.should_show_hud() {
+                if redraw || c.hud_needs_redraw {
+                    if let Ok((w, h)) = c.render_hud(&self.ctx, &mut self.hud, false) {
+                        let (x, y, below) = c.compute_hud_pos(w, h, wa);
+                        if below {
+                            let _ = c.render_hud(&self.ctx, &mut self.hud, true);
+                        }
+                        self.hud.present(1, x, y, 1., false);
+                        c.hud_needs_redraw = false;
+                    }
+                }
+            } else {
+                LayeredSurface::hide(1)
+            }
+            r.step(c.is_radial_active(), dt);
+            if r.progress > 0.001
+                && !c.hub_open
+                && !settings_ui::popup_open()
+                && r.render(
+                    &self.ctx,
+                    &mut self.menu,
+                    c.pet_screen_bounds(),
+                    wa,
+                    1.,
+                    c.lang(),
+                    c.settings.sys_monitor_enabled,
+                    c.settings.dock_to_taskbar,
+                    c.away_started_at.is_some(),
+                    c.is_mini_player_visible() || c.has_visible_bubbles(),
+                )
+                .is_ok()
+            {
+                self.menu.present(
+                    2,
+                    r.win_x,
+                    r.win_y,
+                    1.,
+                    c.hovered_radial || r.pressed_action.is_some(),
+                )
+            } else {
+                LayeredSurface::hide(2)
+            }
+        }
+        if self.remote.is_connected() && redraw {
+            self.remote.push_frame(
+                &c.skin_stage.pixels,
+                skin_engine::STAGE_W as u16,
+                skin_engine::STAGE_H as u16,
+                c.sleeping || c.settings.dnd,
+            );
+            self.remote
+                .push_state_json(c.build_remote_state_json(), false);
+            if pulse {
+                self.remote.push_hub_json(c.build_remote_hub_json())
+            }
+        }
+    }
+}
+#[no_mangle]
+extern "C" fn rust_start() -> bool {
+    match Desktop::new() {
+        Ok(app) => {
+            APP.with_borrow_mut(|s| *s = Some(app));
+            true
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            false
+        }
+    }
+}
+#[no_mangle]
+extern "C" fn rust_event(kind: i32, id: i32, delta: f32) {
+    APP.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return;
+        };
+        let Some(app) = guard.as_mut() else { return };
+        match kind {
+            0 => app.frame(),
+            10 => app.command(id),
+            11 => {
+                app.pet.daily_stats.save();
+                app.pet.save_position();
+            }
+            _ => app.mouse(kind, delta),
+        }
+    });
+}
+#[no_mangle]
+extern "C" fn rust_files(paths: *const *const c_char, n: usize) {
+    let files = unsafe { std::slice::from_raw_parts(paths, n) }
+        .iter()
+        .map(|p| std::path::PathBuf::from(unsafe { CStr::from_ptr(*p) }.to_string_lossy().as_ref()))
+        .collect();
+    APP.with_borrow(|slot| {
+        if let Some(app) = slot {
+            app.pet.bus.send(AppEvent::FilesDropped(files))
+        }
+    });
+}
+
+#[no_mangle]
+extern "C" fn rust_menu() {
+    extern "C" {
+        fn pal_menu(id: i32, p: *const u8, n: usize);
+    }
+    APP.with_borrow(|slot| {
+        if let Some(app) = slot {
+            for (id, label) in crate::i18n::mac_menu(app.pet.lang()) {
+                unsafe { pal_menu(id, label.as_ptr(), label.len()) }
+            }
+        }
+    });
+}

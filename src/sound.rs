@@ -3,7 +3,9 @@
 
 use std::f32::consts::TAU;
 use std::sync::Mutex;
+#[cfg(windows)]
 use windows::core::PCWSTR;
+#[cfg(windows)]
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
 const SAMPLE_RATE: u32 = 22050;
@@ -80,6 +82,7 @@ fn build_wav(tones: &[Tone]) -> Vec<u8> {
     wav
 }
 
+#[cfg(windows)]
 fn play_tones(tones: &[Tone]) {
     let wav = build_wav(tones);
     if let Ok(mut slot) = LAST_WAV.lock() {
@@ -147,4 +150,12 @@ pub fn play_pet_chirp() {
         Tone { freq: 660.0, start_sec: 0.0, dur_sec: 0.08, wave: Wave::Sine, gain: 0.16 },
         Tone { freq: 880.0, start_sec: 0.06, dur_sec: 0.12, wave: Wave::Sine, gain: 0.16 },
     ]);
+}
+
+#[cfg(target_os = "macos")]
+fn play_tones(tones: &[Tone]) {
+    let wav = build_wav(tones);
+    unsafe { extern "C" { fn pal_sound(data: *const u8, len: usize); }
+        pal_sound(wav.as_ptr(), wav.len());
+    }
 }

@@ -51,7 +51,7 @@ impl Panel {
         }
     }
 
-    fn layout(&mut self, pet: (i32, i32, i32), area: MonitorRect, d: f32) -> (i32, i32, i32, i32) {
+    pub(super) fn layout(&mut self, pet: (i32, i32, i32), area: MonitorRect, d: f32) -> (i32, i32, i32, i32) {
         let w = (WIDTH * d).round() as i32;
         let h = ((self.height() + TAIL) * d).round() as i32;
         let x = (pet.0 - w / 2).clamp(area.x, area.x + (area.w - w).max(0));
@@ -63,6 +63,7 @@ impl Panel {
         (x, y.clamp(area.y, area.y + (area.h - h).max(0)), w, h)
     }
 
+    #[cfg(windows)]
     pub(super) unsafe fn place(&mut self, hwnd: HWND, pet: (i32, i32, i32), d: f32) {
         use windows::Win32::{
             Foundation::POINT,
@@ -604,6 +605,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(windows)]
     fn file_popup_click_creates_webp() {
         let (bus, rx) = EventBus::new();
         let remote = RemoteServerHandle::start(bus.clone(), false, 0, String::new(), "Test".into());

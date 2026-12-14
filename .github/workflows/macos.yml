@@ -1,0 +1,33 @@
+name: macOS
+on:
+  push:
+    branches: [codex/macos, main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+      PIXEL_PAL_RENDER_DIR: ${{ github.workspace }}/target/previews
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: clang -fobjc-arc -fsyntax-only src/macos/native.m
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: bash installer/macos.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Pixel-Pal-macOS
+          path: |
+            target/Pixel-Pal.dmg
+            target/previews/*.png
+          if-no-files-found: error
