@@ -1,3 +1,6 @@
+pub(crate) mod settings;
+pub(crate) mod files;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 

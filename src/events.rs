@@ -43,6 +43,8 @@ pub enum AppEvent {
     TakeScreenshot { full: bool },
     ScreenshotDone { saved: bool },
     FilesDropped(Vec<PathBuf>),
+    ConfirmTrash(Vec<PathBuf>),
+    FileFeedback(String, bool),
     UpdateAvailable(UpdateInfo),
     RemoteCommand(RemoteCommand),
     Quit,

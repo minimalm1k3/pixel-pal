@@ -36,6 +36,7 @@ pub struct RadialMenuState {
     pub side: RadialSide,
     pub side_locked: bool,
     pub hovered_action: Option<RadialAction>,
+    pub pressed_action: Option<RadialAction>,
     pub win_x: i32,
     pub win_y: i32,
     pub win_w: i32,
@@ -50,6 +51,7 @@ impl Default for RadialMenuState {
             side: RadialSide::Top,
             side_locked: false,
             hovered_action: None,
+            pressed_action: None,
             win_x: 0,
             win_y: 0,
             win_w: 260,
@@ -111,9 +113,15 @@ impl RadialMenuState {
             self.progress = 0.0;
             self.side_locked = false;
             self.hovered_action = None;
+            self.pressed_action = None;
             self.hits.clear();
         }
         (self.progress - prev).abs() > 0.0005 || self.progress > 0.001
+    }
+
+    // A mouse-up from the Hub or from a previous menu must never trigger an action.
+    pub fn release(&mut self, hit: Option<RadialAction>) -> Option<RadialAction> {
+        self.pressed_action.take().filter(|pressed| Some(*pressed) == hit)
     }
 
     pub fn hit_test(&self, lx: f32, ly: f32) -> Option<RadialAction> {
@@ -485,4 +493,19 @@ fn draw_radial_icon(
             surf.fill_rounded_rect(saucer_x, saucer_y, saucer_w, saucer_h, saucer_h * 0.5, col);
         }
     }
+}
+
+#[test]
+fn rejects_stale_mouse_release() {
+    let mut menu = RadialMenuState::default();
+    let action = Some(RadialAction::Reminder);
+    assert_eq!(menu.release(action), None);
+    menu.pressed_action = action;
+    menu.step(false, 0.2);
+    assert_eq!(menu.release(action), None);
+    menu.pressed_action = action;
+    assert_eq!(menu.release(Some(RadialAction::Screenshot)), None);
+    menu.pressed_action = action;
+    assert_eq!(menu.release(action), action);
+    assert_eq!(menu.release(action), None);
 }

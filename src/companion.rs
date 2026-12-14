@@ -622,6 +622,8 @@ impl CompanionState {
             && !self.dragging
             && !self.flying
             && !self.hub_open
+            && !self.file_drag_over
+            && !crate::settings_ui::popup_open()
     }
 
     /// Returns `(cx, cy, left, top, right, bottom)` of the pet's opaque body in physical screen coordinates.
@@ -1109,7 +1111,24 @@ impl CompanionState {
                     is_break: false,
                 });
             }
-            AppEvent::FilesDropped(paths) => {
+            AppEvent::FileFeedback(text, success) => {
+                self.set_mood(if success { CompanionMood::Happy } else { CompanionMood::Sad }, 3000);
+                self.show_bubble(BubbleState {
+                    badge: i18n::files::title(lang).into(),
+                    title: String::new(),
+                    text,
+                    color_swatch: None,
+                    accent_border: None,
+                    actions: Vec::new(),
+                    copyable_text: None,
+                    click_notif: None,
+                    click_open_settings_tab: None,
+                    click_open_hub_tab: None,
+                    expires_at: Some(now + Duration::from_secs(6)),
+                    is_break: false,
+                });
+            }
+            AppEvent::FilesDropped(paths) | AppEvent::ConfirmTrash(paths) => {
                 self.on_files_dropped(paths);
             }
             AppEvent::UpdateAvailable(info) => {
@@ -1772,6 +1791,8 @@ impl CompanionState {
             .and_then(|s| s.to_str())
             .unwrap_or("file")
             .to_string();
+        // Only one confirmation can own the pending paths.
+        self.bubbles.retain(|b| !b.actions.iter().any(|a| a.id == "drop_trash_confirm"));
         self.pending_trash_files = paths;
         self.set_mood(CompanionMood::Surprised, 4000);
         let text = if count == 1 {
@@ -3347,6 +3368,9 @@ impl CompanionState {
                 self.needs_redraw = true;
             }
             HitAction::HubSettings => {
+                self.radial_suppressed = true;
+                self.hovered_pet = false;
+                self.hovered_radial = false;
                 self.hub_open = false;
                 self.bus.send(AppEvent::OpenSettings(None));
                 self.needs_redraw = true;
@@ -4146,6 +4170,9 @@ impl CompanionState {
                 ColorF::rgb(253, 230, 138),
                 ColorF::rgb(43, 33, 14),
                 ColorF::rgba(251, 191, 36, 166),
+            ),
+            BubbleStyle::Normal if b.alarm().is_some() => (
+                bg, border, ColorF::rgb(7, 16, 31), border, ColorF::rgb(186, 230, 253),
             ),
             BubbleStyle::Normal => (
                 if card_hovered { ColorF::rgb(21, 30, 48) } else { bg },
@@ -5771,6 +5798,13 @@ mod tests {
         // 7. Hovering pet activates radial menu, hides transient bubbles, keeps permanent break bubble!
         comp.hovered_pet = true;
         assert!(comp.is_radial_active(), "Hovering pet must activate radial menu");
+        comp.hub_open = true;
+        comp.hovered_radial = true;
+        assert!(!comp.is_radial_active());
+        comp.handle_hit_action(HitAction::HubSettings);
+        assert!(!comp.hub_open && !comp.is_radial_active());
+        comp.radial_suppressed = false;
+        comp.hovered_pet = true;
         comp.render_main(&d2d, &mut surf);
         let _ = surf.end_draw_to_dib();
         assert!(comp.hit_zones.iter().any(|z| z.action == HitAction::BubbleArea(0)), "Permanent break bubble stays visible");

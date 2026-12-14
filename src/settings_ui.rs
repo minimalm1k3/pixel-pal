@@ -52,6 +52,7 @@ use crate::sys_monitor::{self, SysMetricsPayload};
 use crate::sys_monitor_fmt::{build_hud_rows, LevelClass};
 use crate::updater::{self, UpdateInfo};
 
+const FILE_CLASS: windows::core::PCWSTR = w!("PixelPalFileMenu");
 const QUICK_CLASS: windows::core::PCWSTR = w!("PixelPalQuickReminder");
 const SETTINGS_CLASS: windows::core::PCWSTR = w!("PixelPalNativeSettings");
 const SETTINGS_TIMER_ID: usize = 42;
@@ -139,8 +140,12 @@ impl Palette {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Hash, Debug, PartialEq, Eq)]
 pub enum SettingsTab {
+    Studio,
+    Smart,
+    Finder,
+    General,
     Memory,
     Reminders,
     Quick,
@@ -159,6 +164,10 @@ pub enum SettingsTab {
 impl SettingsTab {
     pub fn from_name(s: &str) -> Self {
         match s {
+            "studio" => Self::Studio,
+            "smart" => Self::Smart,
+            "finder" => Self::Finder,
+            "general" => Self::General,
             "memory" => Self::Memory,
             "reminders" => Self::Reminders,
             "quick" => Self::Quick,
@@ -195,6 +204,11 @@ enum BtnKind {
 
 #[derive(Clone, Copy)]
 enum NavIcon {
+    Smart,
+    Finder,
+    General,
+    Memory,
+    Reminders,
     Skins,
     Breaks,
     Notifications,
@@ -246,8 +260,13 @@ pub fn capture_registered_shortcut(id: i32) -> bool {
 }
 
 mod personal;
+mod popup;
+mod navigation;
+use crate::i18n::settings::Key as K;
 mod period;
 struct SettingsWindow {
+    popup: popup::Panel,
+    search: navigation::Search,
     personal: personal::Panel,
     hwnd: HWND,
     bus: EventBus,
@@ -306,9 +325,16 @@ struct UpdateUiStatus {
 }
 
 thread_local! {
+    static FILE_WIN: RefCell<Option<Box<SettingsWindow>>> = const { RefCell::new(None) };
     static QUICK_WIN: RefCell<Option<Box<SettingsWindow>>> = const { RefCell::new(None) };
     static SETTINGS_WIN: RefCell<Option<Box<SettingsWindow>>> = const { RefCell::new(None) };
     static SETTINGS_CLASS_REG: RefCell<bool> = const { RefCell::new(false) };
+}
+
+pub fn popup_open() -> bool {
+    [&FILE_WIN, &QUICK_WIN].iter().any(|slot| {
+        slot.with(|cell| cell.try_borrow().map_or(true, |g| g.is_some()))
+    })
 }
 
 pub fn push_sys_metrics(m: &SysMetricsPayload) {
@@ -441,16 +467,24 @@ pub fn open_or_focus(
     last_metrics: Option<SysMetricsPayload>,
     pet: (i32, i32, i32),
     initial_tab: Option<&str>,
+    files: Option<crate::file_actions::DropMenu>,
 ) {
     let tab = initial_tab.map(SettingsTab::from_name);
     let quick = tab == Some(SettingsTab::Quick);
-    let slot = if quick { &QUICK_WIN } else { &SETTINGS_WIN };
+    let is_files = files.is_some();
+    let slot = if is_files { &FILE_WIN } else if quick { &QUICK_WIN } else { &SETTINGS_WIN };
+    if is_files {
+        let old = FILE_WIN.with_borrow(|w| w.as_ref().map(|w| w.hwnd));
+        if let Some(hwnd) = old {
+            unsafe { let _ = DestroyWindow(hwnd); }
+        }
+    }
     let existing = slot.with(|c| c.borrow().as_ref().map(|w| w.hwnd));
     if let Some(hwnd) = existing {
         slot.with(|c| {
             if let Some(win) = c.borrow_mut().as_mut() {
                 if let Some(t) = tab {
-                    win.tab = t;
+                    win.navigate(t, None);
                     win.personal.focus = true;
                     win.sync_preview_flag();
                 }
@@ -501,11 +535,17 @@ pub fn open_or_focus(
                     ..wc
                 };
                 let _ = RegisterClassW(&quick_class);
+                let file_class = WNDCLASSW {
+                    lpfnWndProc: Some(file_wnd_proc),
+                    lpszClassName: FILE_CLASS,
+                    ..wc
+                };
+                let _ = RegisterClassW(&file_class);
                 *reg.borrow_mut() = true;
             }
         });
 
-        let title = if quick {
+        let title = if is_files { w!("Pixel Pal") } else if quick {
             if settings.language == "en" {
                 w!("Pixel Pal — Reminder")
             } else {
@@ -524,10 +564,10 @@ pub fn open_or_focus(
             } else {
                 wm::WINDOW_EX_STYLE(0)
             },
-            if quick { QUICK_CLASS } else { SETTINGS_CLASS },
+            if is_files { FILE_CLASS } else if quick { QUICK_CLASS } else { SETTINGS_CLASS },
             title,
             if quick {
-                wm::WS_POPUP | wm::WS_CAPTION | wm::WS_SYSMENU
+                wm::WS_POPUP
             } else {
                 WS_OVERLAPPEDWINDOW
             },
@@ -559,16 +599,9 @@ pub fn open_or_focus(
             .filter(|&h| h >= 360 && h <= 4320)
             .map(|h| h as i32)
             .unwrap_or(def_h);
-        if start_tab == SettingsTab::Quick {
-            let area = crate::win_monitor::get_monitor_work_area_for_point(pet.0, pet.1).work;
-            let w = (510. * dpi_scale) as i32;
-            let h = (335. * dpi_scale) as i32;
-            let gap = (10. * dpi_scale) as i32;
-            let x = (pet.0 - w / 2).clamp(area.x, area.x + (area.w - w).max(0));
-            let above = pet.1 - h - gap;
-            let y =
-                if above >= area.y { above } else { pet.2 + gap }.clamp(area.y, area.y + (area.h - h).max(0));
-            let _ = SetWindowPos(hwnd, HWND::default(), x, y, w, h, SWP_NOZORDER);
+        let mut popup = popup::Panel::new(files);
+        if quick {
+            popup.place(hwnd, pet, dpi_scale);
         } else if let (Some(sx), Some(sy)) = (settings.settings_win_x, settings.settings_win_y) {
             let wa = crate::win_monitor::get_monitor_work_area_for_point(sx + init_w / 2, sy + 40);
             let max_x = (wa.work.x + wa.work.w - 160).max(wa.work.x);
@@ -611,6 +644,8 @@ pub fn open_or_focus(
 
         let ignored_apps_text = settings.ignored_apps.join(", ");
         let mut win = Box::new(SettingsWindow {
+            popup,
+            search: navigation::Search::new(),
             personal: Default::default(),
             hwnd,
             bus,
@@ -716,6 +751,12 @@ fn install_windows_fonts(ctx: &Context) {
             .or_default()
             .insert(0, "consola".to_owned());
     }
+    let mut families = fonts.families[&FontFamily::Monospace].clone();
+    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consolab.ttf") {
+        fonts.font_data.insert("hub".into(), Arc::new(FontData::from_owned(bytes)));
+        families.insert(0, "hub".into());
+    }
+    fonts.families.insert(FontFamily::Name("hub".into()), families);
     ctx.set_fonts(fonts);
 }
 
@@ -726,6 +767,38 @@ fn draw_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
     let c = rect.center();
     let s = Stroke::new(1.5, color);
     match icon {
+        NavIcon::Memory => {
+            p.rect_stroke(Rect::from_center_size(c, Vec2::new(11.,13.)), 2., s, StrokeKind::Inside);
+            p.line_segment([c+Vec2::new(-2.,-6.), c+Vec2::new(-2.,6.)],s);
+        }
+        NavIcon::Reminders => {
+            p.rect_stroke(Rect::from_center_size(c,Vec2::new(13.,12.)),2.,s,StrokeKind::Inside);
+            p.line_segment([c+Vec2::new(-6.,-2.),c+Vec2::new(6.,-2.)],s);
+            for x in [-3.,3.] {
+                p.line_segment([c+Vec2::new(x,-7.),c+Vec2::new(x,-4.)],s);
+            }
+            p.circle_filled(c+Vec2::new(-2.,2.),1.3,color);
+        }
+        NavIcon::Smart => {
+            for (dx,dy) in [(0.,6.),(5.,-4.),(-5.,-4.)] {
+                let end = c+Vec2::new(dx,dy);
+                p.line_segment([c,end],s);
+                p.circle_filled(end,2.,color);
+            }
+        }
+        NavIcon::Finder => {
+            p.circle_stroke(c,5.,s);
+            p.circle_filled(c,1.5,color);
+            for d in [Vec2::X,Vec2::Y,-Vec2::X,-Vec2::Y] {
+                p.line_segment([c+d*4.,c+d*7.],s);
+            }
+        }
+        NavIcon::General => {
+            for (y,x) in [(-4.,-2.),(3.,3.)] {
+                p.line_segment([c+Vec2::new(-6.,y),c+Vec2::new(6.,y)],s);
+                p.circle_filled(c+Vec2::new(x,y),2.5,color);
+            }
+        }
         NavIcon::Skins => {
             // Smile / face icon
             p.circle_stroke(c, 6.5, s);
@@ -1767,11 +1840,11 @@ impl SettingsWindow {
         if self.width == 0 || self.height == 0 {
             return;
         }
-        if self.tab == SettingsTab::Skins {
+        if self.tab == SettingsTab::Studio {
             self.update_studio_preview();
         }
 
-        let dark = self.is_dark();
+        let dark = self.tab == SettingsTab::Quick || self.is_dark();
         if self.last_dark_titlebar != Some(dark) {
             apply_dwm_dark_titlebar(self.hwnd, dark);
             self.last_dark_titlebar = Some(dark);
@@ -1833,15 +1906,13 @@ impl SettingsWindow {
         let mut buf_ref = BufferMutRef::new(&mut self.fb, self.width, self.height);
         self.sw
             .render(&mut buf_ref, &primitives, &out.textures_delta, out.pixels_per_point);
-        self.dirty = false;
+        self.dirty = std::mem::take(&mut self.search.repaint);
     }
 
     fn build_ui(&mut self, ui: &mut egui::Ui, pal: Palette) {
         let lang = self.lang();
         if self.tab == SettingsTab::Quick {
-            egui::Frame::NONE
-                .inner_margin(18)
-                .show(ui, |ui| self.personal_editor(ui, pal, lang, true));
+            self.draw_popup(ui, lang);
             return;
         }
 
@@ -1901,71 +1972,10 @@ impl SettingsWindow {
                 egui::Frame::NONE
                     .inner_margin(Margin::symmetric(12, 4))
                     .show(ui, |ui| {
-                        let available=(ui.available_height()-132.).max(60.);
-                        egui::ScrollArea::vertical().id_salt("navigation").max_height(available).show(ui,|ui|{
-                        ui.spacing_mut().item_spacing.y=2.;
-                        let nav_items = [
-                            (SettingsTab::Skins, NavIcon::Skins, i18n::tr(lang, "Скины и промпт", "Skins & Prompt")),
-                            (SettingsTab::Breaks, NavIcon::Breaks, i18n::tr(lang, "Перерывы", "Break Reminders")),
-                            (SettingsTab::Notifications, NavIcon::Notifications, i18n::tr(lang, "Уведомления", "Notifications")),
-                            (SettingsTab::Screenshots, NavIcon::Screenshots, i18n::tr(lang, "Скриншоты", "Screenshots")),
-                            (SettingsTab::System, NavIcon::System, i18n::tr(lang, "Экран и система", "Display & System")),
-                            (SettingsTab::Monitor, NavIcon::Monitor, i18n::tr(lang, "Мониторинг ПК", "PC Monitor")),
-                            (SettingsTab::Remote, NavIcon::Remote, i18n::tr(lang, "Внешний экран", "External Display")),
-                            (SettingsTab::Memory,NavIcon::Achievements,i18n::tr(lang,"Память","Memory")),
-                            (SettingsTab::Reminders,NavIcon::Breaks,i18n::tr(lang,"Напоминания","Reminders")),
-                            (SettingsTab::Stats, NavIcon::Stats, i18n::tr(lang, "Статистика", "Statistics")),
-                            (SettingsTab::Achievements, NavIcon::Achievements, i18n::tr(lang, "Ачивки и фишки", "Achievements & Extras")),
-                            (SettingsTab::Updates, NavIcon::Updates, i18n::tr(lang, "Обновления", "Updates")),
-                        ];
-                        for (t, icon, lbl) in nav_items {
-                            let active = self.tab == t;
-                            let (rect, mut resp) =
-                                ui.allocate_exact_size(Vec2::new(212.0, (available/12.-2.).clamp(30.,36.)), Sense::click());
-                            resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                            let fill = if active {
-                                pal.accent_soft
-                            } else if resp.hovered() {
-                                pal.field_bg
-                            } else {
-                                Color32::TRANSPARENT
-                            };
-                            let fg = if active {
-                                pal.accent
-                            } else if resp.hovered() {
-                                pal.ink
-                            } else {
-                                pal.ink_secondary
-                            };
-                            let p = ui.painter();
-                            if fill != Color32::TRANSPARENT {
-                                p.rect_filled(rect, CornerRadius::same(18), fill);
-                            }
-                            let icon_rect = Rect::from_center_size(
-                                Pos2::new(rect.left() + 21.0, rect.center().y),
-                                Vec2::new(16.0, 16.0),
-                            );
-                            draw_nav_icon(p, icon_rect, icon, fg);
-                            p.text(
-                                Pos2::new(rect.left() + 39.0, rect.center().y),
-                                egui::Align2::LEFT_CENTER,
-                                lbl,
-                                egui::FontId::proportional(14.0),
-                                fg,
-                            );
-                            if resp.clicked() {
-                                self.tab = t;
-                                self.set_recording_hotkey(RecordingHotkey::None);
-                                if t == SettingsTab::Stats {
-                                    self.daily_stats = DailyStatsStore::load().data;
-                                }
-                                self.sync_preview_flag();
-                            }
-                        }
-                        });
+                        self.navigation(ui, pal, lang);
                     });
 
-                // Sidebar footer (border-top 1px, top-to-bottom: Language -> Theme -> DND, matching settings.html 1-to-1)
+                // Keep Do Not Disturb accessible while scrolling.
                 ui.with_layout(Layout::bottom_up(Align::LEFT), |ui| {
                     egui::Frame::NONE
                         .inner_margin(Margin {
@@ -1980,8 +1990,9 @@ impl SettingsWindow {
                             ui.horizontal(|ui| {
                                 ui.set_min_height(24.0);
                                 ui.add_space(10.0);
+                                self.search.anchor(ui, K::Dnd);
                                 ui.label(
-                                    RichText::new(i18n::tr(lang, "Не беспокоить", "Do Not Disturb"))
+                                    RichText::new(K::Dnd.text(lang))
                                         .size(13.0)
                                         .color(pal.ink_secondary),
                                 );
@@ -1994,34 +2005,6 @@ impl SettingsWindow {
                                 });
                             });
                             ui.add_space(6.0);
-
-                            // Middle item: Theme row
-                            let theme_lbl = match self.settings.theme.as_str() {
-                                "dark" => i18n::tr(lang, "Тема: тёмная", "Theme: Dark"),
-                                "light" => i18n::tr(lang, "Тема: светлая", "Theme: Light"),
-                                _ => i18n::tr(lang, "Тема: как в системе", "Theme: System"),
-                            };
-                            if sidebar_footer_btn(ui, pal, NavIcon::Theme, theme_lbl) {
-                                self.settings.theme = match self.settings.theme.as_str() {
-                                    "system" => "dark".to_string(),
-                                    "dark" => "light".to_string(),
-                                    _ => "system".to_string(),
-                                };
-                                self.commit_settings();
-                            }
-                            ui.add_space(4.0);
-
-                            // Top item: Language row
-                            let lang_lbl = i18n::tr(lang, "Язык: Русский", "Language: English");
-                            if sidebar_footer_btn(ui, pal, NavIcon::Lang, lang_lbl) {
-                                self.settings.language = if self.settings.language == "en" {
-                                    "ru".to_string()
-                                } else {
-                                    "en".to_string()
-                                };
-                                self.commit_settings();
-                            }
-                            ui.add_space(10.0);
 
                             let (sep_r, _) =
                                 ui.allocate_exact_size(Vec2::new(212.0, 1.0), Sense::hover());
@@ -2038,43 +2021,53 @@ impl SettingsWindow {
             .show_inside(ui, |ui| {
                 let avail_w = ui.available_width();
                 let content_w = (avail_w - 64.0).clamp(320.0, 760.0);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        egui::Frame::NONE
-                            .inner_margin(Margin {
-                                left: 26,
-                                right: 26,
-                                top: 22,
-                                bottom: 32,
-                            })
-                            .show(ui, |ui| {
-                                ui.set_width(content_w);
-                                ui.set_max_width(content_w);
-                                match self.tab {
-                                    SettingsTab::Skins => self.ui_skins_tab(ui, pal, lang),
-                                    SettingsTab::Breaks => self.ui_breaks_tab(ui, pal, lang),
-                                    SettingsTab::Notifications => {
-                                        self.ui_notifications_tab(ui, pal, lang)
+                let mut content = egui::ScrollArea::vertical()
+                    .id_salt(self.tab)
+                    .animated(false)
+                    .auto_shrink([false, false]);
+                if std::mem::take(&mut self.search.reset_scroll) {
+                    content = content.vertical_scroll_offset(0.);
+                }
+                content.show(ui, |ui| {
+                    egui::Frame::NONE
+                        .inner_margin(Margin {
+                            left: 26,
+                            right: 26,
+                            top: 22,
+                            bottom: 32,
+                        })
+                        .show(ui, |ui| {
+                            ui.set_width(content_w);
+                            ui.set_max_width(content_w);
+                            match self.tab {
+                                SettingsTab::Skins | SettingsTab::Studio | SettingsTab::Achievements => self.ui_skins_tab(ui, pal, lang),
+                                SettingsTab::General => self.ui_general_tab(ui, pal, lang),
+                                SettingsTab::Smart => self.ui_smart_tab(ui, pal, lang),
+                                SettingsTab::Finder => {
+                                    tg_page_header(ui, pal, K::Finder.text(lang), K::FinderDesc.text(lang));
+                                    if self.personal_finder(ui, pal, lang) {
+                                        self.commit_settings();
                                     }
-                                    SettingsTab::Screenshots => {
-                                        self.ui_screenshots_tab(ui, pal, lang)
-                                    }
-                                    SettingsTab::System => self.ui_system_tab(ui, pal, lang),
-                                    SettingsTab::Monitor => self.ui_monitor_tab(ui, pal, lang),
-                                    SettingsTab::Remote => self.ui_remote_tab(ui, pal, lang),
-                                    SettingsTab::Memory => self.personal_memory(ui, pal, lang),
-                                    SettingsTab::Quick | SettingsTab::Reminders => {
-                                        self.personal_reminders(ui, pal, lang)
-                                    }
-                                    SettingsTab::Stats => self.ui_stats_tab(ui, pal, lang),
-                                    SettingsTab::Achievements => {
-                                        self.ui_achievements_tab(ui, pal, lang)
-                                    }
-                                    SettingsTab::Updates => self.ui_updates_tab(ui, pal, lang),
                                 }
-                            });
-                    });
+                                SettingsTab::Breaks => self.ui_breaks_tab(ui, pal, lang),
+                                SettingsTab::Notifications => {
+                                    self.ui_notifications_tab(ui, pal, lang)
+                                }
+                                SettingsTab::Screenshots => {
+                                    self.ui_screenshots_tab(ui, pal, lang)
+                                }
+                                SettingsTab::System => self.ui_system_tab(ui, pal, lang),
+                                SettingsTab::Monitor => self.ui_monitor_tab(ui, pal, lang),
+                                SettingsTab::Remote => self.ui_remote_tab(ui, pal, lang),
+                                SettingsTab::Memory => self.personal_memory(ui, pal, lang),
+                                SettingsTab::Quick | SettingsTab::Reminders => {
+                                    self.personal_reminders(ui, pal, lang)
+                                }
+                                SettingsTab::Stats => self.ui_stats_tab(ui, pal, lang),
+                                SettingsTab::Updates => self.ui_updates_tab(ui, pal, lang),
+                            }
+                        });
+                });
 
                 // Floating pill toast bottom-right (matching .toast)
                 if let Some((ref msg, exp)) = self.toast {
@@ -2114,19 +2107,32 @@ impl SettingsWindow {
     }
 
     // ========================================================================
-    // TAB 1: Skins & Prompt
+    // Skins, accessories and creation studio
     // ========================================================================
     fn ui_skins_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
         tg_page_header(
             ui,
             pal,
-            i18n::tr(lang, "Скины", "Skins"),
-            i18n::tr(
-                lang,
-                "Выбери персонажа или создай нового через любую нейросеть по готовому промпту.",
-                "Pick a character or generate a brand-new one with any AI using the built-in prompt.",
-            ),
+            K::Skins.text(lang),
+            K::SkinDesc.text(lang),
         );
+        ui.horizontal_wrapped(|ui| {
+            for (tab, key) in [
+                (SettingsTab::Skins, K::Gallery),
+                (SettingsTab::Achievements, K::Accessories),
+                (SettingsTab::Studio, K::Create),
+            ] {
+                if personal::chip(ui, pal, key.text(lang), self.tab == tab).clicked() {
+                    self.navigate(tab, None);
+                }
+            }
+        });
+        ui.add_space(14.);
+        match self.tab {
+            SettingsTab::Achievements => return self.ui_achievements_tab(ui, pal, lang),
+            SettingsTab::Studio => return self.ui_studio_tab(ui, pal, lang),
+            _ => {}
+        }
 
         // Delete confirmation card if open
         if let Some((del_id, del_name)) = self.delete_confirm_skin.clone() {
@@ -2348,8 +2354,9 @@ impl SettingsWindow {
             self.delete_confirm_skin = Some(d);
         }
 
-        ui.add_space(16.0);
+    }
 
+    fn ui_studio_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
         // Studio Card (buttons in header right, 2-col body: JSON left, sunken preview right)
         let mut do_copy_prompt = false;
         let mut do_load_file = false;
@@ -2667,6 +2674,7 @@ impl SettingsWindow {
             "",
             |_| {},
             |ui| {
+                self.search.anchor(ui, K::Interval);
                 changed |= tg_slider_row_u32(
                     ui,
                     pal,
@@ -2676,6 +2684,7 @@ impl SettingsWindow {
                     unit_min,
                 );
                 let unit_sec = i18n::tr(lang, "сек", "s");
+                self.search.anchor(ui, K::Idle);
                 changed |= tg_slider_row_u32(
                     ui,
                     pal,
@@ -2684,6 +2693,7 @@ impl SettingsWindow {
                     1..=30,
                     unit_min,
                 );
+                self.search.anchor(ui, K::Delay);
                 changed |= tg_slider_row_u32(
                     ui,
                     pal,
@@ -2696,6 +2706,7 @@ impl SettingsWindow {
                     0..=60,
                     unit_sec,
                 );
+                self.search.anchor(ui, K::Rest);
                 changed |= tg_slider_row_u32(
                     ui,
                     pal,
@@ -2721,6 +2732,7 @@ impl SettingsWindow {
                     .wrap(),
                 );
                 ui.add_space(12.0);
+                self.search.anchor(ui, K::Escalate);
                 changed |= tg_slider_row_u32(
                     ui,
                     pal,
@@ -2729,69 +2741,10 @@ impl SettingsWindow {
                     1..=30,
                     unit_min,
                 );
-                changed |= tg_switch_row(
-                    ui,
-                    pal,
-                    i18n::tr(lang, "Звуковые сигналы", "Sound effects"),
-                    i18n::tr(
-                        lang,
-                        "Сигнал при напоминании, уведомлениях и клике",
-                        "Play a subtle sound for reminders, notifications, and clicks",
-                    ),
-                    &mut self.settings.sound_enabled,
-                    true,
-                );
             },
         );
 
-        tg_card(
-            ui,
-            pal,
-            i18n::tr(lang, "Сводка дня", "Daily summary"),
-            "",
-            |_| {},
-            |ui| {
-                changed |= tg_switch_row(
-                    ui,
-                    pal,
-                    i18n::tr(lang, "Показывать сводку дня", "Show daily summary"),
-                    i18n::tr(
-                        lang,
-                        "Pal расскажет, сколько ты сегодня работал и отдыхал.",
-                        "Pal tells you how much you worked and rested today.",
-                    ),
-                    &mut self.settings.daily_summary_enabled,
-                    false,
-                );
-                let time_trimmed = self.settings.daily_summary_time.trim();
-                let time_invalid = !time_trimmed.is_empty() && !is_valid_hhmm(time_trimmed);
-                tg_centered_row(ui, 36.0, |ui| {
-                    ui.label(
-                        RichText::new(i18n::tr(lang, "Время сводки (ЧЧ:ММ)", "Summary time (HH:MM)"))
-                            .size(13.5)
-                            .color(pal.ink_secondary),
-                    );
-                    ui.add_space(6.0);
-                    if tg_text_input(
-                        ui,
-                        pal,
-                        "tg_daily_summary_time",
-                        &mut self.settings.daily_summary_time,
-                        88.0,
-                        "18:00",
-                        egui::FontId::monospace(14.0),
-                        Align::Center,
-                        Some(5),
-                        time_invalid,
-                    )
-                    .changed()
-                    {
-                        changed = true;
-                    }
-                });
-            },
-        );
-
+        self.search.anchor(ui, K::Test);
         let mut test_soft = false;
         let mut test_esc = false;
         let mut do_reset = false;
@@ -2903,6 +2856,7 @@ impl SettingsWindow {
             "",
             |_| {},
             |ui| {
+                self.search.anchor(ui, K::Notify);
                 changed |= tg_switch_row(
                     ui,
                     pal,
@@ -2911,6 +2865,7 @@ impl SettingsWindow {
                     &mut self.settings.notifications_enabled,
                     false,
                 );
+                self.search.anchor(ui, K::Banner);
                 if tg_switch_row(
                     ui,
                     pal,
@@ -2931,6 +2886,7 @@ impl SettingsWindow {
                 ui.painter().rect_filled(sep_r, 0.0, pal.border);
                 ui.add_space(12.0);
 
+                self.search.anchor(ui, K::Bubble);
                 changed |= tg_slider_row_u32(
                     ui,
                     pal,
@@ -2939,6 +2895,7 @@ impl SettingsWindow {
                     2..=20,
                     unit_sec,
                 );
+                self.search.anchor(ui, K::Grouping);
                 changed |= tg_slider_row_u32(
                     ui,
                     pal,
@@ -2947,6 +2904,7 @@ impl SettingsWindow {
                     1..=15,
                     unit_sec,
                 );
+                self.search.anchor(ui, K::Font);
                 changed |= tg_slider_row_u32(
                     ui,
                     pal,
@@ -2956,6 +2914,7 @@ impl SettingsWindow {
                     "px",
                 );
 
+                self.search.anchor(ui, K::Ignore);
                 ui.label(
                     RichText::new(i18n::tr(
                         lang,
@@ -3057,6 +3016,7 @@ impl SettingsWindow {
             },
             |ui| {
                 // Region hotkey
+                self.search.anchor(ui, K::Region);
                 tg_centered_row(ui, 34.0, |ui| {
                     ui.label(
                         RichText::new(i18n::tr(lang, "Скриншот области", "Area screenshot"))
@@ -3108,6 +3068,7 @@ impl SettingsWindow {
                 ui.add_space(10.0);
 
                 // Fullscreen hotkey
+                self.search.anchor(ui, K::Full);
                 tg_centered_row(ui, 34.0, |ui| {
                     ui.label(
                         RichText::new(i18n::tr(lang, "Скриншот всего экрана", "Full screen screenshot"))
@@ -3181,6 +3142,7 @@ impl SettingsWindow {
             },
         );
 
+        self.search.anchor(ui, K::Editor);
         tg_card(
             ui,
             pal,
@@ -3209,13 +3171,84 @@ impl SettingsWindow {
     }
 
     // ========================================================================
-    // TAB 5: Display & System
+    // General and appearance
     // ========================================================================
+    fn ui_general_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(ui, pal, K::General.text(lang), K::GeneralDesc.text(lang));
+        let mut changed = false;
+        let mut autostart_changed = false;
+        tg_card(ui, pal, K::StartupAudio.text(lang), "", |_| {}, |ui| {
+            self.search.anchor(ui, K::Startup);
+            if tg_switch_row(
+                ui,
+                pal,
+                i18n::tr(lang, "Запускать вместе с Windows", "Start with Windows"),
+                i18n::tr(
+                    lang,
+                    "Добавляет Pixel Pal в автозагрузку текущего пользователя",
+                    "Adds Pixel Pal to current user startup",
+                ),
+                &mut self.settings.autostart,
+                false,
+            ) {
+                changed = true;
+                autostart_changed = true;
+            }
+            self.search.anchor(ui, K::Sound);
+            changed |= tg_switch_row(
+                ui,
+                pal,
+                i18n::tr(lang, "Звуковые сигналы", "Sound effects"),
+                i18n::tr(
+                    lang,
+                    "Сигнал при напоминании, уведомлениях и клике",
+                    "Play a subtle sound for reminders, notifications, and clicks",
+                ),
+                &mut self.settings.sound_enabled,
+                true,
+            );
+        });
+        if autostart_changed {
+            let _ = crate::win_monitor::set_autostart(self.settings.autostart);
+        }
+        if changed {
+            self.commit_settings();
+        }
+        tg_card(ui, pal, K::Interface.text(lang), "", |_| {}, |ui| {
+            self.search.anchor(ui, K::Theme);
+            let theme_lbl = match self.settings.theme.as_str() {
+                "dark" => i18n::tr(lang, "Тема: тёмная", "Theme: Dark"),
+                "light" => i18n::tr(lang, "Тема: светлая", "Theme: Light"),
+                _ => i18n::tr(lang, "Тема: как в системе", "Theme: System"),
+            };
+            if interface_button(ui, pal, NavIcon::Theme, theme_lbl) {
+                self.settings.theme = match self.settings.theme.as_str() {
+                    "system" => "dark".to_string(),
+                    "dark" => "light".to_string(),
+                    _ => "system".to_string(),
+                };
+                self.commit_settings();
+            }
+            ui.add_space(4.0);
+
+            self.search.anchor(ui, K::Language);
+            let lang_lbl = i18n::tr(lang, "Язык: Русский", "Language: English");
+            if interface_button(ui, pal, NavIcon::Lang, lang_lbl) {
+                self.settings.language = if self.settings.language == "en" {
+                    "ru".to_string()
+                } else {
+                    "en".to_string()
+                };
+                self.commit_settings();
+            }
+        });
+    }
+
     fn ui_system_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
         tg_page_header(
             ui,
             pal,
-            i18n::tr(lang, "Экран и система", "Display & System"),
+            K::System.text(lang),
             i18n::tr(
                 lang,
                 "Компаньона можно перетаскивать мышкой в любое место и менять размер через Ctrl + колесо мыши.",
@@ -3224,7 +3257,6 @@ impl SettingsWindow {
         );
 
         let mut changed = false;
-        let mut autostart_changed = false;
         let mut reset_pos = false;
 
         tg_card(
@@ -3235,6 +3267,7 @@ impl SettingsWindow {
             |_| {},
             |ui| {
                 let scale_pct = format!("{}%", (self.settings.scale * 100.0).round() as i32);
+                self.search.anchor(ui, K::Size);
                 changed |= tg_slider_row_f64(
                     ui,
                     pal,
@@ -3245,6 +3278,7 @@ impl SettingsWindow {
                     scale_pct,
                 );
                 let op_pct = format!("{}%", (self.settings.opacity * 100.0).round() as i32);
+                self.search.anchor(ui, K::Opacity);
                 changed |= tg_slider_row_f64(
                     ui,
                     pal,
@@ -3255,6 +3289,7 @@ impl SettingsWindow {
                     op_pct,
                 );
 
+                self.search.anchor(ui, K::Eyes);
                 changed |= tg_switch_row(
                     ui,
                     pal,
@@ -3267,6 +3302,7 @@ impl SettingsWindow {
                     &mut self.settings.follow_cursor,
                     true,
                 );
+                self.search.anchor(ui, K::Dock);
                 changed |= tg_switch_row(
                     ui,
                     pal,
@@ -3279,6 +3315,7 @@ impl SettingsWindow {
                     &mut self.settings.dock_to_taskbar,
                     true,
                 );
+                self.search.anchor(ui, K::Hide);
                 changed |= tg_switch_row(
                     ui,
                     pal,
@@ -3291,22 +3328,8 @@ impl SettingsWindow {
                     &mut self.settings.hide_in_fullscreen,
                     true,
                 );
-                if tg_switch_row(
-                    ui,
-                    pal,
-                    i18n::tr(lang, "Запускать вместе с Windows", "Start with Windows"),
-                    i18n::tr(
-                        lang,
-                        "Добавляет Pixel Pal в автозагрузку текущего пользователя",
-                        "Adds Pixel Pal to current user startup",
-                    ),
-                    &mut self.settings.autostart,
-                    true,
-                ) {
-                    changed = true;
-                    autostart_changed = true;
-                }
 
+                self.search.anchor(ui, K::Center);
                 ui.add_space(6.0);
                 if tg_capsule_btn(
                     ui,
@@ -3329,10 +3352,6 @@ impl SettingsWindow {
                 "Компаньон возвращён в центр экрана",
                 "Companion moved to screen center",
             ));
-        }
-        changed |= self.personal_finder(ui, pal, lang);
-        if autostart_changed {
-            let _ = crate::win_monitor::set_autostart(self.settings.autostart);
         }
         if changed {
             self.commit_settings();
@@ -3378,6 +3397,7 @@ impl SettingsWindow {
                         |ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
                             ui.set_width(left_w);
+                            self.search.anchor(ui, K::Hud);
                             changed |= tg_switch_row(
                                 ui,
                                 pal,
@@ -3393,6 +3413,7 @@ impl SettingsWindow {
                             let (sep_r, _) = ui.allocate_exact_size(Vec2::new(left_w, 1.0), Sense::hover());
                             ui.painter().rect_filled(sep_r, 0.0, pal.border);
                             ui.add_space(12.0);
+                            self.search.anchor(ui, K::Refresh);
                             changed |= tg_slider_row_u32(
                                 ui,
                                 pal,
@@ -3594,6 +3615,7 @@ impl SettingsWindow {
                     });
                 };
 
+                self.search.anchor(ui, K::Cpu);
                 row_pair(
                     ui,
                     (
@@ -3608,6 +3630,7 @@ impl SettingsWindow {
                     )),
                     false,
                 );
+                self.search.anchor(ui, K::Gpu);
                 row_pair(
                     ui,
                     (
@@ -3622,6 +3645,7 @@ impl SettingsWindow {
                     )),
                     true,
                 );
+                self.search.anchor(ui, K::Disk);
                 row_pair(
                     ui,
                     (
@@ -3636,6 +3660,7 @@ impl SettingsWindow {
                     )),
                     true,
                 );
+                self.search.anchor(ui, K::Battery);
                 row_pair(
                     ui,
                     (
@@ -3650,6 +3675,7 @@ impl SettingsWindow {
                     )),
                     true,
                 );
+                self.search.anchor(ui, K::Uptime);
                 row_pair(
                     ui,
                     (
@@ -3665,6 +3691,7 @@ impl SettingsWindow {
                 let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().rect_filled(sep_r, 0.0, pal.border);
                 ui.add_space(12.0);
+                self.search.anchor(ui, K::Drive);
                 ui.label(
                     RichText::new(i18n::tr(lang, "Диск для проверки свободного места", "Drive for disk space"))
                         .size(13.5)
@@ -3851,6 +3878,58 @@ impl SettingsWindow {
             },
         );
 
+        let mut changed = false;
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Сводка дня", "Daily summary"),
+            "",
+            |_| {},
+            |ui| {
+                self.search.anchor(ui, K::Summary);
+                changed |= tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Показывать сводку дня", "Show daily summary"),
+                    i18n::tr(
+                        lang,
+                        "Pal расскажет, сколько ты сегодня работал и отдыхал.",
+                        "Pal tells you how much you worked and rested today.",
+                    ),
+                    &mut self.settings.daily_summary_enabled,
+                    false,
+                );
+                self.search.anchor(ui, K::SummaryTime);
+                let time_trimmed = self.settings.daily_summary_time.trim();
+                let time_invalid = !time_trimmed.is_empty() && !is_valid_hhmm(time_trimmed);
+                tg_centered_row(ui, 36.0, |ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(lang, "Время сводки (ЧЧ:ММ)", "Summary time (HH:MM)"))
+                            .size(13.5)
+                            .color(pal.ink_secondary),
+                    );
+                    ui.add_space(6.0);
+                    if tg_text_input(
+                        ui,
+                        pal,
+                        "tg_daily_summary_time",
+                        &mut self.settings.daily_summary_time,
+                        88.0,
+                        "18:00",
+                        egui::FontId::monospace(14.0),
+                        Align::Center,
+                        Some(5),
+                        time_invalid,
+                    )
+                    .changed()
+                    {
+                        changed = true;
+                    }
+                });
+            },
+        );
+
+        self.search.anchor(ui, K::History);
         tg_card(
             ui, pal, i18n::tr(lang, "История активности", "Activity history"), "",
             |_| {},
@@ -4055,23 +4134,13 @@ impl SettingsWindow {
             },
         );
 
+        if changed { self.commit_settings(); }
     }
 
     // ========================================================================
-    // TAB 7: Achievements & Smart Features
+    // Accessories and achievements
     // ========================================================================
     fn ui_achievements_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
-        tg_page_header(
-            ui,
-            pal,
-            i18n::tr(lang, "Ачивки и аксессуары", "Achievements & Accessories"),
-            i18n::tr(
-                lang,
-                "Открывай пиксельные аксессуары за привычки за ПК и надевай их поверх любого скина.",
-                "Unlock pixel-art accessories through your daily PC habits and wear them on top of any skin.",
-            ),
-        );
-
         let mut equip_action: Option<Option<String>> = None;
 
         let has_equipped = self.achievements.equipped_accessory.is_some();
@@ -4079,7 +4148,7 @@ impl SettingsWindow {
         tg_card(
             ui,
             pal,
-            i18n::tr(lang, "Ачивки и аксессуары", "Achievements & Accessories"),
+            K::Achievements.text(lang),
             "",
             |ui| {
                 if tg_capsule_btn(
@@ -4309,38 +4378,52 @@ impl SettingsWindow {
                 .send(AppEvent::AchievementsUpdated(self.achievements.clone()));
         }
 
+    }
+
+    fn ui_smart_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        tg_page_header(ui, pal, K::Smart.text(lang), K::SmartDesc.text(lang));
         let mut changed = false;
         tg_card(
             ui,
             pal,
-            i18n::tr(lang, "Умные фишки", "Smart Features"),
+            K::Reactions.text(lang),
             "",
             |_| {},
             |ui| {
+                self.search.anchor(ui, K::Player);
                 changed |= tg_switch_row(
                     ui, pal,
                     i18n::tr(lang, "Мини-плеер при наведении", "Hover Mini-Player"),
                     i18n::tr(lang, "Показывает название трека и кнопки управления при наведении на помощника", "Shows track title and playback controls when hovering over the companion"),
                     &mut self.settings.mini_player_enabled, false,
                 );
+                self.search.anchor(ui, K::Beat);
                 changed |= tg_switch_row(
                     ui, pal,
                     i18n::tr(lang, "Реакция на реальный бит музыки", "Real-Time Audio Beat & Equalizer"),
                     i18n::tr(lang, "Помощник прыгает в такт системному звуку и рисует пиксельный эквалайзер", "Bounces to real system audio bass and draws a 5-bar pixel equalizer"),
                     &mut self.settings.audio_reactive, true,
                 );
+                self.search.anchor(ui, K::Files);
+                changed |= tg_switch_row(
+                    ui, pal, K::Files.text(lang), i18n::files::hint(lang),
+                    &mut self.settings.file_actions, true,
+                );
+                self.search.anchor(ui, K::Trash);
                 changed |= tg_switch_row(
                     ui, pal,
                     i18n::tr(lang, "Корзина по перетаскиванию (Drop Zone)", "Drop Zone (Recycle Bin & Skins)"),
-                    i18n::tr(lang, "Перетащи файл на помощника, чтобы отправить его в Корзину (а .json — примерить скин)", "Drop any file onto the companion to send it to Recycle Bin (or drop a .json skin)"),
+                    i18n::files::trash_hint(lang),
                     &mut self.settings.drop_to_trash, true,
                 );
+                self.search.anchor(ui, K::Watcher);
                 changed |= tg_switch_row(
                     ui, pal,
                     i18n::tr(lang, "Караульный загрузок и процессов", "Download & Process Watcher"),
                     i18n::tr(lang, "Следит за долгими загрузками и тяжёлыми процессами (FFmpeg, Blender, Cargo и др.)", "Watches long browser downloads and heavy processes (FFmpeg, Blender, Cargo, etc.)"),
                     &mut self.settings.watcher_enabled, true,
                 );
+                self.search.anchor(ui, K::Clipboard);
                 changed |= tg_switch_row(
                     ui, pal,
                     i18n::tr(lang, "Умные реакции на буфер обмена", "Smart Clipboard Reactions"),
@@ -4397,6 +4480,7 @@ impl SettingsWindow {
                 });
                 ui.add_space(10.0);
 
+                self.search.anchor(ui, K::AutoCheck);
                 changed |= tg_switch_row(
                     ui,
                     pal,
@@ -4604,6 +4688,7 @@ impl SettingsWindow {
                 });
             },
             |ui| {
+                self.search.anchor(ui, K::Pair);
                 changed |= tg_switch_row(
                     ui,
                     pal,
@@ -4779,6 +4864,7 @@ impl SettingsWindow {
             "",
             |_| {},
             |ui| {
+                self.search.anchor(ui, K::Mode);
                 ui.label(
                     RichText::new(i18n::tr(lang, "Где показывать помощника", "Where to show the companion"))
                         .size(13.5)
@@ -4820,6 +4906,7 @@ impl SettingsWindow {
                 });
 
                 ui.add_space(14.0);
+                self.search.anchor(ui, K::Audio);
                 ui.label(
                     RichText::new(i18n::tr(lang, "Где проигрывать звуки при подключении", "Audio output when connected"))
                         .size(13.5)
@@ -4976,7 +5063,7 @@ fn draw_mood_emoji(p: &egui::Painter, c: Pos2, mood: CompanionMood) {
     }
 }
 
-fn sidebar_footer_btn(ui: &mut egui::Ui, pal: Palette, icon: NavIcon, label: &str) -> bool {
+fn interface_button(ui: &mut egui::Ui, pal: Palette, icon: NavIcon, label: &str) -> bool {
     let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(212.0, 32.0), Sense::click());
     resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
     let p = ui.painter();
@@ -5030,6 +5117,7 @@ fn vk_to_egui_key(vk: u32) -> Option<Key> {
         0x41 => Some(Key::A),
         0x43 => Some(Key::C),
         0x56 => Some(Key::V),
+        0x46 => Some(Key::F),
         0x58 => Some(Key::X),
         0x59 => Some(Key::Y),
         0x5A => Some(Key::Z),
@@ -5123,6 +5211,14 @@ unsafe extern "system" fn settings_wnd_proc(
     panel_proc(&SETTINGS_WIN, hwnd, msg, wparam, lparam)
 }
 
+unsafe extern "system" fn file_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_KILLFOCUS || msg == WM_RBUTTONUP {
+        let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+        return LRESULT(0);
+    }
+    panel_proc(&FILE_WIN, hwnd, msg, wparam, lparam)
+}
+
 unsafe extern "system" fn quick_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     panel_proc(&QUICK_WIN, hwnd, msg, wparam, lparam)
 }
@@ -5168,7 +5264,7 @@ unsafe fn panel_proc(
                 slot.with(|c| {
                     if let Ok(mut guard) = c.try_borrow_mut() {
                         if let Some(win) = guard.as_mut() {
-                            if win.tab == SettingsTab::Skins
+                            if win.search.expire() || matches!(win.tab, SettingsTab::Skins | SettingsTab::Studio)
                                 || (matches!(
                                     win.tab,
                                     SettingsTab::Reminders | SettingsTab::Quick | SettingsTab::Memory
@@ -5585,6 +5681,8 @@ mod tests {
         }
 
         let mut win = SettingsWindow {
+            popup: Default::default(),
+            search: navigation::Search::new(),
             personal: Default::default(),
             hwnd: HWND::default(),
             bus,
@@ -5633,6 +5731,10 @@ mod tests {
 
         let tabs = [
             ("01_skins", SettingsTab::Skins),
+            ("studio", SettingsTab::Studio),
+            ("smart", SettingsTab::Smart),
+            ("general", SettingsTab::General),
+            ("cursor", SettingsTab::Finder),
             ("02_breaks", SettingsTab::Breaks),
             ("03_notifications", SettingsTab::Notifications),
             ("04_screenshots", SettingsTab::Screenshots),
@@ -5684,8 +5786,77 @@ mod tests {
                 writer.write_image_data(&rgba).unwrap();
             };
 
-            // Verify hover state on "Настойчивый режим" (Dark) + Light theme Breaks
-            win.tab = SettingsTab::Breaks;
+            for scale in [1.0_f32, 1.25, 1.5, 2.0] {
+                win.dpi_scale = scale;
+                for (name, paths, height) in [
+                    ("drop", vec!["Вечер на берегу.png".into()], 283.),
+                    ("batch", vec!["1.png".into(), "2.jpg".into()], 283.),
+                    ("other", vec!["Пример.txt".into()], 145.),
+                    ("reminder", vec![], 243.),
+                ] {
+                    win.tab = SettingsTab::Quick;
+                    win.popup = popup::Panel::new((!paths.is_empty()).then_some(crate::file_actions::DropMenu {
+                        paths, bus: win.bus.clone(), lang: Lang::Ru, trash: true,
+                    }));
+                    win.width = (358. * scale).round() as usize;
+                    win.height = (height * scale).round() as usize;
+                    win.fb.resize(win.width * win.height, [0; 4]);
+                    win.render_frame();
+                    win.render_frame();
+                    let suffix = if scale == 1. { String::new() } else { format!("_{}", (scale * 100.) as u32) };
+                    save_png(&win, &format!("{name}{suffix}.png"));
+                }
+            }
+            win.dpi_scale = 1.;
+            win.popup = Default::default();
+            win.width = 920;
+            win.height = 600;
+            win.fb.resize(win.width * win.height, [0; 4]);
+            win.settings.language = "en".into();
+            win.navigate(SettingsTab::General, None);
+            win.render_frame();
+            win.pending_events.push(Event::Key {
+                key: Key::F, physical_key: Some(Key::F), pressed: true, repeat: false,
+                modifiers: Modifiers::CTRL,
+            });
+            win.render_frame();
+            win.pending_events.push(Event::Text("шрифт".into()));
+            win.render_frame();
+            assert_eq!(win.search.query, "шрифт");
+            win.render_frame();
+            save_png(&win, "search_en.png");
+            win.pending_events.push(Event::Key {
+                key: Key::Enter, physical_key: Some(Key::Enter), pressed: true, repeat: false,
+                modifiers: Modifiers::NONE,
+            });
+            win.render_frame();
+            win.render_frame();
+            assert_eq!(win.tab, SettingsTab::Notifications);
+            assert!(win.search.query.is_empty());
+            win.render_frame();
+            save_png(&win, "result_en.png");
+            win.settings.language = "ru".into();
+            win.settings.theme = "light".into();
+            win.search.query = "очень длинная строка поиска по настройкам".into();
+            win.render_frame();
+            win.render_frame();
+            save_png(&win, "search_long.png");
+            let pos = Pos2::new(206., 91.);
+            for pressed in [true, false] {
+                win.pending_events.push(Event::PointerMoved(pos));
+                win.pending_events.push(Event::PointerButton {
+                    pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
+                });
+                win.render_frame();
+            }
+            assert!(win.search.query.is_empty());
+            win.render_frame();
+            save_png(&win, "search_clear.png");
+            win.width = w;
+            win.height = h;
+            win.fb.resize(w * h, [0; 4]);
+            win.settings.theme = "dark".into();
+            win.navigate(SettingsTab::Breaks, None);
             win.pending_events.push(Event::PointerMoved(Pos2::new(625.0, 882.0)));
             win.render_frame();
             win.render_frame();
@@ -5734,11 +5905,12 @@ mod tests {
                 for (name, tab, w, h) in [
                     ("memory", SettingsTab::Memory, 920, 650),
                     ("reminders", SettingsTab::Reminders, 920, 940),
-                    ("finder", SettingsTab::System, 920, 1380),
+                    ("finder", SettingsTab::Finder, 920, 1380),
                     ("recording", SettingsTab::Reminders, 900, 760),
                     ("history", SettingsTab::Stats, 940, 940),
-                    ("quick", SettingsTab::Quick, 492, 289),
+                    ("quick", SettingsTab::Quick, 358, 243),
                 ] {
+                    win.navigate(tab, None);
                     if name=="history" {
                         win.period.period = period::Period::All;
                         win.daily_stats.history=(1..=800).map(|ago|crate::daily_stats::DayStats{
@@ -5746,7 +5918,6 @@ mod tests {
                             work_sec:13220, rest_sec:3820,breaks:2,..Default::default()
                         }).collect();
                     }
-                    win.tab = tab;
                     win.width = w;
                     win.height = h;
                     win.fb.resize(w * h, [0; 4]);
@@ -5762,7 +5933,7 @@ mod tests {
                     win.render_frame();
                     save_png(&win, &format!("{name}_{theme}.png"));
                     if name=="reminders" || name=="history" {
-                        let pos=if name=="history"{Pos2::new(700.,360.)}else{Pos2::new(460.,244.)};
+                        let pos=if name=="history"{win.period.custom_button}else{Pos2::new(460.,244.)};
                         for pressed in [true,false]{
                             win.pending_events.push(Event::PointerMoved(pos));
                             win.pending_events.push(Event::PointerButton{pos,button:PointerButton::Primary,pressed,modifiers:Modifiers::NONE});
@@ -5788,7 +5959,7 @@ mod tests {
                         }
                     }
                     if name=="history" {
-                        win.pending_events.push(Event::PointerMoved(Pos2::new(420.,530.)));
+                        win.pending_events.push(Event::PointerMoved(Pos2::new(420.,730.)));
                         win.pending_events.push(Event::MouseWheel {
                             unit: egui::MouseWheelUnit::Point,
                             delta: Vec2::new(0.,-60000.),
@@ -5820,6 +5991,7 @@ fn separate_quick_window_and_enter() {
             None,
             (700, 600, 740),
             Some(tab),
+            None,
         )
     };
     open("memory");

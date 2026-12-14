@@ -22,6 +22,10 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 
 ---
 
+## Windows 2.2.2
+
+Settings are now grouped by category. Press **Ctrl + F** in Settings, search in English or Russian, and select a result to jump to the matching control. Drop files onto the pet to copy paths, compress images or resize them. File actions and quick reminders now match Pixel Hub. Quick actions stay hidden while the Hub is open so they no longer intercept clicks.
+
 ## Windows 2.2.1
 
 If another app uses **Alt + Shift + R**, Pixel Pal tries **Ctrl + Alt + Shift + R** and then other available shortcuts. Check the active combination in Settings → Reminders. Click it to record a shortcut or pick a preset. Esc cancels. Conflicts leave your working shortcut intact. Activity history and daily memory summaries are kept indefinitely. Statistics defaults to the last 30 days. Select 7 days, a calendar month, quarter, year, custom range or all time. Totals include both dates.
@@ -64,7 +68,7 @@ If another app uses **Alt + Shift + R**, Pixel Pal tries **Ctrl + Alt + Shift + 
 - **Right-click menu.** Recent notifications, clipboard history, stats and typing records, all in one place.
 - **Clipboard tips.** Copy a color code and it shows the color. Copy a math expression and it gives you the answer. It warns you about dangerous commands and looks away when you copy a password or a secret key.
 - **Downloads and long tasks.** It keeps an eye on long downloads and heavy jobs and lets you know when they're done.
-- **Quick cleanup.** Drop a file on the pet to send it to the Recycle Bin.
+- **File actions.** Drop files on the pet to copy paths or move them to the Recycle Bin after confirmation. For still PNG, JPEG, BMP and WebP images, you can compress, resize to 50% or fit the longest edge to 800, 1280 or 1920 pixels, or export to WebP. Copies are saved beside the originals. Compression saves a JPEG at 80% quality, or WebP for transparency, only if the result is smaller. Toggle the menu and Recycle Bin separately under Smart features.
 
 ### Make it yours
 

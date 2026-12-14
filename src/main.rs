@@ -10,6 +10,7 @@ mod cursor_finder;
 mod d2d;
 mod daily_stats;
 mod events;
+mod file_actions;
 mod i18n;
 mod memory;
 mod notifications;
@@ -256,8 +257,7 @@ impl IDropTarget_Impl for CompanionDropTarget_Impl {
                 app.companion.set_file_drag_over(false);
                 app.adjust_timer_rate();
                 if !paths.is_empty() {
-                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.hwnd);
-                    app.companion.handle_event(AppEvent::FilesDropped(paths), wa);
+                    app.companion.bus.send(AppEvent::FilesDropped(paths));
                 }
                 app.present_main();
                 app.update_hud();
@@ -645,6 +645,11 @@ fn remove_tray_icon(hwnd: HWND) {
 
 impl AppRuntime {
     fn present_main(&mut self) {
+        if self.companion.hub_open || settings_ui::popup_open() {
+            self.companion.hovered_pet = false;
+            self.companion.hover_leave_at = None;
+            self.hide_radial_immediate();
+        }
         if self.companion.is_desktop_hidden() {
             if self.remote.is_connected() {
                 let is_asleep = self.companion.render_skin_stage();
@@ -776,7 +781,9 @@ impl AppRuntime {
     }
 
     fn hide_radial_immediate(&mut self) {
+        self.radial_mouse_tracked = false;
         self.companion.hovered_radial = false;
+        self.radial.pressed_action = None;
         self.radial.progress = 0.0;
         self.radial.side_locked = false;
         self.radial.hovered_action = None;
@@ -790,6 +797,10 @@ impl AppRuntime {
     }
 
     fn update_radial(&mut self) {
+        if self.companion.hub_open || settings_ui::popup_open() {
+            self.hide_radial_immediate();
+            return;
+        }
         let visible_now = !self.companion.is_desktop_hidden() && self.radial.progress > 0.001;
         if !visible_now {
             if self.radial_visible {
@@ -1003,6 +1014,10 @@ impl AppRuntime {
     }
 
     fn open_settings(&mut self, tab: Option<&str>) {
+        self.open_panel(tab, None);
+    }
+
+    fn open_panel(&mut self, tab: Option<&str>, files: Option<file_actions::DropMenu>) {
         let (cx, _, _, top, _, bottom) = self.companion.pet_screen_bounds();
         if tab == Some("quick") {
             self.companion.radial_suppressed = true;
@@ -1022,16 +1037,28 @@ impl AppRuntime {
             self.companion.last_sys_metrics.clone(),
             (cx, top, bottom),
             tab,
+            files,
         );
     }
 
     fn drain_events(&mut self) {
+        let mut drop_menu = None;
         let mut quit = false;
         let mut open_settings_tab: Option<Option<String>> = None;
         let mut take_shot: Option<bool> = None;
 
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                AppEvent::FilesDropped(paths)
+                    if self.companion.settings.file_actions && file_actions::use_menu(&paths) =>
+                {
+                    drop_menu = Some(file_actions::DropMenu {
+                        paths,
+                        lang: self.companion.lang(),
+                        trash: self.companion.settings.drop_to_trash,
+                        bus: self.companion.bus.clone(),
+                    });
+                }
                 AppEvent::Quit => {
                     quit = true;
                     break;
@@ -1166,6 +1193,9 @@ impl AppRuntime {
         }
         if let Some(tab) = open_settings_tab {
             self.open_settings(tab.as_deref());
+        }
+        if let Some(menu) = drop_menu {
+            self.open_panel(Some("quick"), Some(menu));
         }
         if let Some(full) = take_shot {
             self.start_screenshot(full);
@@ -1316,6 +1346,9 @@ unsafe extern "system" fn radial_wnd_proc(
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
+                        if !app.radial_visible || app.companion.hub_open || settings_ui::popup_open() {
+                            return;
+                        }
                         if !app.radial_mouse_tracked {
                             let mut tme = TRACKMOUSEEVENT {
                                 cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -1364,6 +1397,7 @@ unsafe extern "system" fn radial_wnd_proc(
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
                         app.radial_mouse_tracked = false;
+                        app.radial.pressed_action = None;
                         app.companion.hovered_radial = false;
                         let had_hov = app.radial.hovered_action.take().is_some();
                         if app.companion.hovered_pet || app.radial_visible {
@@ -1379,15 +1413,22 @@ unsafe extern "system" fn radial_wnd_proc(
             });
             return LRESULT(0);
         }
-        WM_LBUTTONUP => {
+        WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let lx = loword_i16(lparam.0);
             let ly = hiword_i16(lparam.0);
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
-                        let Some(action) = app.radial.hit_test(lx, ly) else {
+                        let hit = app.radial.hit_test(lx, ly);
+                        if !app.radial_visible || !app.companion.is_radial_active() {
+                            app.radial.pressed_action = None;
                             return;
-                        };
+                        }
+                        if msg == WM_LBUTTONDOWN {
+                            app.radial.pressed_action = hit;
+                            return;
+                        }
+                        let Some(action) = app.radial.release(hit) else { return };
                         match action {
                             radial_menu::RadialAction::Reminder => app
                                 .companion
@@ -2096,8 +2137,7 @@ unsafe extern "system" fn main_wnd_proc(
             if !paths.is_empty() {
                 APP.with(|cell| {
                     if let Some(app) = cell.borrow_mut().as_mut() {
-                        let wa = win_monitor::get_monitor_work_area_for_hwnd(hwnd);
-                        app.companion.handle_event(AppEvent::FilesDropped(paths), wa);
+                        app.companion.bus.send(AppEvent::FilesDropped(paths));
                         app.present_main();
                         app.update_hud();
                     }

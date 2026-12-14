@@ -174,6 +174,8 @@ pub struct AppSettings {
     #[serde(default = "default_true")]
     pub drop_to_trash: bool,
     #[serde(default = "default_true")]
+    pub file_actions: bool,
+    #[serde(default = "default_true")]
     pub watcher_enabled: bool,
     #[serde(default = "default_true")]
     pub clipboard_helper: bool,
@@ -280,6 +282,7 @@ impl Default for AppSettings {
             mini_player_enabled: true,
             audio_reactive: true,
             drop_to_trash: true,
+            file_actions: true,
             watcher_enabled: true,
             clipboard_helper: true,
             daily_summary_enabled: true,

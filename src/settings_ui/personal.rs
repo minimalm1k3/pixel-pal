@@ -10,10 +10,11 @@ pub(super) struct Panel {
     last_refresh: i64,
     pub focus: bool,
     pub(super) input: String,
-    preset: Option<i64>,
+    pub(super) preset: Option<i64>,
+    pub(super) selected_delay: Option<i64>,
     editing: Option<u64>,
     confirm: bool,
-    error: bool,
+    pub(super) error: bool,
 }
 pub(super) fn chip(ui: &mut egui::Ui, p: Palette, text: &str, selected: bool) -> egui::Response {
     let font = egui::FontId::proportional(14.);
@@ -59,7 +60,30 @@ pub(super) fn controls(ui: &mut egui::Ui, body: impl FnOnce(&mut egui::Ui)) {
     });
     ui.add_space(6.);
 }
+pub(super) const DELAYS: [i64; 5] = [5, 15, 30, 60, 120];
+
+pub(super) fn delay_label(min: i64, l: Lang) -> String {
+    if min < 60 {
+        format!("{min} {}", tr(l, "мин", "min"))
+    } else {
+        format!("{} {}", min / 60, tr(l, "ч", "h"))
+    }
+}
+
 impl Panel {
+    pub(super) fn set_delay(&mut self, min: i64, now: chrono::DateTime<Local>) {
+        if let Some((_, body)) = reminders::parse(&self.input, now) {
+            self.input = body;
+        }
+        self.selected_delay = Some(min);
+        self.preset = Some(now.timestamp() + 60 * min);
+    }
+
+    pub(super) fn parsed(&self, now: chrono::DateTime<Local>) -> Option<(i64, String)> {
+        self.preset.map(|ts| (ts, self.input.trim().to_owned()))
+            .or_else(|| reminders::parse(&self.input, now))
+    }
+
     pub(super) fn refresh(&mut self) -> bool {
         let sec = Local::now().timestamp();
         let changed = sec != self.last_refresh;
@@ -80,15 +104,21 @@ impl SettingsWindow {
         let o = &mut self.settings.memory;
         tg_card(ui,p,tr(l,"Личная память","Personal memory"),tr(l,"Сводки и памятные даты хранятся на этом ПК, пока ты их не удалишь. Без текстов окон и переписки.","Summaries and milestones stay on this PC until you delete them. No window titles or messages."),|_|{},|ui|{
  let mut enabled=o.consent==Some(true);
+ self.search.anchor(ui, K::Habits);
  if tg_switch_row(ui,p,tr(l,"Запоминать привычки","Learn my habits"),tr(l,"До включения данные не собираются","No collection until enabled"),&mut enabled,false){o.consent=Some(enabled);changed=true}
 
+ self.search.anchor(ui, K::Routine);
  changed|=tg_switch_row(ui,p,tr(l,"Распорядок и занятия","Routine and activities"),tr(l,"Время активности, перерывы, рекорды","Active hours, breaks and records"),&mut o.routine,true);
+ self.search.anchor(ui, K::Apps);
  changed|=tg_switch_row(ui,p,tr(l,"Приложения","Applications"),tr(l,"Название процесса и время использования","Process name and usage time"),&mut o.apps,true);
+ self.search.anchor(ui, K::Tracks);
  changed|=tg_switch_row(ui,p,tr(l,"Музыка","Music"),tr(l,"Композиции и исполнители","Songs and artists"),&mut o.music,true);
  ui.add_space(8.);
+ self.search.anchor(ui, K::Exclude);
  ui.label(tr(l,"Исключить программы через запятую","Exclude apps, separated by commas"));
  ui.add_space(6.);changed|=tg_text_input(ui,p,"excluded",&mut o.excluded,ui.available_width(),"chrome, Telegram",egui::FontId::proportional(14.),Align::LEFT,None,false).changed();
  ui.add_space(10.);
+ self.search.anchor(ui, K::Remarks);
  ui.label(tr(l,"Личные реплики в день","Personal remarks per day"));
  controls(ui,|ui|{
  for (i,s) in [tr(l,"Выкл.","Off"),tr(l,"Редко · 1","Rare · 1"),tr(l,"Обычно · 2","Normal · 2"),tr(l,"Часто · 3","Often · 3")].iter().enumerate(){if chip(ui,p,s,o.frequency==i as u8).clicked(){o.frequency=i as u8;changed=true}}
@@ -274,6 +304,7 @@ impl SettingsWindow {
             |_| {},
             |ui| {
                 let o = &mut self.settings.finder;
+                self.search.anchor(ui, K::Shake);
                 changed |= tg_switch_row(
                     ui,
                     p,
@@ -282,6 +313,7 @@ impl SettingsWindow {
                     &mut o.enabled,
                     false,
                 );
+                self.search.anchor(ui, K::Flash);
                 changed |= tg_switch_row(
                     ui,
                     p,
@@ -290,7 +322,9 @@ impl SettingsWindow {
                     &mut o.reaction,
                     true,
                 );
+                self.search.anchor(ui, K::Speech);
                 changed |= tg_switch_row(ui, p, tr(l, "Реплики", "Comments"), "", &mut o.speech, true);
+                self.search.anchor(ui, K::Sensitivity);
                 controls(ui, |ui| {
                     ui.label(tr(l, "Чувствительность", "Sensitivity"));
                     for (i, label) in [
@@ -309,6 +343,7 @@ impl SettingsWindow {
                 });
                 ui.add_space(8.);
                 let mut seconds = o.seconds as f64;
+                self.search.anchor(ui, K::Duration);
                 if tg_slider_row_f64(
                     ui,
                     p,
@@ -322,6 +357,7 @@ impl SettingsWindow {
                     changed = true
                 }
                 ui.add_space(8.);
+                self.search.anchor(ui, K::Color);
                 controls(ui, |ui| {
                     ui.label(tr(l, "Цвет", "Color"));
                     if chip(ui, p, tr(l, "Цвет скина", "Skin accent"), o.color.is_empty()).clicked()
@@ -351,12 +387,13 @@ impl SettingsWindow {
                         }
                     }
                 });
+                self.search.anchor(ui, K::FinderKey);
                 self.personal_key(ui, p, l, RecordingHotkey::Finder);
             },
         );
         changed
     }
-    fn close_quick(&self) {
+    pub(super) fn close_quick(&self) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::PostMessageW(
                 self.hwnd,
@@ -366,7 +403,7 @@ impl SettingsWindow {
             );
         }
     }
-    pub(super) fn personal_editor(&mut self, ui: &mut egui::Ui, p: Palette, l: Lang, quick: bool) {
+    fn personal_editor(&mut self, ui: &mut egui::Ui, p: Palette, l: Lang) {
         let now = Local::now();
         ui.heading(tr(l, "О чём напомнить?", "Remind me about…"));
         ui.add_space(10.);
@@ -391,32 +428,17 @@ impl SettingsWindow {
             input.scroll_to_me(Some(Align::Center))
         }
         let enter = input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        if quick && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            self.close_quick()
-        }
         ui.add_space(8.);
         controls(ui, |ui| {
-            for min in [5, 15, 30, 60, 120] {
-                let label = if min < 60 {
-                    format!("{min} {}", tr(l, "мин", "min"))
-                } else {
-                    format!("{} {}", min / 60, tr(l, "ч", "h"))
-                };
-                if chip(ui, p, &label, false).clicked() {
-                    if let Some((_, body)) = reminders::parse(&self.personal.input, now) {
-                        self.personal.input = body
-                    }
-                    self.personal.preset = Some(now.timestamp() + 60 * min);
+            for min in DELAYS {
+                if chip(ui, p, &delay_label(min, l), false).clicked() {
+                    self.personal.set_delay(min, now);
                     input.request_focus()
                 }
             }
         });
         ui.add_space(8.);
-        let parsed = if let Some(ts) = self.personal.preset {
-            Some((ts, self.personal.input.trim().to_owned()))
-        } else {
-            reminders::parse(&self.personal.input, now)
-        };
+        let parsed = self.personal.parsed(now);
         if let Some((ts, _)) = &parsed {
             ui.horizontal(|ui| {
                 ui.strong(reminders::display(*ts));
@@ -449,30 +471,12 @@ impl SettingsWindow {
                 let (ts, text) = parsed.unwrap();
                 if reminders::update(|q| q.put(self.personal.editing, text, ts, now.timestamp())) {
                     self.personal = Default::default();
-                    if quick {
-                        self.close_quick()
-                    } else {
-                        self.set_toast(tr(l, "Сохранено", "Saved"))
-                    }
+                    self.set_toast(tr(l, "Сохранено", "Saved"))
                 } else {
                     self.personal.error = true
                 }
             }
-            if quick
-                && tg_capsule_btn(
-                    ui,
-                    p,
-                    tr(l, "Все напоминания", "All reminders"),
-                    BtnKind::Secondary,
-                    true,
-                )
-                .clicked()
-            {
-                self.close_quick();
-                self.bus.send(AppEvent::OpenSettings(Some("reminders".into())));
-            }
-            if !quick
-                && self.personal.editing.is_some()
+            if self.personal.editing.is_some()
                 && chip(ui, p, tr(l, "Отмена", "Cancel"), false).clicked()
             {
                 self.personal = Default::default()
@@ -500,7 +504,11 @@ impl SettingsWindow {
                 tr(l, "Изменить напоминание", "Edit reminder"),
                 "",
                 |_| {},
-                |ui| self.personal_editor(ui, p, l, false),
+                |ui| {
+                    self.personal_editor(ui, p, l);
+                    self.search.anchor(ui, K::ReminderKey);
+                    self.personal_key(ui, p, l, RecordingHotkey::Reminder);
+                },
             );
         } else {
             tg_card(
@@ -526,6 +534,7 @@ impl SettingsWindow {
                         self.bus.send(AppEvent::OpenSettings(Some("quick".into())))
                     }
                     ui.add_space(10.);
+                    self.search.anchor(ui, K::ReminderKey);
                     self.personal_key(ui, p, l, RecordingHotkey::Reminder);
                 },
             );

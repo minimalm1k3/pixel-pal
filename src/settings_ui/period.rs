@@ -19,6 +19,8 @@ pub(super) enum Period {
 #[derive(Default)]
 pub(super) struct Filter {
     pub(super) period: Period,
+    #[cfg(test)]
+    pub(super) custom_button: egui::Pos2,
     offset: u32,
     start: String,
     end: String,
@@ -79,7 +81,12 @@ impl Filter {
                 (Custom, "Период", "Custom"),
                 (All, "Всё время", "All time"),
             ] {
-                if chip(ui, p, tr(l, ru, en), self.period == period).clicked() {
+                let response = chip(ui, p, tr(l, ru, en), self.period == period);
+                #[cfg(test)]
+                if period == Custom {
+                    self.custom_button = response.rect.center();
+                }
+                if response.clicked() {
                     if period == Custom && self.period != Custom {
                         let (a, b) = self.bounds(now).unwrap();
                         self.start = if self.period == All {

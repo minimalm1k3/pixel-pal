@@ -1,6 +1,6 @@
 [package]
 name = "pixel-pal"
-version = "2.2.1"
+version = "2.2.2"
 description = "Personal desktop pixel companion — 100% pure native Rust on Windows"
 authors = ["User"]
 edition = "2021"
@@ -62,6 +62,7 @@ windows = { version = "0.58", features = [
     "Foundation_Numerics",
     "implement",
 ] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp"] }
 
 [profile.release]
 opt-level = 3
