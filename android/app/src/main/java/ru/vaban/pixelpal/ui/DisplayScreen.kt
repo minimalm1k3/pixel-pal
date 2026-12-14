@@ -291,23 +291,29 @@ fun DisplayScreen(
                                 verticalArrangement = Arrangement.spacedBy(8.dp),
                                 horizontalAlignment = Alignment.End,
                             ) {
-                                if (localSettings.showClock || localSettings.showDate) {
-                                    PixelClockBlock(
-                                        palette = palette,
-                                        timeText = timeText,
-                                        dateText = dateText,
-                                        showClock = localSettings.showClock,
-                                        showDate = localSettings.showDate,
-                                        colonVisible = colonVisible,
-                                        pixelSize = 6.dp,
-                                        alignEnd = true,
-                                    )
-                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.Top,
+                                ) {
+                                    if (!isLive) {
+                                        PixelOfflineTag(palette, lang, pcName, onOpenSettings)
+                                    } else {
+                                        PixelStatusTag(palette, lang, state)
+                                    }
 
-                                if (!isLive) {
-                                    PixelOfflineTag(palette, lang, pcName, onOpenSettings)
-                                } else {
-                                    PixelStatusTag(palette, lang, state)
+                                    if (localSettings.showClock || localSettings.showDate) {
+                                        PixelClockBlock(
+                                            palette = palette,
+                                            timeText = timeText,
+                                            dateText = dateText,
+                                            showClock = localSettings.showClock,
+                                            showDate = localSettings.showDate,
+                                            colonVisible = colonVisible,
+                                            pixelSize = 5.dp,
+                                            alignEnd = true,
+                                        )
+                                    }
                                 }
 
                                 if (showHudWidget) {
@@ -358,7 +364,7 @@ fun DisplayScreen(
                                 away = state.awayActive,
                                 sysMon = state.sysMonitorEnabled,
                                 notifCount = state.notifCount,
-                                gridMode = true,
+                                compact = true,
                                 onHub = onOpenHub,
                                 onDnd = onToggleDnd,
                                 onAway = onToggleAway,
@@ -505,7 +511,7 @@ fun DisplayScreen(
                                 away = state.awayActive,
                                 sysMon = state.sysMonitorEnabled,
                                 notifCount = state.notifCount,
-                                gridMode = false,
+                                compact = false,
                                 onHub = onOpenHub,
                                 onDnd = onToggleDnd,
                                 onAway = onToggleAway,
@@ -1366,7 +1372,7 @@ private fun PixelQuickDock(
     away: Boolean,
     sysMon: Boolean,
     notifCount: Int,
-    gridMode: Boolean,
+    compact: Boolean,
     onHub: () -> Unit,
     onDnd: () -> Unit,
     onAway: () -> Unit,
@@ -1375,6 +1381,8 @@ private fun PixelQuickDock(
     onSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val btnHeight = if (compact) 42.dp else 48.dp
+    val iconSz = if (compact) 22.dp else 24.dp
     PixelCard(
         backgroundColor = palette.surface,
         borderColor = palette.border.copy(alpha = 0.8f),
@@ -1389,96 +1397,16 @@ private fun PixelQuickDock(
                 tint = palette.border,
                 backgroundColor = palette.surfaceElevated,
                 borderColor = palette.border.copy(alpha = 0.65f),
-                boxSize = 48.dp,
-                iconSize = 25.dp,
+                boxSize = btnHeight,
+                iconSize = iconSz,
                 fillWidth = true,
                 onClick = onSettings,
                 modifier = Modifier.fillMaxWidth(),
             )
-        } else if (gridMode) {
-            // 3x2 desk Stream-Deck style large pixel keypad in Landscape (zero clipping, huge tap targets!)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    PixelIconButton(
-                        icon = Icons.Rounded.Inbox,
-                        tint = if (notifCount > 0) Color(0xFF070B13) else palette.textSecondary,
-                        backgroundColor = if (notifCount > 0) palette.border else palette.surfaceElevated,
-                        borderColor = if (notifCount > 0) palette.border else palette.border.copy(alpha = 0.45f),
-                        boxSize = 46.dp,
-                        iconSize = 24.dp,
-                        fillWidth = true,
-                        onClick = onHub,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PixelIconButton(
-                        icon = Icons.Rounded.DoNotDisturbOn,
-                        tint = if (dnd) Color.White else palette.textSecondary,
-                        backgroundColor = if (dnd) palette.crit else palette.surfaceElevated,
-                        borderColor = if (dnd) palette.crit else palette.border.copy(alpha = 0.45f),
-                        boxSize = 46.dp,
-                        iconSize = 24.dp,
-                        fillWidth = true,
-                        onClick = onDnd,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PixelIconButton(
-                        icon = Icons.Rounded.Coffee,
-                        tint = if (away) Color(0xFF070B13) else palette.textSecondary,
-                        backgroundColor = if (away) palette.warn else palette.surfaceElevated,
-                        borderColor = if (away) palette.warn else palette.border.copy(alpha = 0.45f),
-                        boxSize = 46.dp,
-                        iconSize = 24.dp,
-                        fillWidth = true,
-                        onClick = onAway,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    modifier = Modifier.fillMaxWidth(),
-                ) {
-                    PixelIconButton(
-                        icon = Icons.Rounded.RestartAlt,
-                        tint = palette.textSecondary,
-                        backgroundColor = palette.surfaceElevated,
-                        borderColor = palette.border.copy(alpha = 0.45f),
-                        boxSize = 46.dp,
-                        iconSize = 24.dp,
-                        fillWidth = true,
-                        onClick = onResetBreak,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PixelIconButton(
-                        icon = Icons.Rounded.MonitorHeart,
-                        tint = if (sysMon) Color(0xFF070B13) else palette.textSecondary,
-                        backgroundColor = if (sysMon) palette.good else palette.surfaceElevated,
-                        borderColor = if (sysMon) palette.good else palette.border.copy(alpha = 0.45f),
-                        boxSize = 46.dp,
-                        iconSize = 24.dp,
-                        fillWidth = true,
-                        onClick = onSysMon,
-                        modifier = Modifier.weight(1f),
-                    )
-                    PixelIconButton(
-                        icon = Icons.Rounded.Tune,
-                        tint = palette.border,
-                        backgroundColor = palette.surfaceElevated,
-                        borderColor = palette.border.copy(alpha = 0.65f),
-                        boxSize = 46.dp,
-                        iconSize = 24.dp,
-                        fillWidth = true,
-                        onClick = onSettings,
-                        modifier = Modifier.weight(1f),
-                    )
-                }
-            }
         } else {
-            // Full-width 6-button 48dp tall bar in Portrait
+            // Single-row 6-button bar in both Landscape and Portrait to leave room for PC Monitor
             Row(
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 5.dp else 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier.fillMaxWidth(),
             ) {
@@ -1487,8 +1415,8 @@ private fun PixelQuickDock(
                     tint = if (notifCount > 0) Color(0xFF070B13) else palette.textSecondary,
                     backgroundColor = if (notifCount > 0) palette.border else palette.surfaceElevated,
                     borderColor = if (notifCount > 0) palette.border else palette.border.copy(alpha = 0.45f),
-                    boxSize = 48.dp,
-                    iconSize = 24.dp,
+                    boxSize = btnHeight,
+                    iconSize = iconSz,
                     fillWidth = true,
                     onClick = onHub,
                     modifier = Modifier.weight(1f),
@@ -1498,8 +1426,8 @@ private fun PixelQuickDock(
                     tint = if (dnd) Color.White else palette.textSecondary,
                     backgroundColor = if (dnd) palette.crit else palette.surfaceElevated,
                     borderColor = if (dnd) palette.crit else palette.border.copy(alpha = 0.45f),
-                    boxSize = 48.dp,
-                    iconSize = 24.dp,
+                    boxSize = btnHeight,
+                    iconSize = iconSz,
                     fillWidth = true,
                     onClick = onDnd,
                     modifier = Modifier.weight(1f),
@@ -1509,8 +1437,8 @@ private fun PixelQuickDock(
                     tint = if (away) Color(0xFF070B13) else palette.textSecondary,
                     backgroundColor = if (away) palette.warn else palette.surfaceElevated,
                     borderColor = if (away) palette.warn else palette.border.copy(alpha = 0.45f),
-                    boxSize = 48.dp,
-                    iconSize = 24.dp,
+                    boxSize = btnHeight,
+                    iconSize = iconSz,
                     fillWidth = true,
                     onClick = onAway,
                     modifier = Modifier.weight(1f),
@@ -1520,8 +1448,8 @@ private fun PixelQuickDock(
                     tint = palette.textSecondary,
                     backgroundColor = palette.surfaceElevated,
                     borderColor = palette.border.copy(alpha = 0.45f),
-                    boxSize = 48.dp,
-                    iconSize = 24.dp,
+                    boxSize = btnHeight,
+                    iconSize = iconSz,
                     fillWidth = true,
                     onClick = onResetBreak,
                     modifier = Modifier.weight(1f),
@@ -1531,8 +1459,8 @@ private fun PixelQuickDock(
                     tint = if (sysMon) Color(0xFF070B13) else palette.textSecondary,
                     backgroundColor = if (sysMon) palette.good else palette.surfaceElevated,
                     borderColor = if (sysMon) palette.good else palette.border.copy(alpha = 0.45f),
-                    boxSize = 48.dp,
-                    iconSize = 24.dp,
+                    boxSize = btnHeight,
+                    iconSize = iconSz,
                     fillWidth = true,
                     onClick = onSysMon,
                     modifier = Modifier.weight(1f),
@@ -1542,8 +1470,8 @@ private fun PixelQuickDock(
                     tint = palette.border,
                     backgroundColor = palette.surfaceElevated,
                     borderColor = palette.border.copy(alpha = 0.65f),
-                    boxSize = 48.dp,
-                    iconSize = 24.dp,
+                    boxSize = btnHeight,
+                    iconSize = iconSz,
                     fillWidth = true,
                     onClick = onSettings,
                     modifier = Modifier.weight(1f),
