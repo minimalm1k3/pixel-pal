@@ -12,6 +12,7 @@ macro_rules! catalog {
                     Self::Dock => return super::mac_text(lang, "dock"),
                     Self::Startup => return super::mac_text(lang, "login"),
                     Self::Notify => return super::mac_text(lang, "react"),
+                    Self::Trash => return tr(lang, "Корзина", "Trash"),
                     _ => {}
                 }
                 match self { $(Self::$key => tr(lang, $ru, $en),)* }
@@ -48,7 +49,7 @@ catalog! {
     Size => ("Размер питомца", "Companion size", "масштаб scale"),
     Opacity => ("Непрозрачность", "Opacity", "прозрачность transparency"),
     Eyes => ("Следить глазами за курсором", "Eye tracking", "зрачками мышь cursor mouse"),
-    Dock => ("Панель задач", "Taskbar", "стоять закрепить"),
+    Dock => ("Панель задач", "Taskbar", "стоять закрепить dock док"),
     Hide => ("Автоскрытие", "Auto-hide", "игры видео полноэкранный fullscreen"),
     Center => ("Вернуть в центр экрана", "Reset position", "положение"),
     Memory => ("Память", "Memory", "личная наблюдения даты забыть удалить"),
@@ -105,7 +106,7 @@ catalog! {
     Sound => ("Звуковые сигналы", "Sound effects", "звук клики уведомления audio"),
     Theme => ("Тема", "Theme", "темная светлая dark light"),
     Language => ("Язык", "Language", "русский английский english russian"),
-    Notifications => ("Уведомления", "Notifications", "windows"),
+    Notifications => ("Уведомления", "Notifications", "windows macos"),
     Notify => ("Реакция на уведомления", "Windows notifications", ""),
     Banner => ("Замена баннеров", "Replace banners", "тосты toast"),
     Bubble => ("Длительность облачка", "Bubble duration", ""),

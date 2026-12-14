@@ -2,7 +2,21 @@ extern "C" {
     fn pal_panel_open(id: i32, x: i32, y: i32, w: i32, h: i32, en: bool);
     fn pal_panel_close(id: i32);
     fn pal_panel_frame(id: i32, pixels: *const u8, w: usize, h: usize);
+    fn pal_panel_style(id: i32, dark: bool, en: bool);
     fn pal_mods() -> u32;
+}
+fn apply_mac_panel_cursor(icon: egui::CursorIcon) {
+    let kind = match icon {
+        egui::CursorIcon::PointingHand => 1,
+        egui::CursorIcon::Text => 2,
+        egui::CursorIcon::ResizeVertical | egui::CursorIcon::ResizeNorth | egui::CursorIcon::ResizeSouth => 3,
+        egui::CursorIcon::ResizeHorizontal | egui::CursorIcon::ResizeEast | egui::CursorIcon::ResizeWest => 4,
+        egui::CursorIcon::Crosshair => 5,
+        egui::CursorIcon::Grab => 6,
+        egui::CursorIcon::Grabbing => 7,
+        _ => 0,
+    };
+    crate::macos::set_cursor(kind);
 }
 fn current_modifiers() -> Modifiers {
     let v = if cfg!(test) { 0 } else { unsafe { pal_mods() } };
@@ -77,7 +91,10 @@ extern "C" fn rust_panel(id: i32, kind: i32, x: f32, y: f32, key: u32, p: *const
                 win.render_frame();
                 unsafe { pal_panel_frame(id, win.fb.as_ptr().cast(), w, h) }
             }
-            1 => win.pending_events.push(Event::PointerMoved(pos)),
+            1 => {
+                win.pending_events.push(Event::PointerMoved(pos));
+                apply_mac_panel_cursor(win.cursor_icon);
+            }
             2 | 3 => {
                 win.pending_events.push(Event::PointerMoved(pos));
                 win.pending_events.push(Event::PointerButton {
@@ -86,6 +103,19 @@ extern "C" fn rust_panel(id: i32, kind: i32, x: f32, y: f32, key: u32, p: *const
                     pressed: kind == 2,
                     modifiers,
                 });
+                apply_mac_panel_cursor(win.cursor_icon);
+            }
+            7 => {
+                win.pending_events.push(Event::PointerMoved(pos));
+                win.pending_events.push(Event::PointerButton {
+                    pos,
+                    button: PointerButton::Secondary,
+                    pressed: key != 0,
+                    modifiers,
+                });
+            }
+            8 => {
+                win.pending_events.push(Event::PointerGone);
             }
             4 => win.pending_events.push(Event::MouseWheel {
                 phase: egui::TouchPhase::Move,

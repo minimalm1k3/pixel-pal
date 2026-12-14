@@ -72,11 +72,12 @@ impl DropMenu {
             Action::Cancel => {}
             Action::Trash => bus.send(AppEvent::ConfirmTrash(paths)),
             Action::Copy => {
+                let sep = if cfg!(windows) { "\r\n" } else { "\n" };
                 let text = paths
                     .iter()
                     .map(|p| p.to_string_lossy())
                     .collect::<Vec<_>>()
-                    .join("\r\n");
+                    .join(sep);
                 let ok = crate::watcher::set_clipboard_text(&text).is_ok();
                 bus.send(AppEvent::FileFeedback(labels::copied(lang, ok).into(), ok));
             }

@@ -316,7 +316,10 @@ pub const POKE_SPAM_RU: &[&str] = &[
     "Всё, я в домике. Нажимай сколько хочешь.",
     "Прекрати! У меня сейчас пиксели осыпятся!",
     "Эй, кликер-чемпион, пощади!",
+    #[cfg(not(target_os = "macos"))]
     "Ещё один клик — и я спрячусь за панель задач!",
+    #[cfg(target_os = "macos")]
+    "Ещё один клик — и я спрячусь за Dock!",
 ];
 pub const POKE_SPAM_EN: &[&str] = &[
     "OKAY STOP! I'm about to bite your cursor!",
@@ -324,7 +327,10 @@ pub const POKE_SPAM_EN: &[&str] = &[
     "That's it, I'm ignoring you now.",
     "Stop! You're gonna shake my pixels loose!",
     "Easy there, clicker champion!",
+    #[cfg(not(target_os = "macos"))]
     "One more click and I'm hiding behind the taskbar!",
+    #[cfg(target_os = "macos")]
+    "One more click and I'm hiding behind the Dock!",
 ];
 
 pub const POKE_WARN_RU: &[&str] = &[
@@ -670,7 +676,10 @@ pub const EASTER_EGGS_RU: &[&str] = &[
     "Интересно, сколько километров твоя мышка набегала за сегодня?",
 ];
 pub const EASTER_EGGS_EN: &[&str] = &[
+    #[cfg(not(target_os = "macos"))]
     "Ever wonder where deleted files go after Recycle Bin? Straight to Pixel Valhalla.",
+    #[cfg(target_os = "macos")]
+    "Ever wonder where deleted files go after Trash? Straight to Pixel Valhalla.",
     "Sitting on your desktop, feeling like the unofficial CEO of this PC.",
     "90% of bugs get scared when stared at intently. I'm staring right now.",
     "Pro tip: take a sip of water and close those 14 tabs you're 'definitely reading later'.",
@@ -779,25 +788,6 @@ pub const PERSONAL:[(&str,&str);100]=[
 ("К {} мне стоит размять пальцы.","I should warm up my fingers by {}."),
 ("Знаю, когда готовить кофе для работы. К {}!","I know when to make coffee for work. By {}!"),
 ];
-
-#[cfg(target_os = "macos")]
-pub fn mac_menu(lang: Lang) -> [(i32, &'static str); 13] {
-    [
-        (0, ""),
-        (1, tr(lang,"Показать / скрыть питомца","Show / hide pet")),
-        (2, tr(lang,"Настройки…","Settings…")),
-        (12, tr(lang,"Напомнить…","Add reminder…")),
-        (5, tr(lang,"Снимок области","Capture region")),
-        (3, tr(lang,"Системный монитор","System monitor")),
-        (4, tr(lang,"Не беспокоить","Do not disturb")),
-        (10, tr(lang,"Начать / завершить перерыв","Start / end break")),
-        (6, tr(lang,"Тест перерыва","Test break")),
-        (7, tr(lang,"Сбросить таймер","Reset timer")),
-        (8, tr(lang,"Вернуть питомца","Reset position")),
-        (11, tr(lang,"Внешний экран…","External display…")),
-        (9, tr(lang,"Выйти","Quit")),
-    ]
-}
 
 pub fn mac_text(lang: Lang, key: &str) -> &'static str {
     match key {

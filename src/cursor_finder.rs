@@ -198,7 +198,11 @@ impl Finder {
             }
         }
         if let Some((h, s)) = &mut self.overlay {
-            if s.resize_if_needed(ctx, 2 * c, 2 * c).is_err() {
+            #[cfg(target_os = "macos")]
+            let ok = s.resize_scaled(ctx, 2 * c, 2 * c, crate::macos::scale_at(p.0, p.1)).is_ok();
+            #[cfg(windows)]
+            let ok = s.resize_if_needed(ctx, 2 * c, 2 * c).is_ok();
+            if !ok {
                 self.hide();
                 return false;
             }

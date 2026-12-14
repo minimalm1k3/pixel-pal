@@ -7,11 +7,19 @@ pub fn hint(l: Lang) -> &'static str {
     tr(l,"Перетащи файлы на питомца, чтобы скопировать пути, сжать изображения, изменить размер или сохранить в WebP. Копии появятся рядом с оригиналами.","Drop files to copy paths, compress images, resize or convert to WebP. Copies are saved next to the originals.")
 }
 pub fn trash_hint(l: Lang) -> &'static str {
-    tr(
-        l,
-        "Отправлять файлы в Корзину после подтверждения. Отдельный JSON открывает примерку скина.",
-        "Move files to the Recycle Bin after confirmation. A single JSON opens the skin preview.",
-    )
+    if cfg!(target_os = "macos") {
+        tr(
+            l,
+            "Отправлять файлы в Корзину после подтверждения. Отдельный JSON открывает примерку скина.",
+            "Move files to the Trash after confirmation. A single JSON opens the skin preview.",
+        )
+    } else {
+        tr(
+            l,
+            "Отправлять файлы в Корзину после подтверждения. Отдельный JSON открывает примерку скина.",
+            "Move files to the Recycle Bin after confirmation. A single JSON opens the skin preview.",
+        )
+    }
 }
 pub fn copy(l: Lang, n: usize) -> &'static str {
     if n == 1 {
@@ -50,7 +58,11 @@ pub fn count(l: Lang, n: usize) -> String {
     }
 }
 pub fn trash(l: Lang) -> &'static str {
-    tr(l, "В Корзину…", "Recycle…")
+    if cfg!(target_os = "macos") {
+        tr(l, "В Корзину…", "Move to Trash…")
+    } else {
+        tr(l, "В Корзину…", "Recycle…")
+    }
 }
 pub fn cancel(l: Lang) -> &'static str {
     tr(l, "Отмена", "Cancel")

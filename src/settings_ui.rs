@@ -770,9 +770,21 @@ pub fn open_or_focus(
     }
 }
 
+fn read_first_font(paths: &[&str]) -> Option<Vec<u8>> {
+    paths.iter().find_map(|p| std::fs::read(p).ok())
+}
+
 fn install_fonts(ctx: &Context) {
     let mut fonts = FontDefinitions::default();
-    if let Ok(bytes) = std::fs::read(if cfg!(windows) { r"C:\Windows\Fonts\segoeui.ttf" } else { "/System/Library/Fonts/Supplemental/Arial.ttf" }) {
+    let ui_paths: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\Fonts\segoeui.ttf"]
+    } else {
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+    };
+    if let Some(bytes) = read_first_font(ui_paths) {
         fonts
             .font_data
             .insert("segoeui".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -782,7 +794,16 @@ fn install_fonts(ctx: &Context) {
             .or_default()
             .insert(0, "segoeui".to_owned());
     }
-    if let Ok(bytes) = std::fs::read(if cfg!(windows) { r"C:\Windows\Fonts\seguisym.ttf" } else { "/System/Library/Fonts/Supplemental/Arial Unicode.ttf" }) {
+    let sym_paths: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\Fonts\seguisym.ttf"]
+    } else {
+        &[
+            "/System/Library/Fonts/Apple Symbols.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+            "/Library/Fonts/Arial Unicode.ttf",
+        ]
+    };
+    if let Some(bytes) = read_first_font(sym_paths) {
         fonts
             .font_data
             .insert("seguisym".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -797,7 +818,15 @@ fn install_fonts(ctx: &Context) {
             .or_default()
             .push("seguisym".to_owned());
     }
-    if let Ok(bytes) = std::fs::read(if cfg!(windows) { r"C:\Windows\Fonts\consola.ttf" } else { "/System/Library/Fonts/Supplemental/Courier New.ttf" }) {
+    let mono_paths: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\Fonts\consola.ttf"]
+    } else {
+        &[
+            "/System/Library/Fonts/SFNSMono.ttf",
+            "/System/Library/Fonts/Supplemental/Courier New.ttf",
+        ]
+    };
+    if let Some(bytes) = read_first_font(mono_paths) {
         fonts
             .font_data
             .insert("consola".to_owned(), Arc::new(FontData::from_owned(bytes)));
@@ -808,7 +837,15 @@ fn install_fonts(ctx: &Context) {
             .insert(0, "consola".to_owned());
     }
     let mut families = fonts.families[&FontFamily::Monospace].clone();
-    if let Ok(bytes) = std::fs::read(r"C:\Windows\Fonts\consolab.ttf") {
+    let hub_paths: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\Fonts\consolab.ttf"]
+    } else {
+        &[
+            "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+            "/System/Library/Fonts/SFNSMono.ttf",
+        ]
+    };
+    if let Some(bytes) = read_first_font(hub_paths) {
         fonts.font_data.insert("hub".into(), Arc::new(FontData::from_owned(bytes)));
         families.insert(0, "hub".into());
     }
@@ -1796,6 +1833,11 @@ impl SettingsWindow {
         }
         self.bus
             .send(AppEvent::SettingsUpdated(self.settings.clone()));
+        #[cfg(target_os = "macos")]
+        if !cfg!(test) {
+            let dark = self.tab == SettingsTab::Quick || self.is_dark();
+            unsafe { pal_panel_style(self.hwnd, dark, self.settings.is_en()) }
+        }
     }
 
     fn ensure_skin_thumb(&mut self, rec: &SkinRecord) -> TextureHandle {
@@ -1972,6 +2014,10 @@ impl SettingsWindow {
         if self.last_dark_titlebar != Some(dark) {
             #[cfg(windows)]
             apply_dwm_dark_titlebar(self.hwnd, dark);
+            #[cfg(target_os = "macos")]
+            if !cfg!(test) {
+                unsafe { pal_panel_style(self.hwnd, dark, self.settings.is_en()) }
+            }
             self.last_dark_titlebar = Some(dark);
         }
         let pal = Palette::for_mode(dark);
@@ -4637,7 +4683,11 @@ impl SettingsWindow {
                 self.search.anchor(ui, K::Trash);
                 changed |= tg_switch_row(
                     ui, pal,
-                    i18n::tr(lang, "Корзина по перетаскиванию (Drop Zone)", "Drop Zone (Recycle Bin & Skins)"),
+                    if cfg!(target_os = "macos") {
+                        i18n::tr(lang, "Корзина по перетаскиванию (Drop Zone)", "Drop Zone (Trash & Skins)")
+                    } else {
+                        i18n::tr(lang, "Корзина по перетаскиванию (Drop Zone)", "Drop Zone (Recycle Bin & Skins)")
+                    },
                     i18n::files::trash_hint(lang),
                     &mut self.settings.drop_to_trash, true,
                 );
@@ -5202,11 +5252,19 @@ impl SettingsWindow {
             let has_mod = mods.ctrl || mods.alt || mods.shift || win_key;
             let standalone_ok = matches!(vk, 0x2C | 0x13 | 0x91 | 0x2D | 0x70..=0x87);
             if !has_mod && !standalone_ok {
-                self.set_toast(i18n::tr(
-                    lang,
-                    "Добавь Ctrl, Alt или Shift (либо нажми F1–F12 / PrtSc)",
-                    "Hold Ctrl, Alt, or Shift (or press F1–F12 / PrtSc)",
-                ));
+                self.set_toast(if cfg!(target_os = "macos") {
+                    i18n::tr(
+                        lang,
+                        "Добавь Cmd, Ctrl, Option или Shift (либо нажми F1–F12)",
+                        "Hold Cmd, Ctrl, Option, or Shift (or press F1–F12)",
+                    )
+                } else {
+                    i18n::tr(
+                        lang,
+                        "Добавь Ctrl, Alt или Shift (либо нажми F1–F12 / PrtSc)",
+                        "Hold Ctrl, Alt, or Shift (or press F1–F12 / PrtSc)",
+                    )
+                });
                 return true;
             }
             let mut parts: Vec<String> = Vec::new();

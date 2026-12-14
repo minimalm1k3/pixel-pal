@@ -266,8 +266,13 @@ impl SettingsWindow {
             );
         }
         if recording {
-            ui.label(tr(l,"Нажми сочетание. Esc отменяет запись. Если Windows перехватывает клавиши, выбери вариант ниже.",
-                "Press a shortcut. Esc cancels. If Windows intercepts the keys, choose an option below."));
+            ui.label(if cfg!(target_os = "macos") {
+                tr(l, "Нажми сочетание. Esc отменяет запись. Если macOS перехватывает клавиши, выбери вариант ниже.",
+                    "Press a shortcut. Esc cancels. If macOS intercepts the keys, choose an option below.")
+            } else {
+                tr(l, "Нажми сочетание. Esc отменяет запись. Если Windows перехватывает клавиши, выбери вариант ниже.",
+                    "Press a shortcut. Esc cancels. If Windows intercepts the keys, choose an option below.")
+            });
         }
         if recording || unavailable {
             controls(ui, |ui| {

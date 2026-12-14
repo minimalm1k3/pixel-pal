@@ -5,6 +5,7 @@ include!("../pixel_widgets.rs");
 type Canvas = *mut c_void;
 extern "C" {
     fn pal_canvas(w: i32, h: i32) -> Canvas;
+    fn pal_canvas_scaled(w: i32, h: i32, scale: i32) -> Canvas;
     fn pal_free(canvas: Canvas);
     fn pal_bytes(canvas: Canvas) -> *const u8;
     fn pal_shape(
@@ -42,7 +43,16 @@ extern "C" {
         color: u32,
         size: *mut f32,
     );
-    fn pal_present(canvas: Canvas, id: i32, x: i32, y: i32, alpha: f32, interactive: bool);
+    fn pal_present(
+        canvas: Canvas,
+        id: i32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        alpha: f32,
+        interactive: bool,
+    );
 }
 impl ColorF {
     fn packed(self) -> u32 {
@@ -106,6 +116,7 @@ pub struct LayeredSurface {
     canvas: Canvas,
     pub width: i32,
     pub height: i32,
+    scale: i32,
 }
 impl Drop for LayeredSurface {
     fn drop(&mut self) {
@@ -113,11 +124,21 @@ impl Drop for LayeredSurface {
     }
 }
 impl LayeredSurface {
-    pub fn new(_: &D2dContext, width: i32, height: i32) -> Result<Self, String> {
+    pub fn new(ctx: &D2dContext, width: i32, height: i32) -> Result<Self, String> {
+        Self::new_scaled(ctx, width, height, 1)
+    }
+    pub fn new_scaled(_: &D2dContext, width: i32, height: i32, scale: i32) -> Result<Self, String> {
         if width <= 0 || height <= 0 {
             return Err("Invalid surface size".into());
         }
-        let canvas = unsafe { pal_canvas(width, height) };
+        let scale = scale.clamp(1, 2);
+        let canvas = unsafe {
+            if scale == 1 {
+                pal_canvas(width, height)
+            } else {
+                pal_canvas_scaled(width, height, scale)
+            }
+        };
         if canvas.is_null() {
             return Err("Bitmap allocation failed".into());
         }
@@ -125,28 +146,61 @@ impl LayeredSurface {
             canvas,
             width,
             height,
+            scale,
         })
     }
     pub fn resize_if_needed(&mut self, ctx: &D2dContext, w: i32, h: i32) -> Result<(), String> {
-        if (w, h) != (self.width, self.height) {
-            *self = Self::new(ctx, w, h)?
+        self.resize_scaled(ctx, w, h, self.scale)
+    }
+    pub fn resize_scaled(
+        &mut self,
+        ctx: &D2dContext,
+        w: i32,
+        h: i32,
+        scale: i32,
+    ) -> Result<(), String> {
+        let scale = scale.clamp(1, 2);
+        if (w, h, scale) != (self.width, self.height, self.scale) {
+            *self = Self::new_scaled(ctx, w, h, scale)?
         }
         Ok(())
+    }
+    pub fn sync_scale(&mut self, ctx: &D2dContext, scale: i32) -> bool {
+        let scale = scale.clamp(1, 2);
+        if self.scale == scale {
+            return false;
+        }
+        if let Ok(next) = Self::new_scaled(ctx, self.width, self.height, scale) {
+            *self = next;
+            return true;
+        }
+        false
     }
     pub fn copy_bgra_bytes(&self) -> Vec<u8> {
         unsafe {
             std::slice::from_raw_parts(
                 pal_bytes(self.canvas),
-                self.width as usize * self.height as usize * 4,
+                (self.width * self.scale) as usize * (self.height * self.scale) as usize * 4,
             )
             .to_vec()
         }
     }
     pub fn present(&self, id: i32, x: i32, y: i32, alpha: f32, interactive: bool) {
-        unsafe { pal_present(self.canvas, id, x, y, alpha, interactive) }
+        unsafe {
+            pal_present(
+                self.canvas,
+                id,
+                x,
+                y,
+                self.width,
+                self.height,
+                alpha,
+                interactive,
+            )
+        }
     }
     pub fn hide(id: i32) {
-        unsafe { pal_present(std::ptr::null_mut(), id, 0, 0, 0., false) }
+        unsafe { pal_present(std::ptr::null_mut(), id, 0, 0, 0, 0, 0., false) }
     }
     pub fn begin_draw(&self) {
         unsafe {

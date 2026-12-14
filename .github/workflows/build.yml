@@ -56,10 +56,56 @@ jobs:
             target/release/Pixel-Pal_${{ steps.version.outputs.version }}_x64-setup.exe
           if-no-files-found: error
 
+  macos:
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check version tag
+        run: |
+          version=$(awk -F '"' '/^version = /{print $2;exit}' Cargo.toml)
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ] && [ "${GITHUB_REF_NAME:-}" != "v$version" ]; then
+            echo "Tag ${GITHUB_REF_NAME:-} does not match Cargo.toml version $version" >&2
+            exit 1
+          fi
+
+      - name: Check Objective-C syntax
+        run: clang -fobjc-arc -fsyntax-only src/macos/native.m
+
+      - name: Add Apple targets
+        run: rustup target add aarch64-apple-darwin x86_64-apple-darwin
+
+      - name: Test
+        run: cargo test --locked
+
+      - name: Build universal binary
+        run: |
+          cargo build --locked --release --target aarch64-apple-darwin
+          cargo build --locked --release --target x86_64-apple-darwin
+
+      - name: Package and verify DMG
+        run: PREBUILT=true bash installer/macos.sh
+
+      - name: Verify packaged update and rollback
+        run: |
+          export PIXEL_PAL_TEST_DIGEST="sha256:$(shasum -a 256 target/Pixel-Pal.dmg | cut -d ' ' -f1)"
+          cargo test --locked updater::mac::packaged_update -- --ignored --exact
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pixel-pal-macos
+          path: target/Pixel-Pal.dmg
+          if-no-files-found: error
+
   # Tags get a draft release. Add the notes and the Android APK, then publish it by hand.
   draft-release:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: windows
+    needs: [windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -67,6 +113,11 @@ jobs:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: pixel-pal-windows
+          path: dist
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pixel-pal-macos
           path: dist
 
       - name: Create draft release

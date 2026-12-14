@@ -1,8 +1,7 @@
 name: macOS
 on:
   push:
-    branches: [codex/macos, main]
-  pull_request:
+    branches: [codex/macos]
   workflow_dispatch:
 permissions:
   contents: read

@@ -1,14 +1,108 @@
-fn get_foreground_app() -> (String, String) {
-    let app = crate::macos::string(0).to_lowercase();
+fn normalize_mac_app(localized: &str, bundle: &str) -> String {
+    let app = localized.trim().to_lowercase();
+    let id = bundle.trim().to_lowercase();
+    let by_bundle = match id.as_str() {
+        "com.apple.music" => Some("applemusic"),
+        "com.apple.safari" => Some("safari"),
+        "com.apple.dt.xcode" => Some("xcode"),
+        "com.apple.terminal" => Some("terminal"),
+        "com.googlecode.iterm2" => Some("iterm2"),
+        "com.apple.mobilesms" => Some("messages"),
+        "com.apple.facetime" => Some("facetime"),
+        "com.apple.preview" => Some("preview"),
+        "com.apple.ibooksx" => Some("books"),
+        "com.apple.iwork.pages" => Some("pages"),
+        "com.apple.iwork.numbers" => Some("numbers"),
+        "com.apple.iwork.keynote" => Some("keynote"),
+        "com.apple.notes" => Some("notes"),
+        "com.apple.quicktimeplayerx" => Some("quicktime"),
+        "com.apple.tv" => Some("movies"),
+        "com.microsoft.vscode" | "com.microsoft.vscodeinsiders" => Some("code"),
+        "com.microsoft.edgemac" => Some("msedge"),
+        "com.microsoft.word" => Some("winword"),
+        "com.microsoft.excel" => Some("excel"),
+        "com.microsoft.powerpoint" => Some("powerpnt"),
+        "com.brave.browser" => Some("brave"),
+        "com.operasoftware.operagx" => Some("opera_gx"),
+        "ru.yandex.desktop.yandexbrowser" => Some("browser"),
+        "ru.yandex.desktop.music" => Some("yandexmusic"),
+        "com.colliderli.iina" => Some("iina"),
+        "dev.warp.warp-stable" => Some("warp"),
+        "com.mitchellh.ghostty" => Some("ghostty"),
+        "net.kovidgoyal.kitty" => Some("kitty"),
+        "com.sublimetext.4" | "com.sublimetext.3" => Some("sublime_text"),
+        "com.google.android.studio" => Some("android studio"),
+        _ => None,
+    };
+    if let Some(name) = by_bundle {
+        return name.to_string();
+    }
+    if id.starts_with("com.jetbrains.intellij") {
+        return "idea64".into();
+    }
+    if id.starts_with("com.jetbrains.pycharm") {
+        return "pycharm64".into();
+    }
+    if id.starts_with("com.jetbrains.webstorm") {
+        return "webstorm64".into();
+    }
+    if id.starts_with("com.jetbrains.clion") {
+        return "clion64".into();
+    }
+    if id.starts_with("com.jetbrains.goland") {
+        return "goland64".into();
+    }
+    if id.starts_with("com.jetbrains.rustrover") {
+        return "rustrover64".into();
+    }
+    if id.starts_with("com.jetbrains.datagrip") {
+        return "datagrip64".into();
+    }
+    if id.starts_with("com.jetbrains.phpstorm") {
+        return "phpstorm64".into();
+    }
+    if id.starts_with("com.jetbrains.rider") {
+        return "rider".into();
+    }
     let normalized = match app.as_str() {
         "music" | "музыка" => "applemusic",
-        "visual studio code" => "code",
-        "safari" => "safari",
-        "xcode" => "xcode",
+        "яндекс музыка" | "yandex music" => "yandexmusic",
+        "youtube music" => "youtube-music",
+        "visual studio code" | "code - insiders" => "code",
+        "microsoft edge" => "msedge",
+        "brave browser" => "brave",
+        "opera gx" => "opera_gx",
+        "zen browser" => "zen",
+        "yandex" | "яндекс" | "яндекс браузер" => "browser",
+        "терминал" => "terminal",
+        "iterm" | "iterm2" => "iterm2",
+        "sublime text" => "sublime_text",
+        "intellij idea" => "idea64",
+        "pycharm" => "pycharm64",
+        "webstorm" => "webstorm64",
+        "clion" => "clion64",
+        "goland" => "goland64",
+        "rustrover" => "rustrover64",
+        "datagrip" => "datagrip64",
+        "phpstorm" => "phpstorm64",
+        "microsoft word" => "winword",
+        "microsoft powerpoint" => "powerpnt",
+        "просмотр" => "preview",
+        "книги" => "books",
+        "заметки" => "notes",
+        "сообщения" => "messages",
+        "quicktime player" => "quicktime",
+        "tv" => "movies",
         _ => &app,
     };
+    normalized.to_string()
+}
+
+fn get_foreground_app() -> (String, String) {
+    let app = crate::macos::string(0);
+    let bundle = crate::macos::string(8);
     (
-        normalized.to_string(),
+        normalize_mac_app(&app, &bundle),
         crate::macos::string(4).to_lowercase(),
     )
 }
@@ -200,4 +294,20 @@ fn mac_media_sessions() {
         Player::Vlc.command(MediaAction::Pause),
         "if playing then play"
     );
+}
+
+#[test]
+fn mac_app_classification() {
+    assert!(is_browser_app(&normalize_mac_app("Microsoft Edge", "com.microsoft.edgemac")));
+    assert!(is_browser_app(&normalize_mac_app("Brave Browser", "")));
+    assert!(is_browser_app(&normalize_mac_app("Яндекс", "ru.yandex.desktop.yandexbrowser")));
+    assert!(is_coding_app(&normalize_mac_app("Терминал", "com.apple.Terminal")));
+    assert!(is_coding_app(&normalize_mac_app("IntelliJ IDEA", "com.jetbrains.intellij")));
+    assert!(is_coding_app(&normalize_mac_app("RustRover", "")));
+    assert!(is_coding_app(&normalize_mac_app("Warp", "dev.warp.Warp-Stable")));
+    assert!(is_reading_app(&normalize_mac_app("Просмотр", "com.apple.Preview"), "", false));
+    assert!(is_reading_app(&normalize_mac_app("Microsoft Word", "com.microsoft.Word"), "", false));
+    assert!(is_chat_app(&normalize_mac_app("Сообщения", "com.apple.MobileSMS")));
+    assert!(is_music_app(&normalize_mac_app("Яндекс Музыка", "")));
+    assert!(is_video_app(&normalize_mac_app("IINA", "com.colliderli.iina")));
 }

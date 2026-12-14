@@ -3,7 +3,21 @@ extern "C" {
     fn pal_string(key: i32) -> *mut c_char;
     fn free(ptr: *mut std::ffi::c_void);
     fn pal_count(kind: i32) -> u32;
+    fn pal_scale_at(x: i32, y: i32) -> i32;
+    fn pal_cursor_icon(kind: i32);
     fn pal_run();
+}
+pub fn scale_at(x: i32, y: i32) -> i32 {
+    if cfg!(test) {
+        1
+    } else {
+        unsafe { pal_scale_at(x, y) }.clamp(1, 2)
+    }
+}
+pub fn set_cursor(kind: i32) {
+    if !cfg!(test) {
+        unsafe { pal_cursor_icon(kind) }
+    }
 }
 pub fn string(key: i32) -> String {
     unsafe {
@@ -56,7 +70,7 @@ pub fn run() {
 }
 
 use crate::{
-    companion::{CompanionState, HitAction},
+    companion::{CompanionState, HitAction, HubResizeDir},
     d2d::{D2dContext, LayeredSurface},
     events::{AppEvent, EventBus},
     file_actions,
@@ -89,6 +103,7 @@ struct Desktop {
     heartbeat: Instant,
     hidden: bool,
     interactive: bool,
+    last_cursor: i32,
 }
 impl Desktop {
     fn new() -> Result<Self, String> {
@@ -169,10 +184,11 @@ impl Desktop {
             });
         }
         let ctx = D2dContext::new()?;
+        let scale = scale_at(pet.win_x + pet.win_w / 2, pet.win_y + pet.win_h / 2);
         Ok(Self {
-            main: LayeredSurface::new(&ctx, pet.win_w, pet.win_h)?,
-            hud: LayeredSurface::new(&ctx, 1, 1)?,
-            menu: LayeredSurface::new(&ctx, 1, 1)?,
+            main: LayeredSurface::new_scaled(&ctx, pet.win_w, pet.win_h, scale)?,
+            hud: LayeredSurface::new_scaled(&ctx, 1, 1, scale)?,
+            menu: LayeredSurface::new_scaled(&ctx, 1, 1, scale)?,
             ctx,
             pet,
             rx,
@@ -186,13 +202,28 @@ impl Desktop {
             heartbeat: Instant::now(),
             hidden: true,
             interactive: false,
+            last_cursor: 0,
         })
+    }
+    fn hide_radial(&mut self) {
+        self.radial.progress = 0.;
+        self.radial.hovered_action = None;
+        self.radial.pressed_action = None;
+        self.pet.hovered_radial = false;
+        LayeredSurface::hide(2);
     }
     fn area(&self) -> MonitorWorkArea {
         let c = &self.pet;
         win_monitor::area(c.win_x + c.win_w / 2, c.win_y + c.win_h / 2)
     }
-    fn open(&self, tab: Option<&str>, files: Option<file_actions::DropMenu>) {
+    fn open(&mut self, tab: Option<&str>, files: Option<file_actions::DropMenu>) {
+        if tab == Some("quick") {
+            self.pet.radial_suppressed = true;
+            self.pet.hovered_pet = false;
+            self.hide_radial();
+        } else {
+            self.pet.daily_stats.save();
+        }
         let c = &self.pet;
         let b = c.pet_screen_bounds();
         settings_ui::open_or_focus(
@@ -226,9 +257,16 @@ impl Desktop {
         match id {
             1 => self.pet.user_hidden = !self.pet.user_hidden,
             2 => self.open(None, None),
-            3 => self.change(|s| s.sys_monitor_enabled = !s.sys_monitor_enabled),
+            3 => {
+                self.change(|s| s.sys_monitor_enabled = !s.sys_monitor_enabled);
+                if self.pet.settings.sys_monitor_enabled {
+                    self.force.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             4 => self.change(|s| s.dnd = !s.dnd),
             5 | 1001 | 1002 => {
+                self.finder.hide();
+                self.hide_radial();
                 screenshot::capture(self.pet.bus.clone(), self.pet.lang(), id == 1002)
             }
             6 => self.pet.show_break_bubble(false),
@@ -238,10 +276,23 @@ impl Desktop {
             8 => self
                 .pet
                 .handle_event(AppEvent::ResetWindowPosition, self.area()),
-            10 => self.pet.toggle_away_break(),
+            10 => {
+                self.pet.radial_suppressed = true;
+                self.pet.hovered_pet = false;
+                self.pet.hover_leave_at = None;
+                self.hide_radial();
+                self.pet.toggle_away_break();
+            }
             11 => self.open(Some("remote"), None),
             12 | 1003 => self.open(Some("quick"), None),
-            13 => self.change(|s| s.dock_to_taskbar = !s.dock_to_taskbar),
+            13 => {
+                self.change(|s| s.dock_to_taskbar = !s.dock_to_taskbar);
+                if self.pet.settings.dock_to_taskbar {
+                    self.radial.side_locked = false;
+                } else {
+                    self.pet.save_position();
+                }
+            }
             1004 => self.finder.requested = true,
             _ => {}
         }
@@ -322,25 +373,25 @@ impl Desktop {
                     )
                 }
                 mut other => {
+                    let mut push_remote = false;
                     match &mut other {
                         AppEvent::SettingsUpdated(s) => {
                             s.pos_x = self.pet.settings.pos_x;
                             s.pos_y = self.pet.settings.pos_y;
-                            if s.language != self.pet.settings.language {
-                                update_menu(if s.is_en() {
-                                    crate::i18n::Lang::En
-                                } else {
-                                    crate::i18n::Lang::Ru
-                                });
-                            }
-                            self.remote.set_enabled(s.remote_display_enabled)
+                            self.remote.set_enabled(s.remote_display_enabled);
+                            push_remote = true;
                         }
                         AppEvent::SysMetrics(m) => settings_ui::push_sys_metrics(m),
                         AppEvent::AchievementsUpdated(d) => settings_ui::push_achievements(d),
                         AppEvent::SkinsUpdated => settings_ui::reload_skins(),
                         _ => {}
                     }
-                    self.pet.handle_event(other, self.area())
+                    self.pet.handle_event(other, self.area());
+                    if push_remote && self.remote.is_connected() {
+                        self.remote
+                            .push_state_json(self.pet.build_remote_state_json(), true);
+                        self.remote.push_hub_json(self.pet.build_remote_hub_json());
+                    }
                 }
             }
         }
@@ -369,6 +420,11 @@ impl Desktop {
             1 if action.is_some() => r.pressed_action = action,
             1 => match hit {
                 Some(HitAction::PetBody) => {
+                    r.progress = 0.;
+                    r.hovered_action = None;
+                    r.pressed_action = None;
+                    c.hovered_radial = false;
+                    LayeredSurface::hide(2);
                     c.dragging = true;
                     c.drag_moved = false;
                     c.drag_dizzy_triggered = false;
@@ -416,12 +472,23 @@ impl Desktop {
                 } else {
                     c.radial_suppressed = true;
                     c.hovered_pet = false;
+                    c.hovered_radial = false;
+                    c.hover_leave_at = None;
+                    r.progress = 0.;
+                    r.hovered_action = None;
+                    r.pressed_action = None;
+                    LayeredSurface::hide(2);
                     c.on_pet_poke(wa)
                 }
             }
             4 => {
                 c.hub_open = !c.hub_open;
                 if c.hub_open {
+                    r.progress = 0.;
+                    r.hovered_action = None;
+                    r.pressed_action = None;
+                    c.hovered_radial = false;
+                    LayeredSurface::hide(2);
                     c.bubbles.retain(|b| b.is_break);
                     c.hub_scroll = 0.;
                 }
@@ -432,6 +499,7 @@ impl Desktop {
                 s.scale = (next * 100.).round() / 100.;
             }),
             7 | 8 => c.set_file_drag_over(kind == 7),
+            9 if c.hub_open => c.hub_open = false,
             _ => {}
         }
         self.pet.needs_redraw = true;
@@ -535,7 +603,11 @@ impl Desktop {
             s.pos_y = c.settings.pos_y;
         }
         let hidden = c.is_desktop_hidden();
-        let redraw = moved || c.needs_redraw || self.hidden != hidden || pulse;
+        let scale = scale_at(c.win_x + c.win_w / 2, c.win_y + c.win_h / 2);
+        let scale_changed = self.main.sync_scale(&self.ctx, scale)
+            | self.hud.sync_scale(&self.ctx, scale)
+            | self.menu.sync_scale(&self.ctx, scale);
+        let redraw = moved || c.needs_redraw || self.hidden != hidden || pulse || scale_changed;
         self.hidden = hidden;
         if hidden {
             c.needs_redraw = false;
@@ -550,7 +622,7 @@ impl Desktop {
             if redraw
                 && self
                     .main
-                    .resize_if_needed(&self.ctx, c.win_w, c.win_h)
+                    .resize_scaled(&self.ctx, c.win_w, c.win_h, scale)
                     .is_ok()
             {
                 c.render_main(&self.ctx, &mut self.main);
@@ -560,6 +632,41 @@ impl Desktop {
                 self.interactive = interactive;
                 self.main
                     .present(0, c.win_x, c.win_y, c.settings.opacity as f32, interactive);
+            }
+            if interactive || c.hovered_radial {
+                let cursor_kind = if c.hovered_radial {
+                    1
+                } else {
+                    match hit {
+                        Some(HitAction::HubResize(HubResizeDir::N)) => 3,
+                        Some(HitAction::HubResize(
+                            HubResizeDir::W | HubResizeDir::E | HubResizeDir::NW | HubResizeDir::NE | HubResizeDir::SW,
+                        )) => 4,
+                        Some(
+                            HitAction::BubbleClose(_)
+                            | HitAction::BubbleCopy(_)
+                            | HitAction::BubbleBodyClick(_)
+                            | HitAction::BubbleAction(_, _)
+                            | HitAction::HubTab(_)
+                            | HitAction::HubClear
+                            | HitAction::HubSettings
+                            | HitAction::HubClose
+                            | HitAction::HubNotifClick(_)
+                            | HitAction::HubNotifCopy(_)
+                            | HitAction::HubClipClick(_)
+                            | HitAction::MiniPlayerPrev
+                            | HitAction::MiniPlayerPlayPause
+                            | HitAction::MiniPlayerNext,
+                        ) => 1,
+                        _ => 0,
+                    }
+                };
+                if cursor_kind != self.last_cursor {
+                    self.last_cursor = cursor_kind;
+                    set_cursor(cursor_kind);
+                }
+            } else if self.last_cursor != 0 {
+                self.last_cursor = 0;
             }
             if c.should_show_hud() {
                 if redraw || c.hud_needs_redraw {
@@ -665,18 +772,52 @@ extern "C" fn rust_files(paths: *const *const c_char, n: usize) {
 
 #[no_mangle]
 extern "C" fn rust_menu() {
-    APP.with_borrow(|slot| {
-        if let Some(app) = slot {
-            update_menu(app.pet.lang())
+    APP.with(|cell| {
+        if let Ok(guard) = cell.try_borrow() {
+            if let Some(app) = guard.as_ref() {
+                update_menu(app);
+            }
         }
     });
 }
-fn update_menu(lang: crate::i18n::Lang) {
+fn update_menu(app: &Desktop) {
     extern "C" {
-        fn pal_menu(id: i32, p: *const u8, n: usize);
+        fn pal_menu(id: i32, p: *const u8, n: usize, state: i32);
     }
-    for (id, label) in crate::i18n::mac_menu(lang) {
-        unsafe { pal_menu(id, label.as_ptr(), label.len()) }
+    let lang = app.pet.lang();
+    let tr = crate::i18n::tr;
+    let sys_mon = app.pet.settings.sys_monitor_enabled;
+    let dnd = app.pet.settings.dnd;
+    let away = app.pet.away_started_at.is_some();
+    let remote = app.remote.is_connected();
+    let hidden = app.pet.user_hidden;
+    let remote_lbl = if remote {
+        tr(lang, "Внешний экран (подключён)", "External Display (connected)")
+    } else {
+        tr(lang, "Внешний экран (Android)…", "External Display (Android)…")
+    };
+    let show_lbl = if hidden {
+        tr(lang, "Показать", "Show")
+    } else {
+        tr(lang, "Показать / Скрыть", "Show / Hide")
+    };
+    let items: [(i32, &str, bool); 13] = [
+        (0, "", false),
+        (12, tr(lang, "Напомнить…", "Remind me…"), false),
+        (2, tr(lang, "Настройки…", "Settings…"), false),
+        (5, tr(lang, "Сделать скриншот", "Take screenshot"), false),
+        (3, tr(lang, "Мониторинг ПК", "PC Monitor"), sys_mon),
+        (4, tr(lang, "Режим «Не беспокоить»", "Do Not Disturb"), dnd),
+        (10, tr(lang, "Перерыв", "Break"), away),
+        (7, tr(lang, "Сбросить таймер перерыва", "Reset break timer"), false),
+        (8, tr(lang, "Вернуть питомца", "Reset position"), false),
+        (11, remote_lbl, remote),
+        (1, show_lbl, false),
+        (-1, "", false),
+        (9, tr(lang, "Выход", "Quit"), false),
+    ];
+    for (id, label, checked) in items {
+        unsafe { pal_menu(id, label.as_ptr(), label.len(), checked as i32) }
     }
 }
 

@@ -897,6 +897,8 @@ fn is_video_app(app: &str) -> bool {
     const APPS: &[&str] = &[
         "vlc",
         "mpv",
+        "iina",
+        "quicktime",
         "potplayermini",
         "mpc-hc",
         "mpc-be",
@@ -971,7 +973,12 @@ fn is_vibecoding_app(app: &str, title: &str) -> bool {
 }
 
 fn is_coding_app(app: &str) -> bool {
-    if matches!(app, "xcode" | "iterm2" | "terminal") { return true; }
+    if matches!(
+        app,
+        "xcode" | "iterm2" | "terminal" | "warp" | "ghostty" | "kitty" | "android studio"
+    ) {
+        return true;
+    }
     const APPS: &[&str] = &[
         "code",
         "idea64",
@@ -1053,6 +1060,8 @@ fn is_chat_app(app: &str) -> bool {
         "signal",
         "element",
         "mattermost",
+        "messages",
+        "facetime",
     ];
     APPS.iter().any(|k| app.contains(k))
 }
@@ -1072,6 +1081,12 @@ fn is_reading_app(app: &str, title: &str, is_browser: bool) -> bool {
         "kindle",
         "figma",
         "onenote",
+        "preview",
+        "books",
+        "pages",
+        "numbers",
+        "keynote",
+        "notes",
     ];
     if APPS.iter().any(|k| app.contains(k)) {
         return true;

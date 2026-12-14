@@ -2018,11 +2018,13 @@ impl CompanionState {
         let text = if count == 1 {
             match lang {
                 Lang::Ru => format!("Отправить «{first_name}» в Корзину?"),
+                Lang::En if cfg!(target_os = "macos") => format!("Move \"{first_name}\" to Trash?"),
                 Lang::En => format!("Move \"{first_name}\" to Recycle Bin?"),
             }
         } else {
             match lang {
                 Lang::Ru => format!("Отправить {count} файл(ов) в Корзину?"),
+                Lang::En if cfg!(target_os = "macos") => format!("Move {count} files to Trash?"),
                 Lang::En => format!("Move {count} files to Recycle Bin?"),
             }
         };
@@ -2035,7 +2037,11 @@ impl CompanionState {
             actions: vec![
                 BubbleActionBtn {
                     id: "drop_trash_confirm".to_string(),
-                    label: i18n::tr(lang, "В корзину", "Recycle").to_string(),
+                    label: if cfg!(target_os = "macos") {
+                        i18n::tr(lang, "В корзину", "Trash").to_string()
+                    } else {
+                        i18n::tr(lang, "В корзину", "Recycle").to_string()
+                    },
                     primary: true,
                 },
                 BubbleActionBtn {
@@ -3549,11 +3555,13 @@ impl CompanionState {
                         let text = if count == 1 {
                             match lang {
                                 Lang::Ru => format!("Съел «{first_name}» и отправил в Корзину."),
+                                Lang::En if cfg!(target_os = "macos") => format!("Ate \"{first_name}\" and tossed it into Trash."),
                                 Lang::En => format!("Ate \"{first_name}\" and tossed it into Recycle Bin."),
                             }
                         } else {
                             match lang {
                                 Lang::Ru => format!("Съел {count} файл(ов) и отправил в Корзину."),
+                                Lang::En if cfg!(target_os = "macos") => format!("Ate {count} files and tossed them into Trash."),
                                 Lang::En => format!("Ate {count} files and tossed them into Recycle Bin."),
                             }
                         };

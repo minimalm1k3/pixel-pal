@@ -30,13 +30,48 @@ fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
         text,
     })
 }
+fn match_watched_processes(raw: &str) -> HashSet<String> {
+    let names: Vec<String> = raw
+        .lines()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let mut found = HashSet::new();
+    for (k, label) in WATCHED_PROCESSES {
+        let stem = k.trim_end_matches(".exe");
+        if names.iter().any(|a| a == stem) {
+            found.insert((*label).to_string());
+        }
+    }
+    const MAC_EXTRAS: &[(&str, &str)] = &[
+        ("7zz", "7-Zip"),
+        ("davinci resolve", "DaVinci Resolve"),
+        ("adobe premiere pro", "Premiere Pro"),
+        ("premiere pro", "Premiere Pro"),
+        ("adobe after effects", "After Effects"),
+        ("after effects", "After Effects"),
+        ("xcodebuild", "Xcode"),
+    ];
+    for (needle, label) in MAC_EXTRAS {
+        if names.iter().any(|a| a == needle || a.starts_with(needle)) {
+            found.insert((*label).to_string());
+        }
+    }
+    found
+}
 fn scan_watched_processes() -> HashSet<String> {
-    let apps = crate::macos::string(3).to_lowercase();
-    WATCHED_PROCESSES
-        .iter()
-        .filter(|(k, _)| apps.lines().any(|a| a == k.trim_end_matches(".exe")))
-        .map(|(_, label)| label.to_string())
-        .collect()
+    match_watched_processes(&crate::macos::string(9))
+}
+
+#[test]
+fn mac_watched_process_matching() {
+    let found = match_watched_processes("ffmpeg\ncargo\nDaVinci Resolve\nAdobe After Effects 2025\n7zz\nSafari\n");
+    assert!(found.contains("FFmpeg"));
+    assert!(found.contains("Cargo"));
+    assert!(found.contains("DaVinci Resolve"));
+    assert!(found.contains("After Effects"));
+    assert!(found.contains("7-Zip"));
+    assert!(!found.contains("Blender"));
 }
 fn query_removable_drives() -> HashSet<String> {
     std::fs::read_dir("/Volumes")
