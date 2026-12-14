@@ -1,15 +1,68 @@
-use crate::events::{AppEvent, EventBus};
-pub fn capture(bus: EventBus, full: bool) {
-    std::thread::spawn(move || {
-        let mut cmd = std::process::Command::new("/usr/sbin/screencapture");
-        cmd.arg("-c");
-        if !full {
-            cmd.arg("-i");
+use crate::events::EventBus;
+use crate::{i18n::Lang, win_monitor::MonitorRect};
+include!("../capture.rs");
+
+thread_local! {static PENDING:std::cell::RefCell<Option<(EventBus,Lang,bool)>>=const{std::cell::RefCell::new(None)};}
+pub fn capture(bus: EventBus, lang: Lang, full: bool) {
+    if crate::screenshot_ui::is_open() {
+        return;
+    }
+    if PENDING.with_borrow_mut(|s| {
+        if s.is_some() {
+            false
+        } else {
+            *s = Some((bus, lang, full));
+            true
         }
-        if cmd.status().is_ok_and(|s| s.success()) {
-            bus.send(AppEvent::ScreenshotDone { saved: false });
+    }) {
+        unsafe {
+            extern "C" {
+                fn pal_capture();
+            }
+            pal_capture()
         }
-    });
+    }
+}
+#[no_mangle]
+extern "C" fn rust_capture(
+    pixels: *const u8,
+    width: i32,
+    height: i32,
+    d: f32,
+    cursor_x: i32,
+    cursor_y: i32,
+) {
+    let Some((bus, lang, full)) = PENDING.with_borrow_mut(Option::take) else {
+        return;
+    };
+    if pixels.is_null() || width <= 0 || height <= 0 {
+        return;
+    }
+    let bgra = unsafe { std::slice::from_raw_parts(pixels, width as usize * height as usize * 4) }
+        .to_vec();
+    let capture = ScreenCapture {
+        vx: 0,
+        vy: 0,
+        width,
+        height,
+        bgra,
+        monitors: vec![MonitorRect {
+            x: 0,
+            y: 0,
+            w: width,
+            h: height,
+        }],
+        cursor_x,
+        cursor_y,
+    };
+    if crate::screenshot_ui::open_editor(bus, lang, capture, full, d).is_err() {
+        unsafe {
+            extern "C" {
+                fn pal_editor_close();
+            }
+            pal_editor_close()
+        }
+    }
 }
 pub const REMINDER: i32 = 1003;
 pub const FINDER: i32 = 1004;

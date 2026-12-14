@@ -213,7 +213,9 @@ impl Desktop {
             2 => self.open(None, None),
             3 => self.change(|s| s.sys_monitor_enabled = !s.sys_monitor_enabled),
             4 => self.change(|s| s.dnd = !s.dnd),
-            5 | 1001 | 1002 => screenshot::capture(self.pet.bus.clone(), id == 1002),
+            5 | 1001 | 1002 => {
+                screenshot::capture(self.pet.bus.clone(), self.pet.lang(), id == 1002)
+            }
             6 => self.pet.show_break_bubble(false),
             7 => self
                 .pet
@@ -225,7 +227,7 @@ impl Desktop {
             11 => self.open(Some("remote"), None),
             12 | 1003 => self.open(Some("quick"), None),
             13 => self.change(|s| s.dock_to_taskbar = !s.dock_to_taskbar),
-            1004 => self.finder.requested=true,
+            1004 => self.finder.requested = true,
             _ => {}
         }
         self.pet.needs_redraw = true;
@@ -276,7 +278,7 @@ impl Desktop {
                 AppEvent::OpenSettings(t) => self.open(t.as_deref(), None),
                 AppEvent::RemoteCommand(cmd) => self.remote_event(cmd),
                 AppEvent::TakeScreenshot { full } => {
-                    screenshot::capture(self.pet.bus.clone(), full)
+                    screenshot::capture(self.pet.bus.clone(), self.pet.lang(), full)
                 }
                 AppEvent::FilesDropped(paths)
                     if self.pet.settings.file_actions && file_actions::use_menu(&paths) =>
@@ -395,6 +397,9 @@ impl Desktop {
         self.pet.needs_redraw = true;
     }
     fn frame(&mut self) {
+        if crate::screenshot_ui::is_open() {
+            return;
+        }
         self.drain();
         let p = win_monitor::get_cursor_pos();
         let wa = self.area();
@@ -464,9 +469,13 @@ impl Desktop {
                 c.needs_redraw = true
             }
         }
-        if self.finder.tick(&self.ctx, &c.settings.finder,
-            c.compiled_skin.skin.accent.as_deref().unwrap_or("#50a8eb"),p,
-            c.dragging || c.file_drag_over || c.fullscreen || c.activity.activity=="gaming") {
+        if self.finder.tick(
+            &self.ctx,
+            &c.settings.finder,
+            c.compiled_skin.skin.accent.as_deref().unwrap_or("#50a8eb"),
+            p,
+            c.dragging || c.file_drag_over || c.fullscreen || c.activity.activity == "gaming",
+        ) {
             c.found_cursor(p);
         }
         let invite = c.settings.memory.consent.is_none();

@@ -5864,7 +5864,6 @@ mod tests {
     }
 
     #[test]
-#[cfg(windows)]
     fn renders_all_settings_tabs_cleanly() {
         let out_dir = std::env::var("PIXEL_PAL_UI_AUDIT_DIR").ok();
         let w = 1040usize;
@@ -5905,7 +5904,10 @@ mod tests {
             popup: Default::default(),
             search: navigation::Search::new(),
             personal: Default::default(),
+            #[cfg(windows)]
             hwnd: HWND::default(),
+            #[cfg(target_os = "macos")]
+            hwnd: 0,
             bus,
             shared_settings: Arc::new(Mutex::new(settings.clone())),
             preview_flag: Arc::new(AtomicBool::new(false)),
@@ -5974,6 +5976,7 @@ mod tests {
             // Two frames so layout caches & hover/min-height settle
             win.render_frame();
             win.render_frame();
+            assert!(win.fb.iter().any(|px| px != &win.fb[0]), "blank tab: {name}");
             if let Some(ref dir) = out_dir {
                 let _ = std::fs::create_dir_all(dir);
                 let path = std::path::Path::new(dir).join(format!("{name}.png"));
@@ -5990,6 +5993,7 @@ mod tests {
             }
         }
 
+        #[cfg(windows)]
         if let Some(ref dir) = out_dir {
             let save_png = |win: &SettingsWindow, fname: &str| {
                 let (w, h) = (win.width, win.height);

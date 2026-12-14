@@ -191,13 +191,16 @@ impl LayeredSurface {
         l: f32,
         c: ColorF,
     ) {
+        if pts.len() == 1 {
+            self.fill_circle(pts[0].0 - ox, pts[0].1 - oy, l / 2., c);
+        }
         for pair in pts.windows(2) {
             self.draw_line_round(
                 ctx,
-                ox + pair[0].0,
-                oy + pair[0].1,
-                ox + pair[1].0,
-                oy + pair[1].1,
+                pair[0].0 - ox,
+                pair[0].1 - oy,
+                pair[1].0 - ox,
+                pair[1].1 - oy,
                 l,
                 c,
             )
@@ -287,5 +290,89 @@ impl LayeredSurface {
         {
             unsafe { pal_bitmap(self.canvas, data.as_ptr(), sw, sh, x, y, w, h, a, true) }
         }
+    }
+}
+impl LayeredSurface {
+    pub fn context(&self) -> Canvas {
+        self.canvas
+    }
+    pub fn restore(&self, data: &[u8], rect: [i32; 4], dim: bool) {
+        if data.len() < self.width as usize * self.height as usize * 4 {
+            return;
+        }
+        let [x, y, r, b] = rect;
+        self.push_clip(x as f32, y as f32, (r - x) as f32, (b - y) as f32);
+        self.draw_pbgra_nearest(
+            self.width as u32,
+            self.height as u32,
+            data,
+            0.,
+            0.,
+            self.width as f32,
+            self.height as f32,
+            1.,
+        );
+        if dim {
+            self.fill_rect(
+                x as f32,
+                y as f32,
+                (r - x) as f32,
+                (b - y) as f32,
+                ColorF::rgba(0, 0, 0, 115),
+            )
+        }
+        self.pop_clip()
+    }
+    pub fn alpha_blend_to_dc(&self, dc: Canvas, x: i32, y: i32) {
+        extern "C" {
+            fn pal_blend(dst: Canvas, src: Canvas, x: i32, y: i32);
+        }
+        unsafe { pal_blend(dc, self.canvas, x, y) }
+    }
+    pub fn fill_triangle(
+        &self,
+        _: &D2dContext,
+        a: (f32, f32),
+        b: (f32, f32),
+        c: (f32, f32),
+        col: ColorF,
+    ) {
+        extern "C" {
+            fn pal_triangle(dst: Canvas, points: *const f32, c: u32);
+        }
+        unsafe {
+            pal_triangle(
+                self.canvas,
+                [a.0, a.1, b.0, b.1, c.0, c.1].as_ptr(),
+                col.packed(),
+            )
+        }
+    }
+    pub fn draw_dashed_rect(
+        &self,
+        _: &D2dContext,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        width: f32,
+        dash: f32,
+        gap: f32,
+        col: ColorF,
+    ) {
+        extern "C" {
+            fn pal_dashed(
+                dst: Canvas,
+                x: f32,
+                y: f32,
+                w: f32,
+                h: f32,
+                width: f32,
+                dash: f32,
+                gap: f32,
+                c: u32,
+            );
+        }
+        unsafe { pal_dashed(self.canvas, x, y, w, h, width, dash, gap, col.packed()) }
     }
 }

@@ -5,7 +5,7 @@ extern "C" {
     fn pal_mods() -> u32;
 }
 fn current_modifiers() -> Modifiers {
-    let v = unsafe { pal_mods() };
+    let v = if cfg!(test) { 0 } else { unsafe { pal_mods() } };
     Modifiers {
         alt: v & 8 != 0,
         ctrl: v & 4 != 0,

@@ -15,6 +15,7 @@ jobs:
     timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"
+      PIXEL_PAL_UI_AUDIT_DIR: ${{ github.workspace }}/target/previews
       PIXEL_PAL_RENDER_DIR: ${{ github.workspace }}/target/previews
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

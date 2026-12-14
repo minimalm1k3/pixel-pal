@@ -23,7 +23,6 @@ mod reminders;
 mod remote_display;
 #[cfg_attr(target_os = "macos", path = "macos/screenshot.rs")]
 mod screenshot;
-#[cfg(windows)]
 mod screenshot_ui;
 mod settings_ui;
 mod skin_engine;

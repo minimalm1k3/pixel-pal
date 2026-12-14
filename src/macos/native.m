@@ -477,3 +477,145 @@ void pal_run(void){
     }
 }
 
+
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+extern void rust_capture(const void *,int,int,float,int,int);
+extern void rust_editor(int,int,int,uint32_t);
+static NSRect shotFrame;
+static CGFloat shotScale;
+static NSWindow *editor;
+void pal_blend(CGContextRef dst,CGContextRef src,int x,int y){
+    CGImageRef image=CGBitmapContextCreateImage(src);
+    CGFloat h=CGImageGetHeight(image);
+    CGContextSaveGState(dst);
+    CGContextTranslateCTM(dst,x,y+h);CGContextScaleCTM(dst,1,-1);
+    CGContextDrawImage(dst,CGRectMake(0,0,CGImageGetWidth(image),h),image);
+    CGContextRestoreGState(dst);CGImageRelease(image);
+}
+void pal_triangle(CGContextRef ctx,const float *p,uint32_t c){
+    CGContextSetRGBFillColor(ctx,(c>>24)/255.,((c>>16)&255)/255.,((c>>8)&255)/255.,(c&255)/255.);
+    CGContextMoveToPoint(ctx,p[0],p[1]);CGContextAddLineToPoint(ctx,p[2],p[3]);
+    CGContextAddLineToPoint(ctx,p[4],p[5]);CGContextFillPath(ctx);
+}
+void pal_dashed(CGContextRef ctx,float x,float y,float w,float h,float line,float dash,float gap,uint32_t c){
+    CGContextSaveGState(ctx);
+    CGContextSetRGBStrokeColor(ctx,(c>>24)/255.,((c>>16)&255)/255.,((c>>8)&255)/255.,(c&255)/255.);
+    CGFloat pattern[]={dash,gap};CGContextSetLineDash(ctx,0,pattern,2);
+    CGContextStrokeRectWithWidth(ctx,CGRectMake(x,y,w,h),line);
+    CGContextRestoreGState(ctx);
+}
+@interface ShotView:NSView
+@end
+@implementation ShotView
+- (BOOL)isFlipped{return YES;}
+- (BOOL)acceptsFirstResponder{return YES;}
+- (void)pointer:(NSEvent*)e kind:(int)kind{
+    NSPoint pos=[self convertPoint:e.locationInWindow fromView:nil];
+    rust_editor(kind,pos.x*shotScale,pos.y*shotScale,0);
+}
+- (void)mouseDown:(NSEvent*)e{[self pointer:e kind:e.clickCount>1?0:1];}
+- (void)mouseUp:(NSEvent*)e{[self pointer:e kind:3];}
+- (void)rightMouseDown:(NSEvent*)e{[self pointer:e kind:4];}
+- (void)mouseMoved:(NSEvent*)e{[self pointer:e kind:2];}
+- (void)mouseDragged:(NSEvent*)e{[self pointer:e kind:2];}
+- (void)scrollWheel:(NSEvent*)e{rust_editor(5,0,0,e.scrollingDeltaY>0?0x780000:0xff880000);}
+- (void)keyDown:(NSEvent*)e{
+    uint32_t key=e.keyCode<sizeof(codes)/sizeof(codes[0])?codes[e.keyCode]:0;
+    rust_editor(7,0,0,key);
+    if(key==8)rust_editor(6,0,0,8);
+    else if(!(pal_mods()&20)){
+        NSData *data=[e.characters dataUsingEncoding:NSUTF32LittleEndianStringEncoding];
+        const uint32_t *chars=data.bytes;
+        for(size_t i=0;i<data.length/4;i++)if(chars[i]>=32&&!(chars[i]>=0xf700&&chars[i]<=0xf8ff))rust_editor(6,0,0,chars[i]);
+    }
+}
+- (void)pick:(NSColorPanel*)panel{
+    NSColor *c=[panel.color colorUsingColorSpace:NSColorSpace.sRGBColorSpace];
+    rust_editor(8,0,0,((uint32_t)round(c.redComponent*255)<<16)|((uint32_t)round(c.greenComponent*255)<<8)|(uint32_t)round(c.blueComponent*255));
+}
+@end
+void pal_color(void){
+    NSColorPanel *p=NSColorPanel.sharedColorPanel;
+    [p setTarget:editor.contentView];[p setAction:@selector(pick:)];
+    p.level=editor.level+1;[p makeKeyAndOrderFront:nil];
+}
+void pal_editor(CGContextRef canvas){
+    if(!canvas){[editor orderOut:nil];return;}
+    if(!editor){
+        editor=[[PalWindow alloc] initWithContentRect:shotFrame styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO];
+        editor.releasedWhenClosed=NO;editor.acceptsMouseMovedEvents=YES;
+        editor.level=NSMainMenuWindowLevel+2;
+        editor.contentView=[ShotView new];editor.contentView.wantsLayer=YES;
+        [editor makeFirstResponder:editor.contentView];
+    }
+    display(editor,canvas);
+    if(!editor.visible){[NSApp activateIgnoringOtherApps:YES];[editor makeKeyAndOrderFront:nil];}
+}
+void pal_editor_close(void){
+    if(NSColorPanel.sharedColorPanelExists){[NSColorPanel.sharedColorPanel orderOut:nil];[NSColorPanel.sharedColorPanel setTarget:nil];}
+    [editor close];editor=nil;
+}
+bool pal_png(const void *p,size_t n){
+    [NSPasteboard.generalPasteboard clearContents];
+    return [NSPasteboard.generalPasteboard setData:[NSData dataWithBytes:p length:n] forType:NSPasteboardTypePNG];
+}
+
+// Only the first complete frame is used. Screen pixels never leave process memory.
+@interface ShotOutput:NSObject<SCStreamOutput,SCStreamDelegate>
+@property(nonatomic,strong) SCStream *stream;
+@end
+static ShotOutput *pendingShot;
+@implementation ShotOutput
+- (void)finish:(CVPixelBufferRef)image{
+    if(self!=pendingShot)return;
+    pendingShot=nil;
+    [self.stream stopCaptureWithCompletionHandler:nil];
+    self.stream=nil;
+    if(!image){rust_capture(NULL,0,0,1,0,0);return;}
+    int w=(int)CVPixelBufferGetWidth(image),h=(int)CVPixelBufferGetHeight(image);
+    if(CVPixelBufferLockBaseAddress(image,kCVPixelBufferLock_ReadOnly)){rust_capture(NULL,0,0,1,0,0);return;}
+    size_t stride=CVPixelBufferGetBytesPerRow(image);
+    const uint8_t *base=CVPixelBufferGetBaseAddress(image);
+    NSMutableData *copy=[NSMutableData dataWithLength:(size_t)w*h*4];
+    uint8_t *dest=copy.mutableBytes;
+    for(int y=0;y<h;y++)memcpy(dest+(size_t)y*w*4,base+y*stride,(size_t)w*4);
+    CVPixelBufferUnlockBaseAddress(image,kCVPixelBufferLock_ReadOnly);
+    NSPoint pointer=NSEvent.mouseLocation;
+    rust_capture(dest,w,h,shotScale,(pointer.x-NSMinX(shotFrame))*shotScale,(NSMaxY(shotFrame)-pointer.y)*shotScale);
+}
+- (void)stream:(SCStream*)stream didOutputSampleBuffer:(CMSampleBufferRef)sample ofType:(SCStreamOutputType)type{
+    CVPixelBufferRef image=CMSampleBufferGetImageBuffer(sample);
+    if(image&&CMSampleBufferIsValid(sample))[self finish:image];
+}
+- (void)stream:(SCStream*)stream didStopWithError:(NSError*)error{dispatch_async(dispatch_get_main_queue(),^{[self finish:NULL];});}
+@end
+void pal_capture(void){
+    NSScreen *screen=NSScreen.mainScreen;
+    for(NSScreen *s in NSScreen.screens)if(NSPointInRect(NSEvent.mouseLocation,s.frame)){screen=s;break;}
+    shotFrame=screen.frame;shotScale=screen.backingScaleFactor;
+    CGDirectDisplayID displayID=[screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+    ShotOutput *out=[ShotOutput new];pendingShot=out;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES completionHandler:^(SCShareableContent *content,NSError *error){
+        dispatch_async(dispatch_get_main_queue(),^{
+            if(out!=pendingShot)return;
+            SCDisplay *display=nil;
+            for(SCDisplay *d in content.displays)if(d.displayID==displayID){display=d;break;}
+            if(!display){[out finish:NULL];return;}
+            NSMutableArray *excluded=[NSMutableArray new];
+            for(SCRunningApplication *app in content.applications)if(app.processID==getpid())[excluded addObject:app];
+            SCContentFilter *filter=[[SCContentFilter alloc] initWithDisplay:display excludingApplications:excluded exceptingWindows:@[]];
+            SCStreamConfiguration *config=[SCStreamConfiguration new];
+            config.width=NSWidth(shotFrame)*shotScale;config.height=NSHeight(shotFrame)*shotScale;
+            config.showsCursor=NO;config.pixelFormat=kCVPixelFormatType_32BGRA;
+            out.stream=[[SCStream alloc] initWithFilter:filter configuration:config delegate:out];
+            if(![out.stream addStreamOutput:out type:SCStreamOutputTypeScreen sampleHandlerQueue:dispatch_get_main_queue() error:NULL]){
+                [out finish:NULL];return;
+            }
+            [out.stream startCaptureWithCompletionHandler:^(NSError *err){
+                if(err)dispatch_async(dispatch_get_main_queue(),^{[out finish:NULL];});
+            }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW,5*NSEC_PER_SEC),dispatch_get_main_queue(),^{[out finish:NULL];});
+        });
+    }];
+}
+

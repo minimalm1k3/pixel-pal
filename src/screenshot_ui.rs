@@ -4,12 +4,16 @@
 //! (~0.2-0.5 ms per frame even on 4K/5K multi-monitor rapid drags; 0 bytes idle RAM when closed).
 
 use std::cell::RefCell;
+#[cfg(windows)]
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use windows::core::{w, PCWSTR};
+#[cfg(windows)]
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+#[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
     DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, SelectObject,
@@ -18,12 +22,17 @@ use windows::Win32::Graphics::Gdi::{
     DT_SINGLELINE, DT_VCENTER, FW_BOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
     PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
+#[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+#[cfg(windows)]
 use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINIT, CHOOSECOLORW};
+#[cfg(windows)]
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
+#[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_SHIFT,
 };
+#[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassW, SetCursor,
     SetForegroundWindow, ShowWindow, CS_DBLCLKS, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
@@ -39,6 +48,7 @@ use crate::i18n::{self, Lang};
 use crate::screenshot::{self, ScreenCapture};
 use crate::win_monitor::MonitorRect;
 
+#[cfg(windows)]
 const SHOT_CLASS_NAME: PCWSTR = w!("PixelPalNativeShot");
 
 static LAST_COLOR_RGB: AtomicU32 = AtomicU32::new(0xEF4444);
@@ -166,6 +176,7 @@ struct ActiveTextEdit {
 }
 
 /// Fast top-down 32-bit GDI DIBSection wrapper for zero-overhead hardware-accelerated BitBlt.
+#[cfg(windows)]
 struct GdiBuffer {
     dc: HDC,
     bmp: HBITMAP,
@@ -175,6 +186,7 @@ struct GdiBuffer {
     height: i32,
 }
 
+#[cfg(windows)]
 impl GdiBuffer {
     fn new(width: i32, height: i32) -> Result<Self, String> {
         let w = width.max(1);
@@ -241,6 +253,7 @@ impl GdiBuffer {
     }
 }
 
+#[cfg(windows)]
 impl Drop for GdiBuffer {
     fn drop(&mut self) {
         unsafe {
@@ -252,6 +265,7 @@ impl Drop for GdiBuffer {
 }
 
 /// Cached GDI pens/brushes/fonts for instant <0.05ms dashed selection + handles + size badge rendering.
+#[cfg(windows)]
 struct GdiStyleCache {
     br_cyan: HBRUSH,
     br_dark: HBRUSH,
@@ -260,6 +274,7 @@ struct GdiStyleCache {
     font_badge: HFONT,
 }
 
+#[cfg(windows)]
 impl GdiStyleCache {
     fn new(dpi: f32) -> Self {
         let rgb = |r: u8, g: u8, b: u8| COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16));
@@ -292,6 +307,7 @@ impl GdiStyleCache {
     }
 }
 
+#[cfg(windows)]
 impl Drop for GdiStyleCache {
     fn drop(&mut self) {
         unsafe {
@@ -314,7 +330,9 @@ struct CachedPanel {
 }
 
 struct ShotState {
+    #[cfg(windows)]
     hwnd: HWND,
+    #[cfg(windows)]
     main_hwnd: HWND,
     bus: EventBus,
     lang: Lang,
@@ -323,12 +341,18 @@ struct ShotState {
     d2d: D2dContext,
 
     // Fast GDI backbuffer + pre-dimmed background (0% CPU alpha blending on 4K/5K desktop!)
+    #[cfg(windows)]
     orig_buf: GdiBuffer,
+    #[cfg(windows)]
     dim_buf: GdiBuffer,
+    #[cfg(windows)]
     back_buf: GdiBuffer,
+    #[cfg(windows)]
     gdi_style: GdiStyleCache,
 
     // Small cached D2D panels (NEVER re-rendered during selection drag!)
+    #[cfg(target_os = "macos")]
+    canvas: LayeredSurface,
     hint_panel: CachedPanel,
     tools_panel: CachedPanel,
     actions_panel: CachedPanel,
@@ -360,6 +384,7 @@ struct ShotState {
     typing_text: Option<ActiveTextEdit>,
 
     ui_hits: Vec<UiHit>,
+    #[cfg(windows)]
     custom_colors: [COLORREF; 16],
 
     // Dirty-rect + 120Hz anti-starvation paint tracking
@@ -378,6 +403,7 @@ pub fn is_open() -> bool {
     SHOT_STATE.with(|s| s.borrow().is_some())
 }
 
+#[cfg(windows)]
 pub fn open_editor(
     main_hwnd: HWND,
     bus: EventBus,
@@ -450,6 +476,7 @@ pub fn open_editor(
     Ok(())
 }
 
+#[cfg(windows)]
 pub fn close_editor() {
     let hwnd_opt = SHOT_STATE.with(|cell| cell.borrow().as_ref().map(|s| s.hwnd));
     if let Some(hwnd) = hwnd_opt {
@@ -477,10 +504,12 @@ fn monitor_at_pt(capture: &ScreenCapture, px: i32, py: i32) -> MonitorRect {
         })
 }
 
+#[cfg(windows)]
 fn shift_down() -> bool {
     unsafe { (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0 }
 }
 
+#[cfg(windows)]
 fn ctrl_down() -> bool {
     unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
 }
@@ -1191,8 +1220,8 @@ fn build_sizes_panel(
 impl ShotState {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        hwnd: HWND,
-        main_hwnd: HWND,
+        #[cfg(windows)] hwnd: HWND,
+        #[cfg(windows)] main_hwnd: HWND,
         bus: EventBus,
         lang: Lang,
         capture: ScreenCapture,
@@ -1201,6 +1230,8 @@ impl ShotState {
         init_ptr: (i32, i32),
     ) -> Result<Self, String> {
         let d2d = D2dContext::new()?;
+        #[cfg(windows)]
+        let (orig_buf,dim_buf,back_buf,gdi_style) = {
         let mut orig_buf = GdiBuffer::new(capture.width, capture.height)?;
         orig_buf.copy_from_bgra(&capture.bgra);
         let mut dim_buf = GdiBuffer::new(capture.width, capture.height)?;
@@ -1210,6 +1241,8 @@ impl ShotState {
             let _ = BitBlt(back_buf.dc, 0, 0, capture.width, capture.height, dim_buf.dc, 0, 0, SRCCOPY);
         }
         let gdi_style = GdiStyleCache::new(dpi_scale);
+        (orig_buf,dim_buf,back_buf,gdi_style)
+        };
 
         let rgb = LAST_COLOR_RGB.load(Ordering::Relaxed);
         let init_color = [((rgb >> 16) & 0xFF) as u8, ((rgb >> 8) & 0xFF) as u8, (rgb & 0xFF) as u8];
@@ -1230,16 +1263,24 @@ impl ShotState {
         let actions_panel = build_actions_panel(&d2d, lang, dpi_scale, None)?;
 
         Ok(Self {
+            #[cfg(windows)]
             hwnd,
+            #[cfg(windows)]
             main_hwnd,
             bus,
             lang,
+            #[cfg(target_os = "macos")]
+            canvas: LayeredSurface::new(&d2d,capture.width,capture.height)?,
             capture,
             dpi_scale,
             d2d,
+            #[cfg(windows)]
             orig_buf,
+            #[cfg(windows)]
             dim_buf,
+            #[cfg(windows)]
             back_buf,
+            #[cfg(windows)]
             gdi_style,
             hint_panel,
             tools_panel,
@@ -1266,6 +1307,7 @@ impl ShotState {
             active_annot: None,
             typing_text: None,
             ui_hits: Vec::new(),
+            #[cfg(windows)]
             custom_colors: [COLORREF(0x00FFFFFF); 16],
             full_dirty: true,
             dirty_rect: None,
@@ -1620,6 +1662,7 @@ impl ShotState {
     /// Schedules a coalesced repaint and returns `true` when the caller should call `UpdateWindow(hwnd)`
     /// AFTER releasing the `SHOT_STATE` RefCell borrow (prevents WM_PAINT starvation on 1000Hz mice
     /// without re-entrant RefCell borrow panics!).
+#[cfg(windows)]
     fn schedule_repaint(&mut self, full: bool, flush_now: bool) -> bool {
         if full || self.last_overlay_bounds.is_none() || self.sel.is_none() {
             self.full_dirty = true;
@@ -1677,9 +1720,15 @@ impl ShotState {
 
         self.ui_hits.clear();
         let d = self.dpi_scale;
+        #[cfg(target_os = "macos")]
+        let dc = self.canvas.context();
+        #[cfg(windows)]
         let dc = self.back_buf.dc;
 
         // 1. Restore pre-dimmed desktop over dirty rect in a single hardware BitBlt (~0.08 ms!)
+        #[cfg(target_os = "macos")]
+        self.canvas.restore(&self.capture.bgra, [dx0,dy0,dx1,dy1], true);
+        #[cfg(windows)]
         unsafe {
             let _ = BitBlt(dc, dx0, dy0, dw, dh, self.dim_buf.dc, dx0, dy0, SRCCOPY);
         }
@@ -1702,6 +1751,9 @@ impl ShotState {
             let ix1 = sx1.min(dx1);
             let iy1 = sy1.min(dy1);
             if ix1 > ix0 && iy1 > iy0 {
+                #[cfg(target_os = "macos")]
+                self.canvas.restore(&self.capture.bgra, [ix0,iy0,ix1,iy1], false);
+                #[cfg(windows)]
                 unsafe {
                     let _ = BitBlt(dc, ix0, iy0, ix1 - ix0, iy1 - iy0, self.orig_buf.dc, ix0, iy0, SRCCOPY);
                 }
@@ -1785,6 +1837,7 @@ impl ShotState {
         self.last_present = Instant::now();
     }
 
+#[cfg(windows)]
     fn draw_gdi_dashed_border(&self, dc: HDC, x0: i32, y0: i32, x1: i32, y1: i32) {
         let d = self.dpi_scale;
         let t = (1.0 * d).round().max(1.0) as i32;
@@ -1813,6 +1866,7 @@ impl ShotState {
         }
     }
 
+#[cfg(windows)]
     fn draw_gdi_handles(&self, dc: HDC, x0: i32, y0: i32, x1: i32, y1: i32) {
         let d = self.dpi_scale;
         let hs = (7.0 * d).round() as i32;
@@ -1841,6 +1895,7 @@ impl ShotState {
         }
     }
 
+#[cfg(windows)]
     fn draw_gdi_size_badge(&self, dc: HDC, sx0: i32, sy0: i32, sw: i32, sh: i32, mon: MonitorRect) -> [i32; 4] {
         let d = self.dpi_scale;
         let (label, bx, by, bw, bh) = self.compute_badge_box(sx0, sy0, sw, sh, mon);
@@ -1894,6 +1949,7 @@ impl ShotState {
         Ok((export_surf.copy_bgra_bytes(), cw as u32, ch as u32))
     }
 
+#[cfg(windows)]
     fn desired_cursor(&self) -> PCWSTR {
         let px = self.pointer.0 as f32;
         let py = self.pointer.1 as f32;
@@ -1928,6 +1984,7 @@ impl ShotState {
     }
 }
 
+#[cfg(windows)]
 fn flush_paint(hwnd: HWND, should_flush: bool) {
     if should_flush {
         unsafe {
@@ -1936,6 +1993,7 @@ fn flush_paint(hwnd: HWND, should_flush: bool) {
     }
 }
 
+#[cfg(windows)]
 fn run_copy() {
     let exported = SHOT_STATE.with(|cell| {
         cell.borrow_mut().as_mut().and_then(|st| {
@@ -1952,6 +2010,7 @@ fn run_copy() {
     close_editor();
 }
 
+#[cfg(windows)]
 fn run_save() {
     let exported = SHOT_STATE.with(|cell| {
         cell.borrow_mut().as_mut().and_then(|st| {
@@ -1977,6 +2036,7 @@ fn run_save() {
     }
 }
 
+#[cfg(windows)]
 fn run_custom_color(hwnd: HWND) {
     let init = SHOT_STATE.with(|cell| {
         cell.borrow()
@@ -2019,6 +2079,7 @@ fn hiword_i16(l: isize) -> i32 {
     ((l >> 16) as u16) as i16 as i32
 }
 
+#[cfg(windows)]
 unsafe extern "system" fn shot_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2056,513 +2117,19 @@ unsafe extern "system" fn shot_wnd_proc(
             let _ = EndPaint(hwnd, &ps);
             return LRESULT(0);
         }
-        WM_LBUTTONDBLCLK => {
-            let x = loword_i16(lparam.0);
-            let y = hiword_i16(lparam.0);
-            let should_copy = SHOT_STATE.with(|cell| {
-                let guard = cell.borrow();
-                let Some(st) = guard.as_ref() else { return false; };
-                if st.tool != ShotTool::None || st.ui_hits.iter().any(|h| h.contains(x as f32, y as f32)) {
-                    return false;
-                }
-                if let Some([x0, y0, x1, y1]) = st.sel {
-                    return x >= x0 && x <= x1 && y >= y0 && y <= y1;
-                }
-                false
-            });
-            if should_copy {
-                run_copy();
-            }
-            return LRESULT(0);
-        }
-        WM_LBUTTONDOWN => {
-            let x = loword_i16(lparam.0);
-            let y = hiword_i16(lparam.0);
-            let mut do_copy = false;
-            let mut do_save = false;
-            let mut do_close = false;
-            let mut do_custom_color = false;
-
-            let should_flush = SHOT_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let Some(st) = guard.as_mut() else { return false; };
-                st.pointer = (x, y);
-
-                if let Some(hit) = st.ui_hits.iter().rev().find(|h| h.contains(x as f32, y as f32)) {
-                    match hit.action {
-                        UiAction::BarBg => return false,
-                        UiAction::Tool(t) => st.select_tool(t),
-                        UiAction::TogglePalette => {
-                            st.sizes_open = false;
-                            st.palette_open = !st.palette_open;
-                            st.chrome_dirty = true;
-                        }
-                        UiAction::ToggleSizes => {
-                            st.palette_open = false;
-                            st.sizes_open = !st.sizes_open;
-                            st.chrome_dirty = true;
-                        }
-                        UiAction::PickColor(c) => st.set_color(c, true),
-                        UiAction::CustomColor => do_custom_color = true,
-                        UiAction::PickSize(i) => {
-                            st.set_size_idx(i);
-                            st.sizes_open = false;
-                        }
-                        UiAction::Undo => {
-                            st.commit_typing();
-                            st.annotations.pop();
-                            st.annot_dirty = true;
-                            st.chrome_dirty = true;
-                        }
-                        UiAction::Copy => do_copy = true,
-                        UiAction::Save => do_save = true,
-                        UiAction::Close => do_close = true,
-                    }
-                    return st.schedule_repaint(false, true);
-                }
-
-                let had_popup = st.palette_open || st.sizes_open;
-                if had_popup {
-                    st.palette_open = false;
-                    st.sizes_open = false;
-                    st.chrome_dirty = true;
-                }
-
-                if st.typing_text.is_some() {
-                    st.commit_typing();
-                    if st.tool == ShotTool::Text {
-                        return st.schedule_repaint(false, true);
-                    }
-                }
-
-                if let Some(sel) = st.sel {
-                    if let Some(h) = st.hit_handle(x as f32, y as f32) {
-                        st.drag_mode = DragMode::Resizing(h);
-                        st.drag_start = (x, y);
-                        st.sel_origin = sel;
-                        let _ = SetCapture(hwnd);
-                        return if had_popup {
-                            st.schedule_repaint(false, true)
-                        } else {
-                            false
-                        };
-                    }
-                    if x >= sel[0] && x <= sel[2] && y >= sel[1] && y <= sel[3] {
-                        if matches!(st.tool, ShotTool::None | ShotTool::Text) {
-                            if let Some(idx) = st.text_hit_at(x as f32, y as f32) {
-                                if let Annotation::Text { x: tx, y: ty, .. } = st.annotations[idx] {
-                                    st.drag_mode = DragMode::MovingText {
-                                        index: idx,
-                                        orig_x: tx.round() as i32,
-                                        orig_y: ty.round() as i32,
-                                        moved: false,
-                                    };
-                                    st.drag_start = (x, y);
-                                    let _ = SetCapture(hwnd);
-                                    return if had_popup {
-                                        st.schedule_repaint(false, true)
-                                    } else {
-                                        false
-                                    };
-                                }
-                            }
-                        }
-
-                        if st.tool == ShotTool::Text {
-                            st.typing_text = Some(ActiveTextEdit {
-                                x: x as f32,
-                                y: y as f32,
-                                text: String::new(),
-                                color: st.color,
-                                size: st.text_size(),
-                            });
-                            st.annot_dirty = true;
-                            return st.schedule_repaint(false, true);
-                        }
-
-                        if st.tool == ShotTool::None {
-                            st.drag_mode = DragMode::MovingSel;
-                            st.drag_start = (x, y);
-                            st.sel_origin = sel;
-                            let _ = SetCapture(hwnd);
-                            return if had_popup {
-                                st.schedule_repaint(false, true)
-                            } else {
-                                false
-                            };
-                        }
-
-                        let w = st.stroke_width();
-                        let fx = x as f32;
-                        let fy = y as f32;
-                        st.active_annot = Some(match st.tool {
-                            ShotTool::Brush => Annotation::Brush { pts: vec![(fx, fy)], color: st.color, width: w },
-                            ShotTool::Line => Annotation::Line { x0: fx, y0: fy, x1: fx, y1: fy, color: st.color, width: w, arrow: false },
-                            ShotTool::Arrow => Annotation::Line { x0: fx, y0: fy, x1: fx, y1: fy, color: st.color, width: w, arrow: true },
-                            ShotTool::Rect => Annotation::Rect { x0: fx, y0: fy, x1: fx, y1: fy, color: st.color, width: w, filled: false },
-                            ShotTool::Fill => Annotation::Rect { x0: fx, y0: fy, x1: fx, y1: fy, color: st.color, width: w, filled: true },
-                            ShotTool::Pixelate => Annotation::Pixelate { x0: fx, y0: fy, x1: fx, y1: fy, block: st.pixel_block() },
-                            ShotTool::None | ShotTool::Text => unreachable!(),
-                        });
-                        st.annot_dirty = true;
-                        st.drag_mode = DragMode::Drawing;
-                        st.drag_start = (x, y);
-                        let _ = SetCapture(hwnd);
-                        return st.schedule_repaint(false, true);
-                    }
-                }
-
-                let had_sel = st.sel.is_some();
-                st.drag_mode = DragMode::Selecting;
-                st.drag_start = (x, y);
-                st.sel = Some([x, y, x, y]);
-                let _ = SetCapture(hwnd);
-                st.schedule_repaint(!had_sel, true)
-            });
-
-            if do_close {
-                close_editor();
-            } else if do_copy {
-                run_copy();
-            } else if do_save {
-                run_save();
-            } else if do_custom_color {
-                run_custom_color(hwnd);
-            } else {
-                flush_paint(hwnd, should_flush);
-            }
-            return LRESULT(0);
-        }
-        WM_MOUSEMOVE => {
-            let x = loword_i16(lparam.0);
-            let y = hiword_i16(lparam.0);
-            let should_flush = SHOT_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let Some(st) = guard.as_mut() else { return false; };
-                let prev_ptr = st.pointer;
-                st.pointer = (x, y);
-
-                match st.drag_mode {
-                    DragMode::None => {
-                        if st.sel.is_none() {
-                            let prev_m = monitor_at_pt(&st.capture, prev_ptr.0, prev_ptr.1);
-                            let cur_m = monitor_at_pt(&st.capture, x, y);
-                            if prev_m.x != cur_m.x || prev_m.y != cur_m.y {
-                                return st.schedule_repaint(true, true);
-                            }
-                            return false;
-                        }
-                        let cur_hit = st
-                            .ui_hits
-                            .iter()
-                            .rev()
-                            .find(|h| h.contains(x as f32, y as f32))
-                            .map(|h| h.action)
-                            .filter(|a| !matches!(a, UiAction::BarBg));
-                        if cur_hit != st.hovered_action {
-                            st.hovered_action = cur_hit;
-                            st.chrome_dirty = true;
-                            return st.schedule_repaint(false, true);
-                        }
-                        return false;
-                    }
-                    DragMode::Selecting => {
-                        let sx = st.drag_start.0;
-                        let sy = st.drag_start.1;
-                        st.sel = Some([sx.min(x), sy.min(y), sx.max(x), sy.max(y)]);
-                    }
-                    DragMode::MovingSel => {
-                        let dx = x - st.drag_start.0;
-                        let dy = y - st.drag_start.1;
-                        let [ox0, oy0, ox1, oy1] = st.sel_origin;
-                        let w = ox1 - ox0;
-                        let h = oy1 - oy0;
-                        let nx0 = (ox0 + dx).clamp(0, (st.capture.width - w).max(0));
-                        let ny0 = (oy0 + dy).clamp(0, (st.capture.height - h).max(0));
-                        st.sel = Some([nx0, ny0, nx0 + w, ny0 + h]);
-                        if st.has_any_annotations() {
-                            st.annot_dirty = true;
-                        }
-                    }
-                    DragMode::Resizing(handle) => {
-                        let [mut x0, mut y0, mut x1, mut y1] = st.sel_origin;
-                        match handle {
-                            0 => { x0 = x; y0 = y; }
-                            1 => { y0 = y; }
-                            2 => { x1 = x; y0 = y; }
-                            3 => { x1 = x; }
-                            4 => { x1 = x; y1 = y; }
-                            5 => { y1 = y; }
-                            6 => { x0 = x; y1 = y; }
-                            _ => { x0 = x; }
-                        }
-                        st.sel = Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
-                        if st.has_any_annotations() {
-                            st.annot_dirty = true;
-                        }
-                    }
-                    DragMode::MovingText { index, orig_x, orig_y, moved } => {
-                        let dx = x - st.drag_start.0;
-                        let dy = y - st.drag_start.1;
-                        let now_moved = moved || ((dx as f32).hypot(dy as f32) > 2.0 * st.dpi_scale);
-                        st.drag_mode = DragMode::MovingText { index, orig_x, orig_y, moved: now_moved };
-                        if let Some(Annotation::Text { x: tx, y: ty, .. }) = st.annotations.get_mut(index) {
-                            *tx = (orig_x + dx) as f32;
-                            *ty = (orig_y + dy) as f32;
-                            st.annot_dirty = true;
-                        }
-                    }
-                    DragMode::Drawing => {
-                        let fx = x as f32;
-                        let fy = y as f32;
-                        if let Some(ref mut a) = st.active_annot {
-                            match a {
-                                Annotation::Brush { pts, .. } => pts.push((fx, fy)),
-                                Annotation::Line { x0, y0, x1, y1, .. } => {
-                                    let (sx, sy) = snap_angle(*x0, *y0, fx, fy);
-                                    *x1 = sx;
-                                    *y1 = sy;
-                                }
-                                Annotation::Rect { x0, y0, x1, y1, filled, .. } => {
-                                    let (sx, sy) = if *filled { (fx, fy) } else { snap_square(*x0, *y0, fx, fy) };
-                                    *x1 = sx;
-                                    *y1 = sy;
-                                }
-                                Annotation::Pixelate { x1, y1, .. } => {
-                                    *x1 = fx;
-                                    *y1 = fy;
-                                }
-                                Annotation::Text { .. } => {}
-                            }
-                            st.annot_dirty = true;
-                        }
-                    }
-                }
-                // 120Hz throttled flush: prevents WM_PAINT starvation on 1000Hz mice AND keeps CPU near 0%!
-                st.schedule_repaint(false, false)
-            });
-            flush_paint(hwnd, should_flush);
-            return LRESULT(0);
-        }
-        WM_LBUTTONUP => {
-            let x = loword_i16(lparam.0);
-            let y = hiword_i16(lparam.0);
-            let _ = ReleaseCapture();
-            let should_flush = SHOT_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
-                let Some(st) = guard.as_mut() else { return false; };
-                let prev = st.drag_mode;
-                st.drag_mode = DragMode::None;
-
-                match prev {
-                    DragMode::Selecting => {
-                        let small = st
-                            .sel
-                            .map(|[x0, y0, x1, y1]| (x1 - x0).abs() < 4 || (y1 - y0).abs() < 4)
-                            .unwrap_or(true);
-                        if small {
-                            let mon = monitor_at_pt(&st.capture, x, y);
-                            st.sel = Some([mon.x, mon.y, mon.x + mon.w, mon.y + mon.h]);
-                        }
-                        if let Some(s) = st.sel {
-                            st.sel = Some(st.clamp_sel(s));
-                        }
-                    }
-                    DragMode::Resizing(_) => {
-                        if let Some(s) = st.sel {
-                            if (s[2] - s[0]).abs() < 4 || (s[3] - s[1]).abs() < 4 {
-                                st.sel = Some(st.sel_origin);
-                            } else {
-                                st.sel = Some(st.clamp_sel(s));
-                            }
-                        }
-                        if st.has_any_annotations() {
-                            st.annot_dirty = true;
-                        }
-                    }
-                    DragMode::MovingText { index, moved, .. } => {
-                        if !moved && st.tool == ShotTool::Text && index < st.annotations.len() {
-                            if let Annotation::Text { x: tx, y: ty, text, color, size } = st.annotations.remove(index) {
-                                st.typing_text = Some(ActiveTextEdit { x: tx, y: ty, text, color, size });
-                                st.annot_dirty = true;
-                            }
-                        }
-                    }
-                    DragMode::Drawing => {
-                        if let Some(a) = st.active_annot.take() {
-                            let tiny = match &a {
-                                Annotation::Line { x0, y0, x1, y1, .. }
-                                | Annotation::Rect { x0, y0, x1, y1, .. }
-                                | Annotation::Pixelate { x0, y0, x1, y1, .. } => (*x1 - *x0).hypot(*y1 - *y0) < 3.0,
-                                _ => false,
-                            };
-                            if !tiny {
-                                st.annotations.push(a);
-                                st.chrome_dirty = true;
-                            }
-                            st.annot_dirty = true;
-                        }
-                    }
-                    _ => {}
-                }
-                st.schedule_repaint(false, true)
-            });
-            flush_paint(hwnd, should_flush);
-            return LRESULT(0);
-        }
-        WM_RBUTTONDOWN => {
-            close_editor();
-            return LRESULT(0);
-        }
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) as u16) as i16;
-            let should_flush = SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if st.sel.is_none() {
-                        return false;
-                    }
-                    if delta > 0 {
-                        st.set_size_idx(st.size_idx + 1);
-                    } else if st.size_idx > 0 {
-                        st.set_size_idx(st.size_idx - 1);
-                    }
-                    st.schedule_repaint(false, true)
-                } else {
-                    false
-                }
-            });
-            flush_paint(hwnd, should_flush);
-            return LRESULT(0);
-        }
-        WM_CHAR => {
-            let ch = wparam.0 as u32;
-            let should_flush = SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if let Some(ref mut te) = st.typing_text {
-                        if ch == 8 {
-                            te.text.pop();
-                        } else if ch >= 32 && ch != 127 {
-                            if let Some(c) = char::from_u32(ch) {
-                                te.text.push(c);
-                            }
-                        }
-                        st.annot_dirty = true;
-                        return st.schedule_repaint(false, true);
-                    }
-                }
-                false
-            });
-            flush_paint(hwnd, should_flush);
-            return LRESULT(0);
-        }
-        WM_KEYDOWN => {
-            let vk = wparam.0 as u32;
-            let ctrl = ctrl_down();
-            let shift = shift_down();
-
-            let (handled_text, text_flush) = SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if st.typing_text.is_some() {
-                        if vk == 0x1B {
-                            st.typing_text = None;
-                            st.annot_dirty = true;
-                            return (true, st.schedule_repaint(false, true));
-                        }
-                        if vk == 0x0D {
-                            if shift {
-                                if let Some(ref mut te) = st.typing_text {
-                                    te.text.push('\n');
-                                }
-                            } else {
-                                st.commit_typing();
-                            }
-                            st.annot_dirty = true;
-                            return (true, st.schedule_repaint(false, true));
-                        }
-                        return (true, false);
-                    }
-                }
-                (false, false)
-            });
-            if handled_text {
-                flush_paint(hwnd, text_flush);
-                return LRESULT(0);
-            }
-
-            if vk == 0x1B {
-                close_editor();
-                return LRESULT(0);
-            }
-            if vk == 0x0D {
-                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
-                if has_sel {
-                    run_copy();
-                } else {
-                    let should_flush = SHOT_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            let mon = monitor_at_pt(&st.capture, st.pointer.0, st.pointer.1);
-                            st.sel = Some([mon.x, mon.y, mon.x + mon.w, mon.y + mon.h]);
-                            st.schedule_repaint(true, true)
-                        } else {
-                            false
-                        }
-                    });
-                    flush_paint(hwnd, should_flush);
-                }
-                return LRESULT(0);
-            }
-            if ctrl && vk == b'C' as u32 {
-                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
-                if has_sel {
-                    run_copy();
-                }
-                return LRESULT(0);
-            }
-            if ctrl && vk == b'S' as u32 {
-                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
-                if has_sel {
-                    run_save();
-                }
-                return LRESULT(0);
-            }
-            if ctrl && vk == b'Z' as u32 {
-                let should_flush = SHOT_STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.annotations.pop();
-                        st.annot_dirty = true;
-                        st.chrome_dirty = true;
-                        st.schedule_repaint(false, true)
-                    } else {
-                        false
-                    }
-                });
-                flush_paint(hwnd, should_flush);
-                return LRESULT(0);
-            }
-            if !ctrl {
-                let mapped = match vk {
-                    0x42 => Some(ShotTool::Brush),
-                    0x4C => Some(ShotTool::Line),
-                    0x41 => Some(ShotTool::Arrow),
-                    0x46 => Some(ShotTool::Rect),
-                    0x52 => Some(ShotTool::Fill),
-                    0x50 => Some(ShotTool::Pixelate),
-                    0x54 => Some(ShotTool::Text),
-                    _ => None,
-                };
-                if let Some(t) = mapped {
-                    let should_flush = SHOT_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            if st.sel.is_some() {
-                                st.select_tool(t);
-                                return st.schedule_repaint(false, true);
-                            }
-                        }
-                        false
-                    });
-                    flush_paint(hwnd, should_flush);
-                }
-            }
+        WM_LBUTTONDBLCLK | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MOUSEWHEEL | WM_CHAR | WM_KEYDOWN => {
+            let input = match msg {
+            WM_LBUTTONDBLCLK => EditorInput::Double,
+            WM_LBUTTONDOWN => EditorInput::Down,
+            WM_MOUSEMOVE => EditorInput::Move,
+            WM_LBUTTONUP => EditorInput::Up,
+            WM_RBUTTONDOWN => EditorInput::Cancel,
+            WM_MOUSEWHEEL => EditorInput::Wheel,
+            WM_CHAR => EditorInput::Text,
+            WM_KEYDOWN => EditorInput::Key,
+                _ => unreachable!(),
+            };
+            editor_input(hwnd,input,loword_i16(lparam.0),hiword_i16(lparam.0),wparam.0);
             return LRESULT(0);
         }
         WM_DESTROY => {
@@ -2576,7 +2143,10 @@ unsafe extern "system" fn shot_wnd_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-#[cfg(test)]
+#[cfg(target_os = "macos")]
+include!("macos/editor.rs");
+
+#[cfg(all(test,windows))]
 mod tests {
     use super::*;
     use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
@@ -2743,5 +2313,522 @@ mod tests {
             SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
         }
         assert!(!is_open(), "editor must be closed after Esc");
+    }
+}
+
+enum EditorInput {Double,Down,Move,Up,Cancel,Wheel,Text,Key}
+#[cfg(windows)]
+type EditorWindow = HWND;
+#[cfg(target_os = "macos")]
+type EditorWindow = ();
+fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
+    match input {
+        EditorInput::Double => {
+            let should_copy = SHOT_STATE.with(|cell| {
+                let guard = cell.borrow();
+                let Some(st) = guard.as_ref() else { return false; };
+                if st.tool != ShotTool::None || st.ui_hits.iter().any(|h| h.contains(x as f32, y as f32)) {
+                    return false;
+                }
+                if let Some([x0, y0, x1, y1]) = st.sel {
+                    return x >= x0 && x <= x1 && y >= y0 && y <= y1;
+                }
+                false
+            });
+            if should_copy {
+                run_copy();
+            }
+            return;
+        }
+        EditorInput::Down => {
+            let mut do_copy = false;
+            let mut do_save = false;
+            let mut do_close = false;
+            let mut do_custom_color = false;
+
+            let should_flush = SHOT_STATE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let Some(st) = guard.as_mut() else { return false; };
+                st.pointer = (x, y);
+
+                if let Some(hit) = st.ui_hits.iter().rev().find(|h| h.contains(x as f32, y as f32)) {
+                    match hit.action {
+                        UiAction::BarBg => return false,
+                        UiAction::Tool(t) => st.select_tool(t),
+                        UiAction::TogglePalette => {
+                            st.sizes_open = false;
+                            st.palette_open = !st.palette_open;
+                            st.chrome_dirty = true;
+                        }
+                        UiAction::ToggleSizes => {
+                            st.palette_open = false;
+                            st.sizes_open = !st.sizes_open;
+                            st.chrome_dirty = true;
+                        }
+                        UiAction::PickColor(c) => st.set_color(c, true),
+                        UiAction::CustomColor => do_custom_color = true,
+                        UiAction::PickSize(i) => {
+                            st.set_size_idx(i);
+                            st.sizes_open = false;
+                        }
+                        UiAction::Undo => {
+                            st.commit_typing();
+                            st.annotations.pop();
+                            st.annot_dirty = true;
+                            st.chrome_dirty = true;
+                        }
+                        UiAction::Copy => do_copy = true,
+                        UiAction::Save => do_save = true,
+                        UiAction::Close => do_close = true,
+                    }
+                    return st.schedule_repaint(false, true);
+                }
+
+                let had_popup = st.palette_open || st.sizes_open;
+                if had_popup {
+                    st.palette_open = false;
+                    st.sizes_open = false;
+                    st.chrome_dirty = true;
+                }
+
+                if st.typing_text.is_some() {
+                    st.commit_typing();
+                    if st.tool == ShotTool::Text {
+                        return st.schedule_repaint(false, true);
+                    }
+                }
+
+                if let Some(sel) = st.sel {
+                    if let Some(h) = st.hit_handle(x as f32, y as f32) {
+                        st.drag_mode = DragMode::Resizing(h);
+                        st.drag_start = (x, y);
+                        st.sel_origin = sel;
+                        #[cfg(windows)]
+                        unsafe { let _ = SetCapture(hwnd); }
+                        return if had_popup {
+                            st.schedule_repaint(false, true)
+                        } else {
+                            false
+                        };
+                    }
+                    if x >= sel[0] && x <= sel[2] && y >= sel[1] && y <= sel[3] {
+                        if matches!(st.tool, ShotTool::None | ShotTool::Text) {
+                            if let Some(idx) = st.text_hit_at(x as f32, y as f32) {
+                                if let Annotation::Text { x: tx, y: ty, .. } = st.annotations[idx] {
+                                    st.drag_mode = DragMode::MovingText {
+                                        index: idx,
+                                        orig_x: tx.round() as i32,
+                                        orig_y: ty.round() as i32,
+                                        moved: false,
+                                    };
+                                    st.drag_start = (x, y);
+                                    #[cfg(windows)]
+                                    unsafe { let _ = SetCapture(hwnd); }
+                                    return if had_popup {
+                                        st.schedule_repaint(false, true)
+                                    } else {
+                                        false
+                                    };
+                                }
+                            }
+                        }
+
+                        if st.tool == ShotTool::Text {
+                            st.typing_text = Some(ActiveTextEdit {
+                                x: x as f32,
+                                y: y as f32,
+                                text: String::new(),
+                                color: st.color,
+                                size: st.text_size(),
+                            });
+                            st.annot_dirty = true;
+                            return st.schedule_repaint(false, true);
+                        }
+
+                        if st.tool == ShotTool::None {
+                            st.drag_mode = DragMode::MovingSel;
+                            st.drag_start = (x, y);
+                            st.sel_origin = sel;
+                            #[cfg(windows)]
+                            unsafe { let _ = SetCapture(hwnd); }
+                            return if had_popup {
+                                st.schedule_repaint(false, true)
+                            } else {
+                                false
+                            };
+                        }
+
+                        let w = st.stroke_width();
+                        let fx = x as f32;
+                        let fy = y as f32;
+                        st.active_annot = Some(match st.tool {
+                            ShotTool::Brush => Annotation::Brush { pts: vec![(fx, fy)], color: st.color, width: w },
+                            ShotTool::Line => Annotation::Line { x0: fx, y0: fy, x1: fx, y1: fy, color: st.color, width: w, arrow: false },
+                            ShotTool::Arrow => Annotation::Line { x0: fx, y0: fy, x1: fx, y1: fy, color: st.color, width: w, arrow: true },
+                            ShotTool::Rect => Annotation::Rect { x0: fx, y0: fy, x1: fx, y1: fy, color: st.color, width: w, filled: false },
+                            ShotTool::Fill => Annotation::Rect { x0: fx, y0: fy, x1: fx, y1: fy, color: st.color, width: w, filled: true },
+                            ShotTool::Pixelate => Annotation::Pixelate { x0: fx, y0: fy, x1: fx, y1: fy, block: st.pixel_block() },
+                            ShotTool::None | ShotTool::Text => unreachable!(),
+                        });
+                        st.annot_dirty = true;
+                        st.drag_mode = DragMode::Drawing;
+                        st.drag_start = (x, y);
+                        #[cfg(windows)]
+                        unsafe { let _ = SetCapture(hwnd); }
+                        return st.schedule_repaint(false, true);
+                    }
+                }
+
+                let had_sel = st.sel.is_some();
+                st.drag_mode = DragMode::Selecting;
+                st.drag_start = (x, y);
+                st.sel = Some([x, y, x, y]);
+                #[cfg(windows)]
+                unsafe { let _ = SetCapture(hwnd); }
+                st.schedule_repaint(!had_sel, true)
+            });
+
+            if do_close {
+                close_editor();
+            } else if do_copy {
+                run_copy();
+            } else if do_save {
+                run_save();
+            } else if do_custom_color {
+                run_custom_color(hwnd);
+            } else {
+                flush_paint(hwnd, should_flush);
+            }
+            return;
+        }
+        EditorInput::Move => {
+            let should_flush = SHOT_STATE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let Some(st) = guard.as_mut() else { return false; };
+                let prev_ptr = st.pointer;
+                st.pointer = (x, y);
+
+                match st.drag_mode {
+                    DragMode::None => {
+                        if st.sel.is_none() {
+                            let prev_m = monitor_at_pt(&st.capture, prev_ptr.0, prev_ptr.1);
+                            let cur_m = monitor_at_pt(&st.capture, x, y);
+                            if prev_m.x != cur_m.x || prev_m.y != cur_m.y {
+                                return st.schedule_repaint(true, true);
+                            }
+                            return false;
+                        }
+                        let cur_hit = st
+                            .ui_hits
+                            .iter()
+                            .rev()
+                            .find(|h| h.contains(x as f32, y as f32))
+                            .map(|h| h.action)
+                            .filter(|a| !matches!(a, UiAction::BarBg));
+                        if cur_hit != st.hovered_action {
+                            st.hovered_action = cur_hit;
+                            st.chrome_dirty = true;
+                            return st.schedule_repaint(false, true);
+                        }
+                        return false;
+                    }
+                    DragMode::Selecting => {
+                        let sx = st.drag_start.0;
+                        let sy = st.drag_start.1;
+                        st.sel = Some([sx.min(x), sy.min(y), sx.max(x), sy.max(y)]);
+                    }
+                    DragMode::MovingSel => {
+                        let dx = x - st.drag_start.0;
+                        let dy = y - st.drag_start.1;
+                        let [ox0, oy0, ox1, oy1] = st.sel_origin;
+                        let w = ox1 - ox0;
+                        let h = oy1 - oy0;
+                        let nx0 = (ox0 + dx).clamp(0, (st.capture.width - w).max(0));
+                        let ny0 = (oy0 + dy).clamp(0, (st.capture.height - h).max(0));
+                        st.sel = Some([nx0, ny0, nx0 + w, ny0 + h]);
+                        if st.has_any_annotations() {
+                            st.annot_dirty = true;
+                        }
+                    }
+                    DragMode::Resizing(handle) => {
+                        let [mut x0, mut y0, mut x1, mut y1] = st.sel_origin;
+                        match handle {
+                            0 => { x0 = x; y0 = y; }
+                            1 => { y0 = y; }
+                            2 => { x1 = x; y0 = y; }
+                            3 => { x1 = x; }
+                            4 => { x1 = x; y1 = y; }
+                            5 => { y1 = y; }
+                            6 => { x0 = x; y1 = y; }
+                            _ => { x0 = x; }
+                        }
+                        st.sel = Some([x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)]);
+                        if st.has_any_annotations() {
+                            st.annot_dirty = true;
+                        }
+                    }
+                    DragMode::MovingText { index, orig_x, orig_y, moved } => {
+                        let dx = x - st.drag_start.0;
+                        let dy = y - st.drag_start.1;
+                        let now_moved = moved || ((dx as f32).hypot(dy as f32) > 2.0 * st.dpi_scale);
+                        st.drag_mode = DragMode::MovingText { index, orig_x, orig_y, moved: now_moved };
+                        if let Some(Annotation::Text { x: tx, y: ty, .. }) = st.annotations.get_mut(index) {
+                            *tx = (orig_x + dx) as f32;
+                            *ty = (orig_y + dy) as f32;
+                            st.annot_dirty = true;
+                        }
+                    }
+                    DragMode::Drawing => {
+                        let fx = x as f32;
+                        let fy = y as f32;
+                        if let Some(ref mut a) = st.active_annot {
+                            match a {
+                                Annotation::Brush { pts, .. } => pts.push((fx, fy)),
+                                Annotation::Line { x0, y0, x1, y1, .. } => {
+                                    let (sx, sy) = snap_angle(*x0, *y0, fx, fy);
+                                    *x1 = sx;
+                                    *y1 = sy;
+                                }
+                                Annotation::Rect { x0, y0, x1, y1, filled, .. } => {
+                                    let (sx, sy) = if *filled { (fx, fy) } else { snap_square(*x0, *y0, fx, fy) };
+                                    *x1 = sx;
+                                    *y1 = sy;
+                                }
+                                Annotation::Pixelate { x1, y1, .. } => {
+                                    *x1 = fx;
+                                    *y1 = fy;
+                                }
+                                Annotation::Text { .. } => {}
+                            }
+                            st.annot_dirty = true;
+                        }
+                    }
+                }
+                // 120Hz throttled flush: prevents WM_PAINT starvation on 1000Hz mice AND keeps CPU near 0%!
+                st.schedule_repaint(false, false)
+            });
+            flush_paint(hwnd, should_flush);
+            return;
+        }
+        EditorInput::Up => {
+            #[cfg(windows)]
+            unsafe { let _ = ReleaseCapture(); }
+            let should_flush = SHOT_STATE.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let Some(st) = guard.as_mut() else { return false; };
+                let prev = st.drag_mode;
+                st.drag_mode = DragMode::None;
+
+                match prev {
+                    DragMode::Selecting => {
+                        let small = st
+                            .sel
+                            .map(|[x0, y0, x1, y1]| (x1 - x0).abs() < 4 || (y1 - y0).abs() < 4)
+                            .unwrap_or(true);
+                        if small {
+                            let mon = monitor_at_pt(&st.capture, x, y);
+                            st.sel = Some([mon.x, mon.y, mon.x + mon.w, mon.y + mon.h]);
+                        }
+                        if let Some(s) = st.sel {
+                            st.sel = Some(st.clamp_sel(s));
+                        }
+                    }
+                    DragMode::Resizing(_) => {
+                        if let Some(s) = st.sel {
+                            if (s[2] - s[0]).abs() < 4 || (s[3] - s[1]).abs() < 4 {
+                                st.sel = Some(st.sel_origin);
+                            } else {
+                                st.sel = Some(st.clamp_sel(s));
+                            }
+                        }
+                        if st.has_any_annotations() {
+                            st.annot_dirty = true;
+                        }
+                    }
+                    DragMode::MovingText { index, moved, .. } => {
+                        if !moved && st.tool == ShotTool::Text && index < st.annotations.len() {
+                            if let Annotation::Text { x: tx, y: ty, text, color, size } = st.annotations.remove(index) {
+                                st.typing_text = Some(ActiveTextEdit { x: tx, y: ty, text, color, size });
+                                st.annot_dirty = true;
+                            }
+                        }
+                    }
+                    DragMode::Drawing => {
+                        if let Some(a) = st.active_annot.take() {
+                            let tiny = match &a {
+                                Annotation::Line { x0, y0, x1, y1, .. }
+                                | Annotation::Rect { x0, y0, x1, y1, .. }
+                                | Annotation::Pixelate { x0, y0, x1, y1, .. } => (*x1 - *x0).hypot(*y1 - *y0) < 3.0,
+                                _ => false,
+                            };
+                            if !tiny {
+                                st.annotations.push(a);
+                                st.chrome_dirty = true;
+                            }
+                            st.annot_dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+                st.schedule_repaint(false, true)
+            });
+            flush_paint(hwnd, should_flush);
+            return;
+        }
+        EditorInput::Cancel => {
+            close_editor();
+            return;
+        }
+        EditorInput::Wheel => {
+            let delta = ((value >> 16) as u16) as i16;
+            let should_flush = SHOT_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    if st.sel.is_none() {
+                        return false;
+                    }
+                    if delta > 0 {
+                        st.set_size_idx(st.size_idx + 1);
+                    } else if st.size_idx > 0 {
+                        st.set_size_idx(st.size_idx - 1);
+                    }
+                    st.schedule_repaint(false, true)
+                } else {
+                    false
+                }
+            });
+            flush_paint(hwnd, should_flush);
+            return;
+        }
+        EditorInput::Text => {
+            let ch = value as u32;
+            let should_flush = SHOT_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    if let Some(ref mut te) = st.typing_text {
+                        if ch == 8 {
+                            te.text.pop();
+                        } else if ch >= 32 && ch != 127 {
+                            if let Some(c) = char::from_u32(ch) {
+                                te.text.push(c);
+                            }
+                        }
+                        st.annot_dirty = true;
+                        return st.schedule_repaint(false, true);
+                    }
+                }
+                false
+            });
+            flush_paint(hwnd, should_flush);
+            return;
+        }
+        EditorInput::Key => {
+            let vk = value as u32;
+            let ctrl = ctrl_down();
+            let shift = shift_down();
+
+            let (handled_text, text_flush) = SHOT_STATE.with(|cell| {
+                if let Some(st) = cell.borrow_mut().as_mut() {
+                    if st.typing_text.is_some() {
+                        if vk == 0x1B {
+                            st.typing_text = None;
+                            st.annot_dirty = true;
+                            return (true, st.schedule_repaint(false, true));
+                        }
+                        if vk == 0x0D {
+                            if shift {
+                                if let Some(ref mut te) = st.typing_text {
+                                    te.text.push('\n');
+                                }
+                            } else {
+                                st.commit_typing();
+                            }
+                            st.annot_dirty = true;
+                            return (true, st.schedule_repaint(false, true));
+                        }
+                        return (true, false);
+                    }
+                }
+                (false, false)
+            });
+            if handled_text {
+                flush_paint(hwnd, text_flush);
+                return;
+            }
+
+            if vk == 0x1B {
+                close_editor();
+                return;
+            }
+            if vk == 0x0D {
+                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
+                if has_sel {
+                    run_copy();
+                } else {
+                    let should_flush = SHOT_STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            let mon = monitor_at_pt(&st.capture, st.pointer.0, st.pointer.1);
+                            st.sel = Some([mon.x, mon.y, mon.x + mon.w, mon.y + mon.h]);
+                            st.schedule_repaint(true, true)
+                        } else {
+                            false
+                        }
+                    });
+                    flush_paint(hwnd, should_flush);
+                }
+                return;
+            }
+            if ctrl && vk == b'C' as u32 {
+                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
+                if has_sel {
+                    run_copy();
+                }
+                return;
+            }
+            if ctrl && vk == b'S' as u32 {
+                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
+                if has_sel {
+                    run_save();
+                }
+                return;
+            }
+            if ctrl && vk == b'Z' as u32 {
+                let should_flush = SHOT_STATE.with(|c| {
+                    if let Some(st) = c.borrow_mut().as_mut() {
+                        st.annotations.pop();
+                        st.annot_dirty = true;
+                        st.chrome_dirty = true;
+                        st.schedule_repaint(false, true)
+                    } else {
+                        false
+                    }
+                });
+                flush_paint(hwnd, should_flush);
+                return;
+            }
+            if !ctrl {
+                let mapped = match vk {
+                    0x42 => Some(ShotTool::Brush),
+                    0x4C => Some(ShotTool::Line),
+                    0x41 => Some(ShotTool::Arrow),
+                    0x46 => Some(ShotTool::Rect),
+                    0x52 => Some(ShotTool::Fill),
+                    0x50 => Some(ShotTool::Pixelate),
+                    0x54 => Some(ShotTool::Text),
+                    _ => None,
+                };
+                if let Some(t) = mapped {
+                    let should_flush = SHOT_STATE.with(|c| {
+                        if let Some(st) = c.borrow_mut().as_mut() {
+                            if st.sel.is_some() {
+                                st.select_tool(t);
+                                return st.schedule_repaint(false, true);
+                            }
+                        }
+                        false
+                    });
+                    flush_paint(hwnd, should_flush);
+                }
+            }
+            return;
+        }
     }
 }
