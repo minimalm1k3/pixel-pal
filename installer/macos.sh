@@ -38,6 +38,13 @@ EOF
 plutil -lint "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict --verbose "$app"
+if [[ "${GITHUB_ACTIONS:-}" == true ]]; then
+    (export HOME="$stage/test-home"
+    mkdir -p "$HOME/Library/Application Support/com.vaban.pixel-pal"
+    echo '{"remoteDisplayEnabled":false,"autoCheckUpdates":false,"audioReactive":false,"notificationsEnabled":false,"hideInFullscreen":false}' > "$HOME/Library/Application Support/com.vaban.pixel-pal/settings.json"
+    "$app/Contents/MacOS/pixel-pal" --smoke-test)
+    rm -rf "$stage/test-home"
+fi
 ln -s /Applications "$stage/Applications"
 hdiutil create -ov -format UDZO -volname "Pixel Pal" -srcfolder "$stage" target/Pixel-Pal.dmg
 hdiutil verify target/Pixel-Pal.dmg

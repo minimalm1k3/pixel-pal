@@ -660,7 +660,7 @@ pub fn open_or_focus(
         let (x,y,w,h) = if quick {
             popup.layout(pet, crate::win_monitor::area(pet.0,pet.1).work,1.)
         } else {
-            (0,0,settings.settings_win_w.unwrap_or(1000) as i32,settings.settings_win_h.unwrap_or(740) as i32)
+            (0,0,settings.settings_win_w.unwrap_or(1000).clamp(680,7680) as i32,settings.settings_win_h.unwrap_or(740).clamp(480,4320) as i32)
         };
         unsafe { pal_panel_open(id,x,y,w,h,settings.is_en()); }
         if !is_files && slot.with_borrow_mut(|slot| {
@@ -2947,7 +2947,7 @@ impl SettingsWindow {
         tg_page_header(
             ui,
             pal,
-            i18n::tr(lang, "Уведомления Windows", "Windows Notifications"),
+            if cfg!(target_os = "macos") { i18n::mac_text(lang,"notifications") } else { i18n::tr(lang, "Уведомления Windows", "Windows Notifications") },
             i18n::tr(
                 lang,
                 "Компаньон отслеживает системные уведомления (Telegram, почта, браузер, система) и кратко показывает их в облачке.",
@@ -2972,7 +2972,7 @@ impl SettingsWindow {
                 changed |= tg_switch_row(
                     ui,
                     pal,
-                    i18n::tr(lang, "Реагировать на уведомления Windows", "React to Windows notifications"),
+                    if cfg!(target_os = "macos") { i18n::mac_text(lang,"react") } else { i18n::tr(lang, "Реагировать на уведомления Windows", "React to Windows notifications") },
                     i18n::tr(lang, "Эмоция + облачко с названием приложения и текстом", "Show an expression and bubble with app name and message"),
                     &mut self.settings.notifications_enabled,
                     false,
@@ -3247,7 +3247,7 @@ impl SettingsWindow {
                 ui.painter().rect_filled(sep_r, 0.0, pal.border);
                 ui.add_space(10.0);
 
-                let btn_label = i18n::tr(lang, "Настройки Windows ↗", "Windows Settings ↗");
+                let btn_label = if cfg!(target_os = "macos") { i18n::mac_text(lang,"keyboard") } else { i18n::tr(lang, "Настройки Windows ↗", "Windows Settings ↗") };
                 let btn_galley = ui.painter().layout_no_wrap(
                     btn_label.to_string(),
                     egui::FontId::proportional(13.5),
@@ -3264,11 +3264,11 @@ impl SettingsWindow {
                             ui.set_width(text_w);
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(i18n::tr(
+                                    RichText::new(if cfg!(target_os = "macos") { i18n::mac_text(lang,"keys") } else { i18n::tr(
                                         lang,
                                         "Чтобы назначить PrtSc, выключи перехват этой клавиши в параметрах клавиатуры Windows.",
                                         "To bind PrintScreen, disable the PrintScreen capture shortcut in Windows Keyboard settings.",
-                                    ))
+                                    ) })
                                     .size(12.0)
                                     .color(pal.ink_muted),
                                 )
@@ -3325,7 +3325,7 @@ impl SettingsWindow {
             if tg_switch_row(
                 ui,
                 pal,
-                i18n::tr(lang, "Запускать вместе с Windows", "Start with Windows"),
+                if cfg!(target_os = "macos") { i18n::mac_text(lang,"login") } else { i18n::tr(lang, "Запускать вместе с Windows", "Start with Windows") },
                 i18n::tr(
                     lang,
                     "Добавляет Pixel Pal в автозагрузку текущего пользователя",
@@ -3449,12 +3449,12 @@ impl SettingsWindow {
                 changed |= tg_switch_row(
                     ui,
                     pal,
-                    i18n::tr(lang, "Стоять на панели задач", "Stand on the Taskbar"),
-                    i18n::tr(
+                    if cfg!(target_os = "macos") { i18n::mac_text(lang,"dock") } else { i18n::tr(lang, "Стоять на панели задач", "Stand on the Taskbar") },
+                    if cfg!(target_os = "macos") { i18n::mac_text(lang,"dock_hint") } else { i18n::tr(
                         lang,
                         "Питомец стоит прямо на нижней панели (если поднять и отпустить — падает обратно)",
                         "Keeps the companion perched on the Windows taskbar (lift and drop to watch it fall back down)",
-                    ),
+                    ) },
                     &mut self.settings.dock_to_taskbar,
                     true,
                 );
@@ -3823,7 +3823,7 @@ impl SettingsWindow {
                     ui,
                     (
                         i18n::tr(lang, "Время работы (Uptime)", "System Uptime"),
-                        i18n::tr(lang, "Сколько прошло с запуска Windows", "Time elapsed since Windows booted"),
+                        if cfg!(target_os = "macos") { i18n::mac_text(lang,"uptime") } else { i18n::tr(lang, "Сколько прошло с запуска Windows", "Time elapsed since Windows booted") },
                         &mut m.uptime,
                     ),
                     None,
@@ -5191,7 +5191,7 @@ impl SettingsWindow {
             }
             let mut parts: Vec<String> = Vec::new();
             if win_key {
-                parts.push("Win".into());
+                parts.push(if cfg!(windows) { "Win" } else { "Cmd" }.into());
             }
             if mods.ctrl {
                 parts.push("Ctrl".into());

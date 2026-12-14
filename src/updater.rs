@@ -1,11 +1,15 @@
 use serde::Deserialize;
+#[cfg(windows)]
 use std::fs;
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
+#[cfg(windows)]
 use std::path::PathBuf;
 use std::process::Command;
 
-use crate::events::{AppEvent, EventBus};
+use crate::events::EventBus;
+#[cfg(windows)]
+use crate::events::AppEvent;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const RELEASES_LATEST_API: &str = "https://api.github.com/repos/vaban-ru/pixel-pal/releases/latest";

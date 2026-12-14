@@ -65,6 +65,7 @@ struct Desktop {
     hud: LayeredSurface,
     menu: LayeredSurface,
     radial: RadialMenuState,
+    finder: crate::cursor_finder::Finder,
     rx: Receiver<AppEvent>,
     shared: Arc<Mutex<AppSettings>>,
     remote: RemoteServerHandle,
@@ -166,6 +167,7 @@ impl Desktop {
             preview,
             force,
             radial: Default::default(),
+            finder: Default::default(),
             last: Instant::now(),
             heartbeat: Instant::now(),
             hidden: true,
@@ -223,7 +225,7 @@ impl Desktop {
             11 => self.open(Some("remote"), None),
             12 | 1003 => self.open(Some("quick"), None),
             13 => self.change(|s| s.dock_to_taskbar = !s.dock_to_taskbar),
-            1004 => self.pet.found_cursor(win_monitor::get_cursor_pos()),
+            1004 => self.finder.requested=true,
             _ => {}
         }
         self.pet.needs_redraw = true;
@@ -461,6 +463,11 @@ impl Desktop {
                 c.hover_leave_at = None;
                 c.needs_redraw = true
             }
+        }
+        if self.finder.tick(&self.ctx, &c.settings.finder,
+            c.compiled_skin.skin.accent.as_deref().unwrap_or("#50a8eb"),p,
+            c.dragging || c.file_drag_over || c.fullscreen || c.activity.activity=="gaming") {
+            c.found_cursor(p);
         }
         let invite = c.settings.memory.consent.is_none();
         let moved = c.tick(wa, p, win_monitor::get_idle_ms());

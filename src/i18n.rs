@@ -798,3 +798,17 @@ pub fn mac_menu(lang: Lang) -> [(i32, &'static str); 13] {
         (9, tr(lang,"Выйти","Quit")),
     ]
 }
+
+pub fn mac_text(lang: Lang, key: &str) -> &'static str {
+    match key {
+        "notifications" => tr(lang, "Уведомления macOS", "macOS notifications"),
+        "react" => tr(lang, "Реагировать на баннеры уведомлений", "React to notification banners"),
+        "keyboard" => tr(lang, "Клавиатура ↗", "Keyboard ↗"),
+        "keys" => tr(lang, "Если сочетание занято, проверь системные сочетания клавиш.", "Check system keyboard shortcuts if a combination is taken."),
+        "login" => tr(lang, "Запускать при входе в систему", "Start at login"),
+        "dock" => tr(lang, "Стоять над Dock", "Stand above the Dock"),
+        "dock_hint" => tr(lang, "Подними питомца и отпусти, чтобы он упал обратно.", "Lift the companion and let go to watch it fall back down."),
+        "uptime" => tr(lang, "Сколько прошло с запуска macOS", "Time since macOS started"),
+        _ => "",
+    }
+}

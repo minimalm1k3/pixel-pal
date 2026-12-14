@@ -182,7 +182,21 @@ char *pal_string(int key) {
             }
             s=[ips componentsJoinedByString:@" "];
         }
-        if(key==3)s=[[[NSWorkspace.sharedWorkspace.runningApplications valueForKey:@"localizedName"] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"SELF != nil AND SELF != %@",NSNull.null]] componentsJoinedByString:@"\n"];
+        if(key==3){
+            NSMutableArray *names=[NSMutableArray new];
+            for(NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications)
+                if(app.localizedName)[names addObject:app.localizedName];
+            s=[names componentsJoinedByString:@"\n"];
+        }
+        if(key==4){
+            pid_t pid=NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier;
+            NSArray *windows=CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly|kCGWindowListExcludeDesktopElements,kCGNullWindowID));
+            for(NSDictionary *win in windows){
+                if([win[@"kCGWindowOwnerPID"] intValue]==pid && [win[@"kCGWindowLayer"] intValue]==0){
+                    s=win[@"kCGWindowName"];break;
+                }
+            }
+        }
         return s?strdup(s.UTF8String):NULL;
     }
 }
@@ -302,6 +316,7 @@ static OSStatus shortcut(EventHandlerCallRef handler,EventRef e,void *user) {
     if(GetEventParameter(e,kEventParamDirectObject,typeEventHotKeyID,NULL,sizeof(key),NULL,&key))return eventNotHandledErr;
     rust_event(10,key.id,0);return noErr;
 }
+bool pal_mouse_pressed(void){return NSEvent.pressedMouseButtons!=0;}
 uint32_t pal_mods(void) {return (uint32_t)(NSEvent.modifierFlags>>16);}
 @interface PalView : NSView <NSDraggingDestination>
 @property int panel;
@@ -409,11 +424,20 @@ void pal_panel_open(int id,int x,int y,int w,int h,bool en){
 - (void)applicationDidFinishLaunching:(NSNotification*)n{
     EventTypeSpec spec={kEventClassKeyboard,kEventHotKeyPressed};
     InstallApplicationEventHandler(shortcut,1,&spec,NULL,NULL);
-    if(!rust_start()){[NSApp terminate:nil];return;}
+    if(!rust_start()){exit(1);}
     statusItem=[NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     statusItem.button.title=@"Pixel Pal";
     extern void rust_menu(void);
     rust_menu();
+    if([NSProcessInfo.processInfo.arguments containsObject:@"--smoke-test"]){
+        rust_event(0,0,0);rust_event(10,2,0);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_SEC),dispatch_get_main_queue(),^{
+            if(!overlays[0].visible || !overlays[0].contentView.layer.contents ||
+               !panels[0].visible || !panels[0].contentView.layer.contents)exit(2);
+            [panels[0] close];
+            [NSApp terminate:nil];
+        });
+    }
     [NSTimer scheduledTimerWithTimeInterval:1./60 repeats:YES block:^(NSTimer *timer){
         rust_event(0,0,0);
     }];

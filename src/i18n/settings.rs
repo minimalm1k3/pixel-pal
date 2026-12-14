@@ -7,6 +7,13 @@ macro_rules! catalog {
         pub(crate) enum Key { $($key,)* }
         impl Key {
             pub(crate) fn text(self, lang: Lang) -> &'static str {
+                #[cfg(target_os = "macos")]
+                match self {
+                    Self::Dock => return super::mac_text(lang, "dock"),
+                    Self::Startup => return super::mac_text(lang, "login"),
+                    Self::Notify => return super::mac_text(lang, "react"),
+                    _ => {}
+                }
                 match self { $(Self::$key => tr(lang, $ru, $en),)* }
             }
             pub(crate) fn terms(self) -> &'static str {

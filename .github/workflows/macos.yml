@@ -7,11 +7,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: macos-${{ github.ref }}
-  cancel-in-progress: true
+  group: macos-latest-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
   mac:
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 45
     env:
       MACOSX_DEPLOYMENT_TARGET: "13.0"

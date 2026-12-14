@@ -52,6 +52,8 @@ pub struct Finder {
     pub requested: bool,
     #[cfg(windows)]
     overlay: Option<(HWND, LayeredSurface)>,
+    #[cfg(target_os = "macos")]
+    overlay: Option<(i32, LayeredSurface)>,
     visible: bool,
 }
 fn shakes(points: &VecDeque<(Instant, i32, i32)>, scale: f32) -> bool {
@@ -87,7 +89,6 @@ fn shakes(points: &VecDeque<(Instant, i32, i32)>, scale: f32) -> bool {
     let (length, turns) = if x.0 >= y.0 { x } else { y };
     turns >= 4 && length >= 400. * scale
 }
-#[cfg(windows)]
 impl Finder {
     pub fn fast(&self) -> bool {
         self.visible || self.moved.is_some_and(|t| t.elapsed().as_millis() < 160)
@@ -97,6 +98,9 @@ impl Finder {
         self.requested = false;
         if self.visible {
             if let Some((h, _)) = &self.overlay {
+                #[cfg(target_os = "macos")]
+                LayeredSurface::hide(*h);
+                #[cfg(windows)]
                 unsafe {
                     let _ = ShowWindow(*h, SW_HIDE);
                 }
@@ -112,7 +116,11 @@ impl Finder {
         p: (i32, i32),
         blocked: bool,
     ) -> bool {
-        if blocked || (!cfg!(test) && unsafe { [1, 2, 4, 5, 6].iter().any(|k| GetAsyncKeyState(*k) < 0) }) {
+        #[cfg(windows)]
+        let pressed = !cfg!(test) && unsafe { [1, 2, 4, 5, 6].iter().any(|k| GetAsyncKeyState(*k) < 0) };
+        #[cfg(target_os = "macos")]
+        let pressed = unsafe { extern "C" {fn pal_mouse_pressed() -> bool;} pal_mouse_pressed() };
+        if blocked || pressed {
             self.hide();
             return false;
         }
@@ -133,13 +141,18 @@ impl Finder {
         if !request && !self.visible && (!self.fast() || self.samples.len() < 6) {
             return false;
         }
+        #[cfg(target_os = "macos")]
+        let d = 1.0f32;
+        #[cfg(windows)]
+        let d = {
         let mut dx = 96;
         let mut dy = 96;
         unsafe {
             let mon = MonitorFromPoint(POINT { x: p.0, y: p.1 }, MONITOR_DEFAULTTONEAREST);
             let _ = GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &mut dx, &mut dy);
         }
-        let d = (dx as f32 / 96.).clamp(0.75, 5.);
+        (dx as f32 / 96.).clamp(0.75, 5.)
+        };
         let trigger = self.start.is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
             && (request || shakes(&self.samples, d * [1.35, 1., 0.72][o.sensitivity.min(2) as usize]));
         if trigger {
@@ -156,6 +169,9 @@ impl Finder {
         }
         let c = (80. * d).ceil() as i32;
         if self.overlay.is_none() {
+            #[cfg(target_os = "macos")]
+            { self.overlay = LayeredSurface::new(ctx, c*2, c*2).ok().map(|s| (3,s)); }
+            #[cfg(windows)]
             unsafe {
                 if let Ok(s) = LayeredSurface::new(ctx, c * 2, c * 2) {
                     if let Ok(h) = CreateWindowExW(
@@ -210,6 +226,12 @@ impl Finder {
                     col,
                 )
             }
+            #[cfg(target_os = "macos")]
+            {
+                s.present(*h, p.0-c, p.1-c, ((1.-t)*850./255.).min(1.), false);
+                self.visible = true;
+            }
+            #[cfg(windows)]
             if s.present_layered(*h, p.0 - c, p.1 - c, ((1. - t) * 850.).min(255.) as u8)
                     .is_ok()
             {
