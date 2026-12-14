@@ -34,18 +34,18 @@ cat > "$app/Contents/Info.plist" <<EOF
 <key>LSUIElement</key><true/>
 <key>NSHighResolutionCapable</key><true/>
 <key>NSLocalNetworkUsageDescription</key><string>Connect Pixel Pal to your Android display over the local network.</string>
-<key>NSAppleEventsUsageDescription</key><string>Show track details and control playback in Music and Spotify.</string>
+<key>NSAppleEventsUsageDescription</key><string>Show track details and control playback in Music, Spotify and VLC.</string>
 </dict></plist>
 EOF
 plutil -lint "$app/Contents/Info.plist"
 mkdir -p "$app/Contents/Resources/ru.lproj" "$app/Contents/Resources/en.lproj"
 cat > "$app/Contents/Resources/ru.lproj/InfoPlist.strings" <<'EOF'
 "NSLocalNetworkUsageDescription" = "Подключение Pixel Pal к экрану Android в локальной сети.";
-"NSAppleEventsUsageDescription" = "Показ названия трека и управление воспроизведением в приложениях «Музыка» и Spotify.";
+"NSAppleEventsUsageDescription" = "Показ названия трека и управление воспроизведением в приложениях «Музыка», Spotify и VLC.";
 EOF
 cat > "$app/Contents/Resources/en.lproj/InfoPlist.strings" <<'EOF'
 "NSLocalNetworkUsageDescription" = "Connect Pixel Pal to your Android display over the local network.";
-"NSAppleEventsUsageDescription" = "Show track details and control playback in Music and Spotify.";
+"NSAppleEventsUsageDescription" = "Show track details and control playback in Music, Spotify and VLC.";
 EOF
 codesign --force --sign - "$app"
 codesign --verify --strict --verbose "$app"

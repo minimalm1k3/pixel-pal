@@ -49,6 +49,8 @@ pub enum AppEvent {
     TakeScreenshot { full: bool },
     #[cfg(target_os = "macos")]
     CaptureFailed,
+    #[cfg(target_os = "macos")]
+    UpdateFailed(String),
     ScreenshotDone { saved: bool },
     FilesDropped(Vec<PathBuf>),
     ConfirmTrash(Vec<PathBuf>),

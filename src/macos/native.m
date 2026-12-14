@@ -283,10 +283,12 @@ char *pal_string(int key) {
             }
             s = [ips componentsJoinedByString:@" "];
         }
-        if (key == 3) {
+        if (key == 3 || key == 7) {
             NSMutableArray *names = [NSMutableArray new];
             for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications)
-                if (app.localizedName)
+                if (key == 7 && app.bundleIdentifier)
+                    [names addObject:app.bundleIdentifier];
+                else if (key == 3 && app.localizedName)
                     [names addObject:app.localizedName];
             s = [names componentsJoinedByString:@"\n"];
         }
@@ -1291,5 +1293,28 @@ bool pal_clip_image(uint32_t *dimensions) {
         dimensions[0] = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] unsignedIntValue];
         dimensions[1] = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntValue];
         return dimensions[0] && dimensions[1];
+    }
+}
+
+#import <CoreServices/CoreServices.h>
+#include <stdio.h>
+void pal_quit(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{ [NSApp terminate:nil]; });
+}
+
+bool pal_swap_apps(const char *current, const char *candidate) {
+    return renamex_np(current, candidate, RENAME_SWAP) == 0;
+}
+
+// Keep the normal macOS first-launch assessment for downloaded builds.
+bool pal_mark_download(const char *path, const char *url) {
+    @autoreleasepool {
+        NSURL *file = [NSURL fileURLWithFileSystemRepresentation:path isDirectory:YES relativeToURL:nil];
+        NSDictionary *properties = @{
+            (__bridge NSString *)kLSQuarantineTypeKey: (__bridge NSString *)kLSQuarantineTypeWebDownload,
+            (__bridge NSString *)kLSQuarantineDataURLKey: [NSURL URLWithString:[NSString stringWithUTF8String:url]],
+            (__bridge NSString *)kLSQuarantineAgentNameKey: @"Pixel Pal"
+        };
+        return [file setResourceValue:properties forKey:NSURLQuarantinePropertiesKey error:nil];
     }
 }

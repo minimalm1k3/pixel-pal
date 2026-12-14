@@ -4750,12 +4750,12 @@ impl SettingsWindow {
 
                     if let Some(ref info) = status.info {
                         if info.has_update {
-                            if let Some(ref url) = info.download_url {
-                                let url_c = url.clone();
+                            if info.download_url.is_some() {
+                                let release = info.clone();
                                 let inst_lbl = if status.installing {
                                     i18n::tr(lang, "Скачиваю обновление...", "Downloading update...")
                                 } else {
-                                    if cfg!(windows) { i18n::tr(lang, "Скачать и установить", "Download & Install") } else { i18n::mac_text(lang,"download") }
+                                    i18n::tr(lang, "Скачать и установить", "Download & Install")
                                 };
                                 if tg_capsule_btn(
                                     ui,
@@ -4770,7 +4770,7 @@ impl SettingsWindow {
                                     let st_arc = self.update_status.clone();
                                     st_arc.lock().unwrap().installing = true;
                                     std::thread::spawn(move || {
-                                        if let Err(e) = updater::install_update(&bus, url_c) {
+                                        if let Err(e) = updater::install_release(&bus, &release) {
                                             let mut g = st_arc.lock().unwrap();
                                             g.installing = false;
                                             g.error = Some(e);

@@ -1298,6 +1298,10 @@ impl CompanionState {
                 self.hud_needs_redraw = true;
             }
             #[cfg(target_os = "macos")]
+            AppEvent::UpdateFailed(error) => {
+                self.show_bubble(BubbleState::personal(error));
+            }
+            #[cfg(target_os = "macos")]
             AppEvent::CaptureFailed => {
                 self.show_bubble(BubbleState::personal(i18n::capture_error(lang).into()));
             }
@@ -3574,10 +3578,15 @@ impl CompanionState {
                 "drop_trash_cancel" => self.clear_bubble(),
                 "update_now" => {
                     if let Some(info) = self.pending_update.clone() {
-                        if let Some(url) = info.download_url {
+                        if info.download_url.is_some() {
                             let bus = self.bus.clone();
                             std::thread::spawn(move || {
-                                let _ = crate::updater::install_update(&bus, url);
+                                if let Err(error) = crate::updater::install_release(&bus, &info) {
+                                    #[cfg(target_os = "macos")]
+                                    bus.send(AppEvent::UpdateFailed(error));
+                                    #[cfg(windows)]
+                                    let _ = error;
+                                }
                             });
                         }
                     }

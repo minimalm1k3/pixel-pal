@@ -3,7 +3,7 @@ fn main() {
         println!("cargo:rerun-if-changed=src/macos/native.m");
         if cfg!(target_os = "macos") {
             cc::Build::new().file("src/macos/native.m").flag("-fobjc-arc").compile("pixel_native");
-            for framework in ["AppKit", "CoreGraphics", "CoreAudio", "IOKit", "Carbon", "QuartzCore", "CoreText", "ScreenCaptureKit", "CoreMedia", "CoreVideo", "ApplicationServices", "ImageIO"] {
+            for framework in ["AppKit", "CoreGraphics", "CoreAudio", "IOKit", "Carbon", "QuartzCore", "CoreText", "ScreenCaptureKit", "CoreMedia", "CoreVideo", "ApplicationServices", "ImageIO", "CoreServices"] {
                 println!("cargo:rustc-link-lib=framework={framework}");
             }
         }

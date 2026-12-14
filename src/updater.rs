@@ -20,6 +20,8 @@ pub struct UpdateInfo {
     pub latest_version: String,
     pub has_update: bool,
     pub download_url: Option<String>,
+    #[cfg(target_os = "macos")]
+    pub digest: Option<String>,
     pub release_url: String,
     pub notes: String,
 }
@@ -28,6 +30,8 @@ pub struct UpdateInfo {
 struct GhAsset {
     name: String,
     browser_download_url: String,
+    #[cfg(target_os = "macos")]
+    digest: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -86,17 +90,21 @@ pub fn check_for_updates() -> Result<UpdateInfo, String> {
     let latest_version = release.tag_name.trim_start_matches('v').to_string();
     let has_update = parse_semver(&latest_version) > parse_semver(&current_version);
 
-    let download_url = release
+    let asset = release
         .assets
         .into_iter()
-        .find(|a| a.name.eq_ignore_ascii_case(if cfg!(windows) { "pixel-pal.exe" } else { "Pixel-Pal.dmg" }))
-        .map(|a| a.browser_download_url);
+        .find(|a| a.name.eq_ignore_ascii_case(if cfg!(windows) { "pixel-pal.exe" } else { "Pixel-Pal.dmg" }));
+    #[cfg(target_os = "macos")]
+    let digest = asset.as_ref().and_then(|a| a.digest.clone());
+    let download_url = asset.map(|a| a.browser_download_url);
 
     Ok(UpdateInfo {
         current_version,
         latest_version,
         has_update,
         download_url,
+        #[cfg(target_os = "macos")]
+        digest,
         release_url: release.html_url,
         notes: release.body,
     })
@@ -173,9 +181,13 @@ pub fn install_update(bus: &EventBus, download_url: String) -> Result<(), String
 }
 
 #[cfg(target_os = "macos")]
-pub fn install_update(_: &EventBus, url: String) -> Result<(), String> {
-    if !url.starts_with("https://github.com/vaban-ru/pixel-pal/releases/download/") || !url.ends_with("/Pixel-Pal.dmg") {
-        return Err("Untrusted download URL".into());
-    }
-    Command::new("/usr/bin/open").arg(url).spawn().map(|_| ()).map_err(|e| e.to_string())
+#[path = "macos/update.rs"]
+mod mac;
+
+pub fn install_release(bus: &EventBus, info: &UpdateInfo) -> Result<(), String> {
+    let url = info.download_url.as_ref().ok_or("Missing release asset")?;
+    #[cfg(windows)]
+    { install_update(bus, url.clone()) }
+    #[cfg(target_os = "macos")]
+    { mac::install(bus, info, url) }
 }

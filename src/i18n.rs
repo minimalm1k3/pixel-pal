@@ -802,7 +802,7 @@ pub fn mac_menu(lang: Lang) -> [(i32, &'static str); 13] {
 pub fn mac_text(lang: Lang, key: &str) -> &'static str {
     match key {
         "notifications" => tr(lang, "Уведомления macOS", "macOS notifications"),
-        "download" => tr(lang, "Скачать DMG", "Download DMG"),
+        "update_failed" => tr(lang, "Не удалось установить обновление. Скачай DMG со страницы релиза и установи вручную.", "Update failed. Download the DMG from the release page and install it manually."),
         "access" => tr(lang, "Открыть Универсальный доступ", "Open Accessibility settings"),
         "banners" => tr(lang, "Разреши Pixel Pal доступ в разделе «Универсальный доступ». Питомец читает текст видимых баннеров и может показывать его на подключённом Android.", "Allow Pixel Pal in Accessibility. The pet reads visible banner text and can show it on the paired Android display."),
         "audio" => tr(lang, "Для эквалайзера разреши запись системного звука. Звук анализируется локально и не сохраняется.", "Allow system audio capture for the equalizer. Audio is analyzed locally and never saved."),

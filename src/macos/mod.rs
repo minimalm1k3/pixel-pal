@@ -37,6 +37,21 @@ pub fn input_counts() -> (bool, u32, bool) {
     (delta > 0, delta, delta > 0 || clicks != c)
 }
 pub fn run() {
+    // Let the previous process release global shortcuts before registration.
+    if let Some(pid) = std::env::args()
+        .find_map(|s| s.strip_prefix("--updated-from=")?.parse::<i32>().ok())
+        .filter(|p| *p > 1)
+    {
+        extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        for _ in 0..100 {
+            if unsafe { kill(pid, 0) } != 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
     unsafe { pal_run() }
 }
 
@@ -283,6 +298,13 @@ impl Desktop {
             match ev {
                 AppEvent::OpenSettings(t) => self.open(t.as_deref(), None),
                 AppEvent::RemoteCommand(cmd) => self.remote_event(cmd),
+                AppEvent::Quit => {
+                    extern "C" {
+                        fn pal_quit();
+                    }
+                    unsafe { pal_quit() }
+                    return;
+                }
                 AppEvent::TakeScreenshot { full } => {
                     screenshot::capture(self.pet.bus.clone(), self.pet.lang(), full)
                 }
