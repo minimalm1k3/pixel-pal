@@ -112,6 +112,12 @@ Go to the [Releases](https://github.com/vaban-ru/pixel-pal/releases/latest) page
 - **`Pixel-Pal.dmg`**: universal macOS 13+ app (Apple Silicon & Intel, see [macOS notes](MACOS.md)).
 - **`Pixel-Pal-Display_x.y.z.apk`**: optional Android companion app for using a phone or tablet as an external desk display (Android 7.0+).
 
+#### First launch on macOS
+The macOS build is ad hoc signed (without Apple Developer notarization yet), so macOS Gatekeeper will warn on the first launch:
+1. Open `Pixel-Pal.dmg`, drag **Pixel Pal** into **Applications**, and launch it.
+2. When macOS says Apple cannot verify the developer, click **OK**, then open **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
+3. On MacBooks with a notch, if the menu bar icon hides behind the notch, click the desktop (Finder) and **`⌘`-drag** the icon further right — Pixel Pal remembers its position. You can also quit anytime from Settings or with **`⌘Q`**.
+
 Code signing: see the [Code signing policy](#code-signing-policy).
 
 Works on Windows 10 and 11. Starting with v2.0.0, Pixel Pal is 100% pure native Rust (Direct2D / Win32, no WebView2 or browser runtime) — using ~16 MB RAM and 0 MB GPU VRAM in idle.

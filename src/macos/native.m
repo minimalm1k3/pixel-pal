@@ -746,6 +746,10 @@ uint32_t pal_mods(void) { return (uint32_t)(NSEvent.modifierFlags >> 16); }
             rust_event(9, 0, 0);
         return;
     }
+    if (e.keyCode == 12 && (e.modifierFlags & NSEventModifierFlagCommand)) {
+        [NSApp terminate:nil];
+        return;
+    }
     if (e.keyCode == 13 && (e.modifierFlags & NSEventModifierFlagCommand)) {
         [self.window close];
         return;
@@ -777,6 +781,16 @@ uint32_t pal_mods(void) { return (uint32_t)(NSEvent.modifierFlags >> 16); }
     rust_files(files, urls.count);
     free(files);
     return YES;
+}
+@end
+@interface PalOverlay : NSPanel
+@end
+@implementation PalOverlay
+// Allow the transparent pet/HUD/radial canvas above the pet's head to extend past the menu bar,
+// matching Windows layered window clamping in pointer.rs.
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    (void)screen;
+    return frameRect;
 }
 @end
 @interface PalWindow : NSWindow
@@ -820,7 +834,7 @@ void pal_present(CGContextRef canvas, int id, int x, int y, int w, int h, float 
     NSRect frame = NSMakeRect(x, top() - y - h, w, h);
     NSPanel *panel = overlays[id];
     if (!panel) {
-        panel = [[NSPanel alloc]
+        panel = [[PalOverlay alloc]
             initWithContentRect:frame
                       styleMask:NSWindowStyleMaskBorderless | NSWindowStyleMaskNonactivatingPanel
                         backing:NSBackingStoreBuffered
@@ -950,16 +964,23 @@ static void scheduleAnimation(void) {
     if (!rust_start()) {
         exit(1);
     }
-    statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
-    NSImage *icon = [NSBundle.mainBundle imageForResource:@"PixelPal"];
+    NSString *trayPath = [NSBundle.mainBundle pathForResource:@"TrayIcon" ofType:@"png"];
+    NSImage *icon = trayPath ? [[NSImage alloc] initWithContentsOfFile:trayPath] : nil;
+    if (!icon) {
+        icon = [[NSBundle.mainBundle imageForResource:@"PixelPal"] copy];
+    }
     if (icon) {
-        icon = [icon copy];
+        statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSSquareStatusItemLength];
         icon.size = NSMakeSize(18, 18);
         statusItem.button.image = icon;
+        statusItem.button.imageScaling = NSImageScaleProportionallyDown;
         statusItem.button.toolTip = @"Pixel Pal";
     } else {
+        statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
         statusItem.button.title = @"Pixel Pal";
     }
+    statusItem.autosaveName = @"PixelPalStatusItem";
+    statusItem.visible = YES;
     NSMenu *menu = [NSMenu new];
     menu.delegate = self;
     statusItem.menu = menu;
@@ -969,11 +990,11 @@ static void scheduleAnimation(void) {
         rust_event(0, 0, 0);
         rust_event(10, 2, 0);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
-          fprintf(stderr, "AppKit smoke: pet=%d view=%d settings=%d view=%d\n", overlays[0].visible,
+          fprintf(stderr, "AppKit smoke: pet=%d view=%d settings=%d view=%d tray=%d\n", overlays[0].visible,
                   overlays[0].contentView.layer.contents != nil, panels[0].visible,
-                  panels[0].contentView.layer.contents != nil);
+                  panels[0].contentView.layer.contents != nil, statusItem.visible && statusItem.button.image != nil);
           if (!overlays[0].visible || !overlays[0].contentView.layer.contents || !panels[0].visible ||
-              !panels[0].contentView.layer.contents)
+              !panels[0].contentView.layer.contents || !statusItem.visible || !statusItem.button.image)
               exit(2);
           rust_event(10, 12, 0);
           dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{

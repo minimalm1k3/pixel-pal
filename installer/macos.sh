@@ -20,6 +20,7 @@ for size in 16 32 128 256 512; do
     sips -z "$((size*2))" "$((size*2))" icons/128x128.png --out "$icon/icon_${size}x${size}@2x.png"
 done
 iconutil -c icns "$icon" -o "$app/Contents/Resources/PixelPal.icns"
+sips -z 36 36 icons/128x128.png --out "$app/Contents/Resources/TrayIcon.png" >/dev/null
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <plist version="1.0"><dict>

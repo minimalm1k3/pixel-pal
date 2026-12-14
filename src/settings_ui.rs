@@ -2156,7 +2156,22 @@ impl SettingsWindow {
                             bottom: 14,
                         })
                         .show(ui, |ui| {
-                            // Bottom item: DND compact switch row
+                            // Bottom item (bottom_up layout): optional Quit button on macOS + DND compact switch row
+                            #[cfg(target_os = "macos")]
+                            {
+                                if tg_capsule_btn(
+                                    ui,
+                                    pal,
+                                    i18n::tr(lang, "Выйти из Pixel Pal", "Quit Pixel Pal"),
+                                    BtnKind::Secondary,
+                                    true,
+                                )
+                                .clicked()
+                                {
+                                    self.bus.send(AppEvent::Quit);
+                                }
+                                ui.add_space(8.0);
+                            }
                             let mut dnd = self.settings.dnd;
                             ui.horizontal(|ui| {
                                 ui.set_min_height(24.0);
