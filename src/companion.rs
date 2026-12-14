@@ -916,6 +916,17 @@ impl CompanionState {
         }
     }
 
+    /// Screen-space `(min_x, max_x, min_y, max_y)` for `(win_x, win_y)` so the pet body
+    /// can reach all 4 monitor edges even when `scale < 1.0` keeps the overlay canvas at 1.0x.
+    pub fn drag_bounds(&self, wa: MonitorWorkArea) -> (i32, i32, i32, i32) {
+        let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
+        let min_x = wa.work.x - lay.pet_x.round() as i32;
+        let max_x = (wa.work.x + wa.work.w - (lay.pet_x + lay.draw_w).round() as i32).max(min_x);
+        let min_y = wa.work.y - lay.pet_y.round() as i32;
+        let max_y = (wa.monitor.y + wa.monitor.h - self.win_h + 16).max(min_y);
+        (min_x, max_x, min_y, max_y)
+    }
+
     /// Returns `(cx, cy, left, top, right, bottom)` of the pet's opaque body in physical screen coordinates.
     pub fn pet_screen_bounds(&self) -> (i32, i32, i32, i32, i32, i32) {
         let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
@@ -1153,8 +1164,7 @@ impl CompanionState {
             return;
         }
         let d = self.dpi_scale.max(1.0);
-        let min_x = wa.work.x - (self.win_w * 33 / 100);
-        let max_x = (wa.work.x + wa.work.w - (self.win_w * 67 / 100)).max(min_x);
+        let (min_x, max_x, _, _) = self.drag_bounds(wa);
         let docked_y = self.taskbar_dock_y(wa);
         let drop_dist = docked_y - self.win_y;
         let init_speed = init_vx.hypot(init_vy);
@@ -1223,12 +1233,9 @@ impl CompanionState {
                     self.win_y += old_h - nh;
                     self.win_w = nw;
                     self.win_h = nh;
-                    let min_x = wa.work.x - (nw * 33 / 100);
-                    let max_x = wa.work.x + wa.work.w - (nw * 67 / 100);
-                    let min_y = wa.work.y - (nh * 64 / 100);
-                    let max_y = wa.monitor.y + wa.monitor.h - nh + 16;
-                    self.win_x = self.win_x.clamp(min_x, max_x.max(min_x));
-                    self.win_y = self.win_y.clamp(min_y, max_y.max(min_y));
+                    let (min_x, max_x, min_y, max_y) = self.drag_bounds(wa);
+                    self.win_x = self.win_x.clamp(min_x, max_x);
+                    self.win_y = self.win_y.clamp(min_y, max_y);
                 }
                 if dock_turned_on {
                     self.launch_throw_or_drop(wa, 0.0, 0.0);
@@ -2904,9 +2911,10 @@ impl CompanionState {
             } else {
                 let d = self.dpi_scale.max(1.0);
                 let phys_dt = dt.clamp(0.004, 0.04);
-                let min_x = (wa.work.x - (self.win_w * 33 / 100)) as f32;
-                let max_x = (wa.work.x + wa.work.w - (self.win_w * 67 / 100)).max(wa.work.x - (self.win_w * 33 / 100)) as f32;
-                let min_y = (wa.work.y - (self.win_h * 64 / 100)) as f32;
+                let (b_min_x, b_max_x, b_min_y, _) = self.drag_bounds(wa);
+                let min_x = b_min_x as f32;
+                let max_x = b_max_x as f32;
+                let min_y = b_min_y as f32;
                 let floor_y = self.taskbar_dock_y(wa) as f32;
 
                 let gravity = 3800.0 * d;
@@ -4742,7 +4750,11 @@ impl CompanionState {
         let pad_t = (9.0 * d).round();
         let pad_b = (10.0 * d).round();
         let b2 = (2.0 * d).round();
-        let card_w = (win_w * 0.48).clamp(190.0 * d, win_w - 16.0 * d).round();
+        let fs_ratio = (self.settings.bubble_font_size.clamp(10, 22) as f32 / 13.0).clamp(1.0, 1.35);
+        let max_card_w = (win_w - 16.0 * d).max(1.0);
+        let card_w = (232.0 * fs_ratio * d)
+            .clamp((200.0 * d).min(max_card_w), max_card_w)
+            .round();
         let inner_w = card_w - pad_x * 2.0;
 
         let Ok(fmt_badge) = ctx.make_text_format("Consolas", badge_sz, true, false, TextAlign::Left, true, false) else {
@@ -4865,7 +4877,7 @@ impl CompanionState {
         if has_header {
             let badge_max_w = (inner_w - btn_sz * 2.0 - 14.0 * d).max(40.0 * d);
             let badge_tw = ctx.measure_text(&b.badge, &fmt_badge, badge_max_w, header_h).0;
-            let badge_w = (badge_tw + 14.0 * d).clamp(36.0 * d, badge_max_w).round();
+            let badge_w = (badge_tw + 14.0 * d).clamp((36.0 * d).min(badge_max_w), badge_max_w).round();
             let badge_h = (badge_sz + 8.0 * d).min(header_h).round();
             let badge_y = cy + ((header_h - badge_h) * 0.5).floor();
             surf.fill_rect(card_x + pad_x, badge_y, badge_w, badge_h, badge_bg);
@@ -5093,55 +5105,19 @@ impl CompanionState {
         let b1 = (1.0 * d).round();
         let base_fs = (self.settings.bubble_font_size.clamp(10, 22) as f32) * d;
 
-        // Exact companion.ts default & saved Hub sizing
-        let scale_clamped = self.effective_scale().clamp(0.85, 1.45) as f32;
-        let default_w_css = (260.0 * scale_clamped).round();
-        let default_h_css = (215.0 * scale_clamped).round();
+        // Independent of pet scale: Hub always stays readable even when the pet is small.
+        let fs_ratio = (self.settings.bubble_font_size.clamp(10, 22) as f32 / 13.0).clamp(1.0, 1.4);
+        let default_w_css = (280.0 * fs_ratio).round();
+        let default_h_css = (235.0 * fs_ratio).round();
         let desired_w = (self.settings.hub_width.map(|v| v as f32).unwrap_or(default_w_css)) * d;
         let desired_h = (self.settings.hub_height.map(|v| v as f32).unwrap_or(default_h_css)) * d;
 
         let min_y = self.overlay_min_y();
         let (_, max_vis_w) = self.overlay_x_and_max_w(win_w, desired_w);
         let max_w = (win_w * 0.96).min(max_vis_w).max(180.0 * d);
-        let avail_h = (head_top_px - min_y - 6.0 * d).max(130.0 * d);
-        let max_h = (head_top_px - 14.0 * d).min(avail_h).max(130.0 * d);
-        let card_w = desired_w.clamp(180.0 * d, max_w).round();
-        let card_h = desired_h.clamp(130.0 * d, max_h).round();
+        let min_w = (236.0 * d).min(max_w);
+        let card_w = desired_w.clamp(min_w, max_w).round();
         let (card_x, _) = self.overlay_x_and_max_w(win_w, card_w);
-        let card_y = (head_top_px - card_h - 6.0 * d).max(min_y).round();
-
-        let card_rect = UiRect {
-            x: card_x,
-            y: card_y,
-            w: card_w,
-            h: card_h,
-        };
-        self.hub_rect = Some(card_rect);
-
-        let card_border = if self.hub_resizing.is_some() {
-            ColorF::rgb(125, 211, 252)
-        } else {
-            border
-        };
-
-        surf.draw_pixel_card(
-            card_x,
-            card_y,
-            card_w,
-            card_h,
-            bg,
-            card_border,
-            shadow,
-            Some(win_w * 0.5),
-            false,
-            d,
-        );
-
-        // Base HubArea zone so clicking empty padding inside Hub never drags the pet
-        self.hit_zones.push(HitZone {
-            rect: card_rect,
-            action: HitAction::HubArea,
-        });
 
         let pad_x = (8.0 * d).round();
         let pad_y = (7.0 * d).round();
@@ -5168,7 +5144,7 @@ impl CompanionState {
         let Ok(fmt_stat_l) = ctx.make_text_format("Consolas", fs_stat, false, false, TextAlign::Left, true, false) else { return; };
         let Ok(fmt_stat_r) = ctx.make_text_format("Consolas", fs_stat, true, false, TextAlign::Right, true, false) else { return; };
 
-        // --- 1. Header: flex-wrap tabs + square pixel × button ---
+        // --- 1. Pre-measure header & footer chrome BEFORE sizing card_h so tabs/list NEVER overflow ---
         let notifs_lbl = if self.notif_history.is_empty() {
             i18n::tr(lang, "Уведы", "Alerts").to_string()
         } else {
@@ -5219,10 +5195,56 @@ impl CompanionState {
             tab_rows.push(cur_row);
         }
 
+        let name_bar_h = (fs_meta * 1.25 + 4.0 * d).round();
+        let tabs_total_h = (tab_rows.len() as f32) * tab_h + ((tab_rows.len().saturating_sub(1)) as f32) * tab_gap;
+        let header_h = tabs_total_h.max(close_sz);
+        let footer_btn_h = (fs_footer * 1.25 + 8.0 * d + b2 * 2.0).max(24.0 * d).round();
+        let footer_top_pad = (4.0 * d).round();
+        let footer_total_h = b2 + footer_top_pad + footer_btn_h;
+
+        let chrome_h = pad_y * 2.0 + name_bar_h + (6.0 * d).round() + header_h + gap * 2.0 + footer_total_h;
+        let min_h = (chrome_h + 48.0 * d).max(180.0 * d);
+        let avail_h = (head_top_px - min_y - 6.0 * d).max(min_h);
+        let max_h = (head_top_px - 14.0 * d).min(avail_h).max(min_h);
+        let card_h = desired_h.clamp(min_h, max_h).round();
+        let card_y = (head_top_px - card_h - 6.0 * d).max(min_y).round();
+
+        let card_rect = UiRect {
+            x: card_x,
+            y: card_y,
+            w: card_w,
+            h: card_h,
+        };
+        self.hub_rect = Some(card_rect);
+
+        let card_border = if self.hub_resizing.is_some() {
+            ColorF::rgb(125, 211, 252)
+        } else {
+            border
+        };
+
+        surf.draw_pixel_card(
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            bg,
+            card_border,
+            shadow,
+            Some(win_w * 0.5),
+            false,
+            d,
+        );
+
+        // Base HubArea zone so clicking empty padding inside Hub never drags the pet
+        self.hit_zones.push(HitZone {
+            rect: card_rect,
+            action: HitAction::HubArea,
+        });
+
         // --- 0.5. Compact Pet Name & Rank Title Bar (Legend rank = golden name!) ---
         let rank = achievements::friendship_rank(&self.achievements);
         let is_legend = rank == FriendshipRank::Legend;
-        let name_bar_h = (fs_meta * 1.25 + 4.0 * d).round();
         let name_y = card_y + pad_y;
         let name_txt = if is_legend {
             format!("★ {}", self.compiled_skin.skin.name)
@@ -5255,8 +5277,6 @@ impl CompanionState {
         );
 
         let header_y = name_y + name_bar_h + (6.0 * d).round();
-        let tabs_total_h = (tab_rows.len() as f32) * tab_h + ((tab_rows.len().saturating_sub(1)) as f32) * tab_gap;
-        let header_h = tabs_total_h.max(close_sz);
 
         for (r_idx, row_indices) in tab_rows.iter().enumerate() {
             let ry = header_y + (r_idx as f32) * (tab_h + tab_gap);
@@ -5363,9 +5383,6 @@ impl CompanionState {
         });
 
         // --- 2. Footer geometry (.hub-footer: border-top 2px #1e293b, padding-top 2px) ---
-        let footer_btn_h = (fs_footer * 1.25 + 8.0 * d + b2 * 2.0).max(24.0 * d).round();
-        let footer_top_pad = (4.0 * d).round();
-        let footer_total_h = b2 + footer_top_pad + footer_btn_h;
         let footer_line_y = (card_y + card_h - pad_y - footer_total_h).round();
         let footer_btn_y = footer_line_y + b2 + footer_top_pad;
 
@@ -5945,7 +5962,8 @@ impl CompanionState {
         if needs_sb {
             let sb_x = inner_x + inner_w - sb_w;
             surf.fill_rect(sb_x, list_y, sb_w, list_h, ColorF::rgb(11, 17, 32)); // #0b1120
-            let thumb_h = ((list_h / total_content_h) * list_h).clamp(18.0 * d, list_h);
+            let min_thumb = (18.0 * d).min(list_h);
+            let thumb_h = ((list_h / total_content_h) * list_h).clamp(min_thumb, list_h);
             let frac = if self.hub_max_scroll > 0.0 {
                 self.hub_scroll / self.hub_max_scroll
             } else {
@@ -6018,7 +6036,8 @@ impl CompanionState {
         let d = self.dpi_scale;
         let b2 = (2.0 * d).round();
         let base_fs = (self.settings.bubble_font_size.clamp(10, 22) as f32) * d;
-        let mp_w = (win_w * 0.48).clamp(190.0 * d, win_w - 16.0 * d).round();
+        let max_mp_w = (win_w - 16.0 * d).max(1.0);
+        let mp_w = (232.0 * d).clamp((200.0 * d).min(max_mp_w), max_mp_w).round();
         let mp_h = (66.0 * d).round();
         let (mp_x, _) = self.overlay_x_and_max_w(win_w, mp_w);
         let min_y = self.overlay_min_y();
@@ -6131,8 +6150,7 @@ impl CompanionState {
         let pad_y = (7.0 * d).round();
         let row_gap = (4.0 * d).round();
         let row_h = (sm_fs * 1.22).max(14.0 * d).round();
-        let win_w_est = BASE_MAIN_W * self.effective_scale() as f32 * d;
-        let card_w = (win_w_est * 0.48).clamp(196.0 * d, 270.0 * d).round();
+        let card_w = (232.0 * d).round();
         let content_rows = rows.len().max(1);
         let card_h = (pad_y * 2.0
             + (content_rows as f32) * row_h
@@ -6245,7 +6263,9 @@ impl CompanionState {
 }
 
 pub fn compute_main_window_size(scale: f64, dpi_scale: f32) -> (i32, i32) {
-    let sc = scale.clamp(0.5, 2.5) as f32 * dpi_scale;
+    // Keep the transparent overlay canvas at least 1.0x (480x460 logical) so speech bubbles,
+    // Pixel Hub, and Mini-Player never shrink or overflow when the pet is scaled down.
+    let sc = scale.clamp(1.0, 2.5) as f32 * dpi_scale;
     ((BASE_MAIN_W * sc).round() as i32, (BASE_MAIN_H * sc).round() as i32)
 }
 
@@ -7096,4 +7116,130 @@ fn achievement_bubbles_dnd_deferral_and_best_friend_tricks_vs_punishment() {
     }
     assert!(c.active_trick.is_none(), "punishment must cancel active trick");
     assert!(c.glitch_until.is_some(), "8 rapid pokes must still trigger punishment");
+}
+
+#[test]
+fn hub_stats_tab_does_not_panic_at_small_scale_top_edge_hidpi() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+    }
+    let d2d = D2dContext::new().expect("D2dContext::new");
+    for &dpi in &[1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        for &scale in &[0.5_f64, 0.8] {
+            let (bus, _rx) = EventBus::new();
+            let mut settings = AppSettings::default();
+            settings.scale = scale;
+            settings.bubble_font_size = 13;
+            let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), dpi);
+            comp.last_wa = MonitorWorkArea {
+                monitor: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+                work: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1032 },
+            };
+            comp.win_x = 1409;
+            comp.win_y = -225;
+            for i in 0..13 {
+                comp.notif_history.push_back(NotifHistoryItem {
+                    primary_id: i.to_string(),
+                    app_name: "App".into(),
+                    title: format!("Title {i}"),
+                    body: "Body".into(),
+                    time_str: "12:00".into(),
+                });
+            }
+            for i in 0..16 {
+                comp.clip_history.push_back(ClipHistoryItem {
+                    text: format!("Clip {i}"),
+                    time_str: "12:00".into(),
+                });
+            }
+            comp.daily_stats.data.today.work_sec = 17000;
+            comp.daily_stats.data.today.rest_sec = 11316;
+            comp.daily_stats.data.today.breaks = 4;
+            comp.hub_open = true;
+            comp.hub_tab = HubTab::Stats;
+            let mut surf = LayeredSurface::new(&d2d, comp.win_w, comp.win_h).expect("LayeredSurface");
+            comp.render_main(&d2d, &mut surf);
+            let _ = surf.end_draw_to_dib();
+
+            let hr = comp.hub_rect.expect("hub_rect must be set");
+            assert!(
+                hr.w >= 236.0 * dpi && hr.h >= 180.0 * dpi,
+                "Hub shrank too much at scale={scale} dpi={dpi}: {}x{}",
+                hr.w,
+                hr.h
+            );
+            let settings_btn = comp
+                .hit_zones
+                .iter()
+                .find(|z| matches!(z.action, HitAction::HubSettings))
+                .expect("HubSettings button must exist");
+            for z in comp.hit_zones.iter().filter(|z| matches!(z.action, HitAction::HubTab(_))) {
+                assert!(
+                    z.rect.y + z.rect.h <= settings_btn.rect.y,
+                    "Hub tab overflowed into footer at scale={scale} dpi={dpi}: tab bottom={} footer top={}",
+                    z.rect.y + z.rect.h,
+                    settings_btn.rect.y
+                );
+                assert!(
+                    z.rect.y + z.rect.h <= hr.y + hr.h,
+                    "Hub tab overflowed outside Hub card at scale={scale} dpi={dpi}"
+                );
+            }
+        }
+    }
+
+    // At normal screen position, Pixel Hub and speech bubble dimensions must be identical for scale=0.5 and scale=1.0
+    let measure_hub = |scale: f64| -> (f32, f32) {
+        let (bus, _rx) = EventBus::new();
+        let mut settings = AppSettings::default();
+        settings.scale = scale;
+        settings.bubble_font_size = 13;
+        let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.5);
+        comp.last_wa = MonitorWorkArea {
+            monitor: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+            work: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1032 },
+        };
+        comp.win_x = 500;
+        comp.win_y = 300;
+        comp.hub_open = true;
+        comp.hub_tab = HubTab::Stats;
+        let mut surf = LayeredSurface::new(&d2d, comp.win_w, comp.win_h).expect("LayeredSurface");
+        comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
+        let hr = comp.hub_rect.expect("hub_rect");
+        (hr.w, hr.h)
+    };
+    assert_eq!(measure_hub(0.5), measure_hub(1.0), "Hub size must not shrink when pet scale is 0.5");
+
+    // Speech bubble width must stay independent of pet scale (0.5 vs 1.0)
+    let measure_bubble_w = |scale: f64| -> f32 {
+        let (bus, _rx) = EventBus::new();
+        let mut settings = AppSettings::default();
+        settings.scale = scale;
+        settings.bubble_font_size = 13;
+        let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.5);
+        comp.last_wa = MonitorWorkArea {
+            monitor: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+            work: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1032 },
+        };
+        comp.win_x = 500;
+        comp.win_y = 300;
+        comp.show_bubble(BubbleState::personal("Проверка размера бабла при маленьком питомце!".into()));
+        let mut surf = LayeredSurface::new(&d2d, comp.win_w, comp.win_h).expect("LayeredSurface");
+        comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
+        comp.hit_zones
+            .iter()
+            .find(|z| matches!(z.action, HitAction::BubbleArea(0) | HitAction::BubbleBodyClick(0)))
+            .expect("bubble hit zone must exist")
+            .rect
+            .w
+    };
+    let bw_small = measure_bubble_w(0.5);
+    let bw_normal = measure_bubble_w(1.0);
+    assert_eq!(bw_small, bw_normal, "bubble width must not shrink when pet scale is 0.5");
 }

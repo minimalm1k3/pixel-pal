@@ -40,13 +40,75 @@ mod watcher;
 #[cfg_attr(target_os = "macos", path = "macos/win_monitor.rs")]
 mod win_monitor;
 
+fn format_panic_report(info: &std::panic::PanicHookInfo<'_>) -> String {
+    let payload = if let Some(s) = info.payload().downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = info.payload().downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "<non-string panic payload>".to_string()
+    };
+    let location = info
+        .location()
+        .map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column()))
+        .unwrap_or_else(|| "<unknown>".to_string());
+    let thread = std::thread::current()
+        .name()
+        .unwrap_or("<unnamed>")
+        .to_string();
+    let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+    let bt = std::backtrace::Backtrace::force_capture();
+    format!(
+        "=== Pixel Pal v{} ({}/{}) crash at {} ===\nthread: {}\nlocation: {}\nmessage: {}\nbacktrace:\n{}\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        ts,
+        thread,
+        location,
+        payload,
+        bt,
+    )
+}
+
+fn install_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(dir) = storage::data_dir() {
+            let path = dir.join("crash.log");
+            let truncate = std::fs::metadata(&path)
+                .map(|m| m.len() > 256 * 1024)
+                .unwrap_or(false);
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .append(!truncate)
+                .truncate(truncate)
+                .open(&path)
+            {
+                use std::io::Write;
+                let report = format_panic_report(info);
+                let _ = f.write_all(report.as_bytes());
+                let _ = f.flush();
+            }
+        }
+        prev(info);
+    }));
+}
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-fn main() { macos::run(); }
+fn main() {
+    install_panic_hook();
+    macos::run();
+}
 
 #[cfg(windows)]
-fn main() { desktop::run(); }
+fn main() {
+    install_panic_hook();
+    desktop::run();
+}
 
 #[cfg(windows)]
 mod desktop {
@@ -437,12 +499,9 @@ pub(super) fn run() {
         let wa = win_monitor::get_monitor_work_area_for_hwnd(main_hwnd);
         companion.last_wa = wa;
         if let (Some(px), Some(py)) = (settings.pos_x, settings.pos_y) {
-            let min_x = wa.work.x - (companion.win_w * 33 / 100);
-            let max_x = wa.work.x + wa.work.w - (companion.win_w * 67 / 100);
-            let min_y = wa.work.y - (companion.win_h * 64 / 100);
-            let max_y = wa.monitor.y + wa.monitor.h - companion.win_h + 16;
-            companion.win_x = px.clamp(min_x, max_x.max(min_x));
-            companion.win_y = py.clamp(min_y, max_y.max(min_y));
+            let (min_x, max_x, min_y, max_y) = companion.drag_bounds(wa);
+            companion.win_x = px.clamp(min_x, max_x);
+            companion.win_y = py.clamp(min_y, max_y);
         } else {
             companion.win_x = wa.work.x + wa.work.w - companion.win_w - 28;
             companion.win_y = wa.work.y + wa.work.h - companion.win_h - 10;

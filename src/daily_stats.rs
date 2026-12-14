@@ -235,11 +235,11 @@ pub fn format_day_label(date_key: &str, lang: &str) -> String {
     if parts.len() != 3 {
         return date_key.to_string();
     }
-    let (y, m, d) = (parts[0] as i32, parts[1] as i32, parts[2] as i32);
+    let (y, m, d) = (parts[0] as i64, parts[1] as i64, parts[2] as i64);
     // Sakamoto's algorithm: 0=Sun..6=Sat
-    let t = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let t = [0i64, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
     let yy = if m < 3 { y - 1 } else { y };
-    let dow = ((yy + yy / 4 - yy / 100 + yy / 400 + t[(m.clamp(1, 12) - 1) as usize] + d) % 7) as usize;
+    let dow = (yy + yy / 4 - yy / 100 + yy / 400 + t[(m.clamp(1, 12) - 1) as usize] + d).rem_euclid(7) as usize;
     let mi = (m.clamp(1, 12) - 1) as usize;
     if lang == "en" {
         const WDS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];

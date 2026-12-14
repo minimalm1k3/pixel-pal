@@ -88,15 +88,16 @@ impl Filter {
                 }
                 if response.clicked() {
                     if period == Custom && self.period != Custom {
-                        let (a, b) = self.bounds(now).unwrap();
-                        self.start = if self.period == All {
-                            now - Days::new(29)
-                        } else {
-                            a
+                        if let Some((a, b)) = self.bounds(now) {
+                            self.start = if self.period == All {
+                                now - Days::new(29)
+                            } else {
+                                a
+                            }
+                            .format("%d.%m.%Y")
+                            .to_string();
+                            self.end = b.format("%d.%m.%Y").to_string();
                         }
-                        .format("%d.%m.%Y")
-                        .to_string();
-                        self.end = b.format("%d.%m.%Y").to_string();
                     }
                     self.period = period;
                     self.offset = 0;
@@ -138,16 +139,17 @@ impl Filter {
                     .on_hover_text(tr(l, "Предыдущий период", "Previous period"))
                     .clicked()
                 {
-                    if self.bounds(now).unwrap().0.year() > 1 {
+                    if self.bounds(now).is_some_and(|(a, _)| a.year() > 1) {
                         self.offset += 1;
                     }
                 }
-                let (a, b) = self.bounds(now).unwrap();
-                ui.label(format!(
-                    "{} – {}",
-                    a.format("%d.%m.%Y"),
-                    b.format("%d.%m.%Y")
-                ));
+                if let Some((a, b)) = self.bounds(now) {
+                    ui.label(format!(
+                        "{} – {}",
+                        a.format("%d.%m.%Y"),
+                        b.format("%d.%m.%Y")
+                    ));
+                }
                 ui.add_enabled_ui(self.offset > 0, |ui| {
                     if chip(ui, p, "›", false)
                         .on_hover_text(tr(l, "Следующий период", "Next period"))

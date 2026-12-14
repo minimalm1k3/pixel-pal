@@ -4418,7 +4418,7 @@ impl SettingsWindow {
                             for idx in rows {
                                 let day = &history[idx];
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(ui.available_width() - 12., 58.),
+                                    Vec2::new((ui.available_width() - 12.).max(60.), 58.),
                                     Layout::top_down(Align::LEFT),
                                     |ui| {
                                         ui.set_min_height(58.);

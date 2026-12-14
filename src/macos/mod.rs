@@ -123,20 +123,16 @@ impl Desktop {
         let mut pet = CompanionState::new(bus.clone(), s.clone(), storage::load_achievements(), 1.);
         let wa = win_monitor::area(s.pos_x.unwrap_or(0), s.pos_y.unwrap_or(0));
         pet.last_wa = wa;
+        let (min_x, max_x, min_y, _) = pet.drag_bounds(wa);
+        let max_y = (wa.work.y + wa.work.h - pet.win_h + 16).max(min_y);
         pet.win_x = s
             .pos_x
             .unwrap_or(wa.work.x + wa.work.w - pet.win_w - 28)
-            .clamp(
-                wa.work.x - pet.win_w / 3,
-                wa.work.x + wa.work.w - pet.win_w / 2,
-            );
+            .clamp(min_x, max_x);
         pet.win_y = s
             .pos_y
             .unwrap_or(wa.work.y + wa.work.h - pet.win_h - 10)
-            .clamp(
-                wa.work.y - pet.win_h * 2 / 3,
-                (wa.work.y + wa.work.h - pet.win_h + 16).max(wa.work.y - pet.win_h * 2 / 3),
-            );
+            .clamp(min_y, max_y);
         if s.dock_to_taskbar {
             pet.snap_to_taskbar(wa)
         }

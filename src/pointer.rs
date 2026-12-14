@@ -34,10 +34,10 @@ impl CompanionState {
                     next_h += dy;
                 }
             }
-            let max_w = ((self.win_w as f32 / d) * 0.96).floor().clamp(210.0, 680.0);
-            let max_h = ((self.win_h as f32 / d) * 0.66).floor().clamp(150.0, 480.0);
-            self.settings.hub_width = Some(next_w.round().clamp(210.0, max_w) as u32);
-            self.settings.hub_height = Some(next_h.round().clamp(130.0, max_h) as u32);
+            let max_w = ((self.win_w as f32 / d) * 0.96).floor().clamp(236.0, 680.0);
+            let max_h = ((self.win_h as f32 / d) * 0.66).floor().clamp(180.0, 480.0);
+            self.settings.hub_width = Some(next_w.round().clamp(236.0, max_w) as u32);
+            self.settings.hub_height = Some(next_h.round().clamp(180.0, max_h) as u32);
             self.needs_redraw = true;
             return true;
         }
@@ -50,12 +50,9 @@ impl CompanionState {
             if (dx as f32).hypot(dy as f32) > 4.0 {
                 self.drag_moved = true;
             }
-            let min_x = wa.work.x - (self.win_w * 33 / 100);
-            let max_x = wa.work.x + wa.work.w - (self.win_w * 67 / 100);
-            let min_y = wa.work.y - (self.win_h * 64 / 100);
-            let max_y = wa.monitor.y + wa.monitor.h - self.win_h + 16;
-            self.win_x = (self.drag_start_win.0 + dx).clamp(min_x, max_x.max(min_x));
-            self.win_y = (self.drag_start_win.1 + dy).clamp(min_y, max_y.max(min_y));
+            let (min_x, max_x, min_y, max_y) = self.drag_bounds(wa);
+            self.win_x = (self.drag_start_win.0 + dx).clamp(min_x, max_x);
+            self.win_y = (self.drag_start_win.1 + dy).clamp(min_y, max_y);
 
             // Track shake velocity for dizzy easter egg & throw velocity
             let now = Instant::now();

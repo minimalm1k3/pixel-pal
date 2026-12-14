@@ -32,6 +32,7 @@ On Windows, settings, custom characters, achievements, activity statistics, remi
 - **Clipboard:** used for the clipboard history and helper. The history is kept in memory and disappears when the app closes.
 - **Screenshots:** go to your clipboard or to a file you choose.
 - **Achievements & wardrobe:** progress counters (active days, time in apps/music/AI editors, breaks, cleanups, background tasks, best typing speed, throws, screenshots, first/last active dates, unlocked tiers, secrets and equipped wardrobe items) stay strictly local in `achievements.json`. Visual effects such as the moon phase are calculated locally with no internet requests.
+- **Crash log:** if the app ever crashes unexpectedly, technical error details (app version, OS, panic message, source location and backtrace) are written locally to `crash.log` in the data folder. It is never uploaded anywhere unless you choose to share it when reporting a bug.
 
 ## Questions
 
@@ -71,6 +72,7 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 - **Буфер обмена:** используется для истории и подсказок. История хранится в оперативной памяти и пропадает при закрытии приложения.
 - **Скриншоты:** попадают в буфер обмена или в выбранный вами файл.
 - **Достижения и гардероб:** счётчики прогресса (дни вместе, время в программах/музыке/ИИ-редакторах, перерывы, уборки, фоновые задачи, лучшая скорость печати, броски, скриншоты, даты первой и последней активности, открытые уровни, секретные ачивки и надетые вещи) хранятся только локально в `achievements.json`. Визуальные эффекты, включая фазу луны, вычисляются локально без обращения в интернет.
+- **Журнал сбоев:** при неожиданном падении технические сведения об ошибке (версия, ОС, текст ошибки, место в коде и стек вызовов) записываются локально в `crash.log` в папке данных. Файл никуда не отправляется — вы можете приложить его к баг-репорту по своему желанию.
 
 ## Вопросы
 
