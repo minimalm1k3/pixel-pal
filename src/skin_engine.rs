@@ -61,6 +61,13 @@ pub enum CompanionMood {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WallStickSide {
+    Left,
+    Right,
+    Top,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IdleSceneKind {
     None,
     CoffeeBreak,
@@ -119,6 +126,7 @@ impl EquippedSlots {
 
 #[derive(Clone, Debug)]
 pub struct RenderState {
+    pub animation: Option<crate::motion::Animation>,
     pub mood: CompanionMood,
     pub blink_stage: u8, // 0 = open, 1 = half, 2 = shut
     pub talk_phase: u8,  // 0 = closed, 1 = talkA, 2 = talkB
@@ -165,11 +173,13 @@ pub struct RenderState {
     pub trick_flip_progress: f32, // 0.0 = none, 0..1 = somersault
     pub trick_alpha: f32, // 1.0 = normal, < 1.0 = vanish trick
     pub trick_cursor_juggle: bool,
+    pub wall_stick: Option<(WallStickSide, f32)>, // (stuck edge, elastic peel pull 0..1)
 }
 
 impl Default for RenderState {
     fn default() -> Self {
         Self {
+            animation: None,
             mood: CompanionMood::Neutral,
             blink_stage: 0,
             talk_phase: 0,
@@ -215,6 +225,7 @@ impl Default for RenderState {
             trick_flip_progress: 0.0,
             trick_alpha: 1.0,
             trick_cursor_juggle: false,
+            wall_stick: None,
         }
     }
 }
@@ -244,7 +255,7 @@ pub struct CompiledSprite {
 }
 
 impl CompiledSprite {
-    fn frame(&self, name: &str) -> Option<&CompiledFrame> {
+    pub(crate) fn frame(&self, name: &str) -> Option<&CompiledFrame> {
         self.frames
             .get(name)
             .or_else(|| self.frames.get(&self.first_frame))
@@ -253,6 +264,7 @@ impl CompiledSprite {
 
 /// Pre-compiled skin ready for ultra-fast pixel blitting.
 pub struct CompiledSkin {
+    pub motion: crate::motion::Profile,
     pub skin: Arc<SkinJson>,
     pub sprites: HashMap<String, CompiledSprite>,
     pub props: HashMap<String, CompiledSprite>,
@@ -596,7 +608,10 @@ impl CompiledSkin {
             .and_then(|a| a.back)
             .unwrap_or([0, (rel_top + rel_bottom) / 2]);
 
+        let mut motion = skin.motion.clone().unwrap_or_default();
+        motion.check(&skin);
         Self {
+            motion,
             skin,
             sprites,
             props,
@@ -643,6 +658,7 @@ impl CompiledSkin {
 
 /// 180x158 virtual pixel stage buffer (straight RGBA8).
 pub struct PixelStage {
+    pub(crate) layer: Vec<Rgba>,
     pub width: usize,
     pub height: usize,
     pub pixels: Vec<Rgba>,
@@ -652,6 +668,7 @@ pub struct PixelStage {
 impl PixelStage {
     pub fn new() -> Self {
         Self {
+            layer: Vec::new(),
             width: STAGE_W,
             height: STAGE_H,
             pixels: vec![Rgba::TRANSPARENT; STAGE_W * STAGE_H],
@@ -1539,6 +1556,15 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         draw_aura_back(stage, compiled, state, aura_id, cx, cy, body_left, body_top, body_right, body_bottom);
     }
 
+    if let Some(anim) = state.animation {
+        stage.layer.resize(STAGE_W * STAGE_H, Rgba::TRANSPARENT);
+        std::mem::swap(&mut stage.layer, &mut stage.pixels);
+        stage.pixels.fill(Rgba::TRANSPARENT);
+        anim.parts(stage, compiled, cx, cy, vfx_time, true, state.trick_alpha);
+    } else {
+        crate::motion::Animation::default().parts(stage, compiled, cx, cy, 0., true, state.trick_alpha);
+    }
+
     // 0.8. Back equipment slot (behind body, flank-adapted to body_left..body_right)
     if let Some(ref back_id) = state.equipped.back {
         if let Some(sp_key) = achievements::item_by_id(back_id).and_then(|i| i.sprite_key) {
@@ -1582,7 +1608,8 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
 
     // 1. Face / Body base (supports BestFriend somersault flip + vanish alpha)
     let face_base = compiled.sprites.get(&compiled.face_base_name);
-    let body_frame = pick_body_frame(face_base, state.body_frame);
+    let body_frame = state.animation.and_then(|anim| compiled.motion.frame(&anim.cue))
+        .unwrap_or_else(|| pick_body_frame(face_base, state.body_frame));
     let body_alpha = state.trick_alpha.clamp(0.0, 1.0);
     let flip_upside_down = state.trick_flip_progress > 0.22 && state.trick_flip_progress < 0.78;
     let flip_arc_y = if state.trick_flip_progress > 0.001 {
@@ -1596,6 +1623,19 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     let mouth_y = cy + compiled.mouth_offset[1];
     let body_top = cy + compiled.rel_top;
     let body_bottom = cy + compiled.rel_bottom;
+
+    if let Some((stick_side, stick_pull)) = state.wall_stick {
+        draw_wall_slime_back(
+            stage,
+            stick_side,
+            stick_pull,
+            body_left,
+            body_right,
+            body_top,
+            body_bottom,
+            vfx_time,
+        );
+    }
 
     if glitch_level > 0.12 && face_base.is_some() {
         let rgb_off = (3.0 * glitch_level).round().max(2.0) as i32;
@@ -1642,6 +1682,11 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                 }
             }
         }
+    } else if let Some((anim, sprite, frame)) = state.animation.and_then(|anim| {
+        let sprite = face_base?;
+        (glitch_level <= 0.15 && anim.has_local_motion()).then_some((anim, sprite, sprite.frame(body_frame)?))
+    }) {
+        anim.draw_body(stage, sprite, frame, cx, cy, vfx_time, body_alpha);
     } else {
         stage.draw_sprite(
             face_base,
@@ -1653,6 +1698,13 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
             if glitch_level > 0.15 { glitch_level } else { 0.0 },
             vfx_time,
         );
+    }
+
+    if let Some(anim) = state.animation {
+        anim.parts(stage, compiled, cx, cy, vfx_time, false, body_alpha);
+        anim.effects(stage, compiled, cx, cy, vfx_time, state.audio_bands);
+    } else {
+        crate::motion::Animation::default().parts(stage, compiled, cx, cy, 0., false, body_alpha);
     }
 
     // 2. Eyes + Pupils + Front overlays
@@ -1802,6 +1854,19 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         pick_mouth_frame(mouth, state.mood, state.talk_phase)
     };
     stage.draw_sprite(mouth, mouth_frame, mouth_x, mouth_y, None, body_alpha, 0.0, vfx_time);
+
+    if let Some((stick_side, stick_pull)) = state.wall_stick {
+        draw_wall_slime_front(
+            stage,
+            stick_side,
+            stick_pull,
+            body_left,
+            body_right,
+            body_top,
+            body_bottom,
+            vfx_time,
+        );
+    }
 
     // 4. Reactive eyewear (activity glasses override Eyes slot)
     let frame_key = if state.anim_frame % 2 == 0 { "a" } else { "b" };
@@ -2486,9 +2551,14 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         }
     }
 
+    if let Some(anim) = state.animation {
+        std::mem::swap(&mut stage.layer, &mut stage.pixels);
+        anim.composite(stage, compiled, cx, cy, vfx_time);
+    }
+
     // 7. 5-bar pixel equalizer when audio is playing
     let max_band = state.audio_bands.iter().copied().fold(0.0f32, f32::max);
-    if max_band > 0.03 {
+    if max_band > 0.03 && !(state.animation.is_some() && compiled.motion.style == "mechanical" && state.is_music) {
         let bar_w = 4;
         let bar_gap = 2;
         let total_w = 5 * bar_w + 4 * bar_gap;
@@ -3000,6 +3070,219 @@ fn draw_aura_front(
             }
         }
         _ => {}
+    }
+}
+
+pub const WALL_SLIME_PAD_V: f32 = 8.0;
+pub const WALL_SLIME_MAX_STRETCH_V: f32 = 16.0;
+
+#[allow(clippy::too_many_arguments)]
+fn draw_wall_slime_back(
+    stage: &mut PixelStage,
+    side: WallStickSide,
+    pull: f32,
+    body_left: i32,
+    body_right: i32,
+    body_top: i32,
+    body_bottom: i32,
+    vfx_time: f32,
+) {
+    let outline = Rgba(0x14, 0x53, 0x2d, 240);
+    let shade = Rgba(0x16, 0xa3, 0x4a, 232);
+    let main_col = Rgba(0x4a, 0xde, 0x80, 230);
+    let hi_col = Rgba(0xbb, 0xf7, 0xd0, 245);
+
+    let pull = pull.clamp(0.0, 1.0);
+    let stretch = (pull * WALL_SLIME_MAX_STRETCH_V).round() as i32;
+    let pad = WALL_SLIME_PAD_V.round() as i32;
+    let drip_cycle = (vfx_time * 0.35).fract();
+    let drip_drop = (drip_cycle * 11.0).round() as i32;
+
+    match side {
+        WallStickSide::Left | WallStickSide::Right => {
+            let is_left = side == WallStickSide::Left;
+            let dir = if is_left { 1 } else { -1 };
+            let edge_x = if is_left { body_left } else { body_right };
+            let wall_x = (edge_x - dir * (pad + stretch)).clamp(0, STAGE_W as i32 - 1);
+            let y0 = (body_top - 4).max(2);
+            let y1 = (body_bottom + 6).min(STAGE_H as i32 - 12);
+            let h = (y1 - y0).max(18);
+
+            // 1. Flat squished slime cushion flush against screen edge
+            let pad_w = 5;
+            let px0 = if is_left { wall_x } else { wall_x - pad_w + 1 };
+            stage.fill_rect(px0, y0 - 1, pad_w + 1, h + 2, outline);
+            stage.fill_rect(px0, y0, pad_w, h, shade);
+            let inner_x = if is_left { wall_x + 1 } else { wall_x - pad_w + 2 };
+            stage.fill_rect(inner_x, y0 + 2, (pad_w - 2).max(2), (h - 4).max(8), main_col);
+            // Glossy vertical shine streak on wall pad
+            let shine_x = if is_left { wall_x + 2 } else { wall_x - 3 };
+            stage.fill_rect(shine_x, y0 + 5, 2, (h / 3).max(6), hi_col);
+
+            // 2. Slow oozing gravity drip along the wall edge below the cushion
+            let drip_y = (y1 + 1 + drip_drop).min(STAGE_H as i32 - 6);
+            let drip_x = if is_left { wall_x } else { wall_x - 3 };
+            // Thin trail connecting cushion to droplet
+            if drip_drop > 1 {
+                let trail_x = if is_left { wall_x + 1 } else { wall_x - 2 };
+                stage.fill_rect(trail_x, y1, 2, drip_drop, shade);
+            }
+            stage.fill_rect(drip_x, drip_y - 1, 4, 6, outline);
+            stage.fill_rect(drip_x + (if is_left { 0 } else { 1 }), drip_y, 3, 4, main_col);
+            stage.fill_rect(drip_x + 1, drip_y + 1, 1, 2, hi_col);
+
+            // 3. Elastic goo bridge / strands between screen edge and pet side
+            let span_start = if is_left { wall_x + 3 } else { edge_x - 9 };
+            let span_end = if is_left { edge_x + 9 } else { wall_x - 3 };
+            let span = (span_end - span_start).max(1);
+            let strand_fracs = [0.16f32, 0.38, 0.62, 0.84];
+            let strand_base_r = [5.5f32, 7.0, 6.5, 5.0];
+            for sx in span_start..=span_end {
+                let u = ((sx - span_start) as f32 / span as f32).clamp(0.0, 1.0);
+                // Pinch in middle as user pulls pet away from wall
+                let neck = 1.0 - 4.0 * u * (1.0 - u) * (0.28 + pull * 0.56);
+                for (&frac, &br) in strand_fracs.iter().zip(strand_base_r.iter()) {
+                    let sy_c = y0 + (h as f32 * frac).round() as i32;
+                    let half_r = (br * neck * (1.0 - pull * 0.25)).round().max(1.0) as i32;
+                    let top = sy_c - half_r;
+                    let sh = half_r * 2 + 1;
+                    stage.blend_px(sx, top - 1, outline);
+                    stage.blend_px(sx, top + sh, outline);
+                    for yy in top..(top + sh) {
+                        let col = if yy == top {
+                            hi_col
+                        } else if yy == top + sh - 1 {
+                            shade
+                        } else {
+                            main_col
+                        };
+                        stage.blend_px(sx, yy, col);
+                    }
+                }
+            }
+        }
+        WallStickSide::Top => {
+            let edge_y = body_top;
+            let wall_y = (edge_y - (pad + stretch)).clamp(0, STAGE_H as i32 - 1);
+            let x0 = (body_left - 4).max(2);
+            let x1 = (body_right + 4).min(STAGE_W as i32 - 4);
+            let w = (x1 - x0).max(24);
+
+            // 1. Flat horizontal slime cushion flush against top screen edge
+            let pad_h = 5;
+            stage.fill_rect(x0 - 1, wall_y, w + 2, pad_h + 1, outline);
+            stage.fill_rect(x0, wall_y, w, pad_h, shade);
+            stage.fill_rect(x0 + 2, wall_y + 1, (w - 4).max(12), (pad_h - 2).max(2), main_col);
+            stage.fill_rect(x0 + 6, wall_y + 2, (w / 3).max(8), 2, hi_col);
+
+            // 2. Two slow hanging slime droplets on the sides of the ceiling splat
+            let drop2 = (((vfx_time * 0.35 + 0.5).fract()) * 9.0).round() as i32;
+            for (dx, dd) in [(x0 + 3, drip_drop.min(9)), (x1 - 7, drop2)] {
+                let dy = (wall_y + pad_h + dd).min(STAGE_H as i32 - 6);
+                if dd > 1 {
+                    stage.fill_rect(dx + 1, wall_y + pad_h, 2, dd, shade);
+                }
+                stage.fill_rect(dx - 1, dy, 6, 4, outline);
+                stage.fill_rect(dx, dy, 4, 3, main_col);
+                stage.fill_rect(dx + 1, dy + 1, 2, 1, hi_col);
+            }
+
+            // 3. Vertical elastic goo strands between ceiling and top of pet head
+            let span_start = wall_y + 3;
+            let span_end = (edge_y + 3).max(span_start + 1);
+            let span = (span_end - span_start).max(1);
+            let strand_fracs = [0.18f32, 0.40, 0.62, 0.84];
+            let strand_base_r = [5.5f32, 7.0, 6.5, 5.0];
+            for sy in span_start..=span_end {
+                let u = ((sy - span_start) as f32 / span as f32).clamp(0.0, 1.0);
+                let neck = 1.0 - 4.0 * u * (1.0 - u) * (0.28 + pull * 0.56);
+                for (&frac, &br) in strand_fracs.iter().zip(strand_base_r.iter()) {
+                    let sx_c = x0 + (w as f32 * frac).round() as i32;
+                    let half_r = (br * neck * (1.0 - pull * 0.25)).round().max(1.0) as i32;
+                    let left = sx_c - half_r;
+                    let sw = half_r * 2 + 1;
+                    stage.blend_px(left - 1, sy, outline);
+                    stage.blend_px(left + sw, sy, outline);
+                    for xx in left..(left + sw) {
+                        let col = if xx == left {
+                            hi_col
+                        } else if xx == left + sw - 1 {
+                            shade
+                        } else {
+                            main_col
+                        };
+                        stage.blend_px(xx, sy, col);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_wall_slime_front(
+    stage: &mut PixelStage,
+    side: WallStickSide,
+    _pull: f32,
+    body_left: i32,
+    body_right: i32,
+    body_top: i32,
+    body_bottom: i32,
+    vfx_time: f32,
+) {
+    let outline = Rgba(0x14, 0x53, 0x2d, 235);
+    let main_col = Rgba(0x4a, 0xde, 0x80, 222);
+    let hi_col = Rgba(0xd9, 0xf9, 0x9d, 248);
+
+    let bob_drip = ((vfx_time * 1.6).sin() * 1.2).round() as i32;
+
+    // Clinging wet slime splatters overlapping the stuck edge of the pet's body
+    let draw_blob = |stage: &mut PixelStage, bx: i32, by: i32, bw: i32, bh: i32| {
+        stage.fill_rect(bx - 1, by, bw + 2, bh, outline);
+        stage.fill_rect(bx, by - 1, bw, bh + 2, outline);
+        stage.fill_rect(bx, by, bw, bh, main_col);
+        if bw >= 4 && bh >= 4 {
+            stage.fill_rect(bx + 1, by + 1, 2, 2, hi_col);
+        }
+    };
+
+    match side {
+        WallStickSide::Left | WallStickSide::Right => {
+            let is_left = side == WallStickSide::Left;
+            let edge_x = if is_left { body_left } else { body_right };
+            let h = (body_bottom - body_top).max(24);
+            let blobs = [
+                (0.14f32, 6, 8),
+                (0.42f32, 8, 10),
+                (0.72f32, 7, 9),
+            ];
+            for (frac, bw, bh) in blobs {
+                let by = body_top + (h as f32 * frac).round() as i32;
+                let bx = if is_left { edge_x + 2 } else { edge_x - bw - 1 };
+                draw_blob(stage, bx, by, bw, bh);
+            }
+            // Small hanging drip on the bottom edge of the stuck side
+            let dx = if is_left { edge_x + 4 } else { edge_x - 8 };
+            let dy = body_bottom - 3 + bob_drip.max(0);
+            draw_blob(stage, dx, dy, 4, 6);
+        }
+        WallStickSide::Top => {
+            let w = (body_right - body_left).max(24);
+            let blobs = [
+                (0.16f32, 9, 6),
+                (0.48f32, 11, 7),
+                (0.78f32, 8, 6),
+            ];
+            for (frac, bw, bh) in blobs {
+                let bx = body_left + (w as f32 * frac).round() as i32 - bw / 2;
+                let by = body_top - 1;
+                draw_blob(stage, bx, by, bw, bh);
+            }
+            // Hanging drop near top corner of forehead
+            let dx = body_left + (w as f32 * 0.34).round() as i32;
+            let dy = body_top + 4 + bob_drip.max(0);
+            draw_blob(stage, dx, dy, 4, 6);
+        }
     }
 }
 

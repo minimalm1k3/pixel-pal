@@ -200,6 +200,7 @@ impl SettingsTab {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RecordingHotkey {
+    Slot(i32),
     Finder,
     Reminder,
     None,
@@ -240,6 +241,7 @@ impl RecordingHotkey {
     fn id(self) -> i32 {
         use crate::screenshot::*;
         match self {
+            Self::Slot(id) => id,
             Self::Region => HOTKEY_ID_REGION,
             Self::Full => HOTKEY_ID_FULL,
             Self::Finder => FINDER,
@@ -320,6 +322,10 @@ struct SettingsWindow {
     wardrobe_stage: PixelStage,
     studio_json: String,
     studio_mood: CompanionMood,
+    studio_event: usize,
+    studio_variant: usize,
+    studio_since: f32,
+    studio_gesture: bool,
     studio_compiled: Option<CompiledSkin>,
     studio_tex: Option<TextureHandle>,
     studio_stage: PixelStage,
@@ -756,6 +762,10 @@ pub fn open_or_focus(
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
             studio_mood: CompanionMood::Neutral,
+            studio_event: 0,
+            studio_variant: 0,
+            studio_since: 0.,
+            studio_gesture: false,
             studio_compiled,
             studio_tex: None,
             studio_stage: PixelStage::new(),
@@ -1696,7 +1706,8 @@ fn tg_slider_row_f64(
     ui.label(RichText::new(label).size(13.5).color(pal.ink_secondary));
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        let slider_w = (ui.available_width() - 74.0).max(120.0);
+        let label_w = ui.painter().layout_no_wrap(display.clone(), egui::FontId::proportional(13.), pal.accent).size().x;
+        let slider_w = (ui.available_width() - (label_w + 20.).max(74.)).max(100.);
         changed |= tg_slider_f64(ui, pal, slider_w, val, *range.start(), *range.end(), step);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.label(
@@ -1815,6 +1826,7 @@ impl SettingsWindow {
         }
         let mut next = self.settings.clone();
         let field = match target {
+            RecordingHotkey::Slot(id) => next.clip_slots.get_mut(id),
             RecordingHotkey::Finder => &mut next.finder.hotkey,
             RecordingHotkey::Reminder => &mut next.reminder_hotkey,
             RecordingHotkey::Region => &mut next.screenshot_hotkey,
@@ -2012,6 +2024,15 @@ impl SettingsWindow {
         st.butterfly_pos = butterfly_pos;
         st.show_pillow = show_pillow;
 
+        let elapsed = t - self.studio_since;
+        if elapsed >= 3. { self.studio_gesture = false; }
+        let event = if self.studio_gesture { "gesture" } else { crate::motion::EVENTS[self.studio_event].0 };
+        let cue = crate::motion::Cue {
+            event, age: elapsed % 3., variant: self.studio_variant.wrapping_add((elapsed / 3.) as usize),
+            beat: (t * 6.).sin().max(0.), gain: crate::motion::LEVELS[self.settings.motion_level.min(3) as usize].0,
+            ..Default::default()
+        };
+        crate::motion::preview(&mut st, comp, cue);
         render_skin(&mut self.studio_stage, comp, &st);
         let rgba = self.studio_stage.to_rgba_scaled(200, 184);
         let img = ColorImage::from_rgba_unmultiplied([200, 184], &rgba);
@@ -2715,6 +2736,12 @@ impl SettingsWindow {
                                 json_changed = true;
                             }
 
+                            if !self.studio_warnings.is_empty() {
+                                ui.label(i18n::tr(lang, "Предупреждения скина", "Skin warnings"));
+                                egui::ScrollArea::vertical().max_height(72.).show(ui, |ui| {
+                                    for w in &self.studio_warnings { ui.label(w); }
+                                });
+                            }
                             if !self.studio_errors.is_empty() {
                                 ui.add_space(8.0);
                                 egui::Frame::NONE
@@ -2834,6 +2861,39 @@ impl SettingsWindow {
 
                                 ui.add_space(10.0);
 
+                                let list = crate::motion::EVENTS;
+                                let title = |i: usize| i18n::tr(lang, list[i].1, list[i].2);
+                                ui.spacing_mut().interact_size.y = 31.;
+                                ui.spacing_mut().button_padding = Vec2::new(12., 6.);
+                                let visuals = ui.visuals_mut();
+                                visuals.override_text_color = Some(pal.ink);
+                                visuals.widgets.inactive.weak_bg_fill = pal.field_bg;
+                                visuals.widgets.hovered.weak_bg_fill = pal.field_bg_hover;
+                                visuals.widgets.active.weak_bg_fill = pal.accent_soft;
+                                visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
+                                visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
+                                egui::ComboBox::from_id_salt("motion_context")
+                                    .width(inner_w)
+                                    .selected_text(if self.studio_gesture {
+                                        i18n::tr(lang, "Жест питомца", "Pet gesture")
+                                    } else { title(self.studio_event) })
+                                    .show_ui(ui, |ui| {
+                                        for i in 0..list.len() {
+                                            if ui.selectable_value(&mut self.studio_event, i, title(i)).clicked() {
+                                                self.studio_since = self.start_time.elapsed().as_secs_f32();
+                                                self.studio_gesture = false;
+                                            }
+                                        }
+                                    });
+                                ui.add_space(6.);
+                                if ui.add_sized([inner_w, 31.], egui::Button::new(
+                                    RichText::new(i18n::tr(lang, "Случайный жест", "Random gesture")).color(pal.accent)
+                                ).fill(pal.accent_soft).corner_radius(10.)).clicked() {
+                                    self.studio_variant = i18n::rand_u64() as usize;
+                                    self.studio_gesture = true;
+                                    self.studio_since = self.start_time.elapsed().as_secs_f32();
+                                }
+                                ui.add_space(8.);
                                 // Full-width Save & Apply button inside .studio-preview (matching settings.html!)
                                 let can_save = !self.studio_json.trim().is_empty()
                                     && self.studio_errors.is_empty();
@@ -2877,7 +2937,7 @@ impl SettingsWindow {
         );
 
         if do_copy_prompt {
-            if crate::watcher::set_clipboard_text(SKIN_PROMPT).is_ok() {
+            if crate::watcher::set_clipboard_text(&SKIN_PROMPT).is_ok() {
                 self.set_toast(i18n::tr(
                     lang,
                     "Промпт скопирован в буфер обмена",
@@ -3645,6 +3705,31 @@ impl SettingsWindow {
                     &mut self.settings.follow_cursor,
                     true,
                 );
+                self.search.anchor(ui, K::Motion);
+                let mut level = self.settings.motion_level.min(3) as f64;
+                let label = [
+                    i18n::tr(lang, "Спокойный", "Calm"),
+                    i18n::tr(lang, "Естественный", "Natural"),
+                    i18n::tr(lang, "Живой", "Lively"),
+                    i18n::tr(lang, "Гиперактивный", "Hyperactive"),
+                ][level as usize];
+                if tg_slider_row_f64(ui, pal, i18n::tr(lang, "Активность питомца", "Pet activity"),
+                    &mut level, 0.0..=3.0, 1.0, label.to_owned()) {
+                    self.settings.motion_level = level.round() as u8;
+                    changed = true;
+                }
+                changed |= tg_switch_row(ui, pal,
+                    i18n::tr(lang, "Снижать активность во время работы", "Reduce activity while working"),
+                    i18n::tr(lang, "Более спокойные движения при работе, звонках и видео", "Gentler motion during work, calls and videos"),
+                    &mut self.settings.motion_auto, true);
+                changed |= tg_switch_row(ui, pal,
+                    i18n::tr(lang, "Реагировать на приближение курсора", "React to the cursor"),
+                    i18n::tr(lang, "Жесты при наведении и поглаживании", "Gestures on approach and petting"),
+                    &mut self.settings.motion_cursor, true);
+                changed |= tg_switch_row(ui, pal,
+                    i18n::tr(lang, "Самостоятельные перемещения", "Short walks"),
+                    i18n::tr(lang, "Иногда отходить на ширину тела при приближении курсора и возвращаться", "Sometimes move one body width on approach and return"),
+                    &mut self.settings.motion_walk, self.settings.motion_cursor);
                 self.search.anchor(ui, K::Dock);
                 changed |= tg_switch_row(
                     ui,
@@ -5372,6 +5457,87 @@ impl SettingsWindow {
         }
     }
 
+    fn slot_shortcut(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang, id: i32) {
+        let target = RecordingHotkey::Slot(id);
+        let recording = self.recording_hotkey == target;
+        let key = self.settings.clip_slots.get(id);
+        let assigned = !key.is_empty();
+        let busy = assigned && !crate::screenshot::registered(id);
+        let label = if recording {
+            i18n::tr(lang, "Нажми клавиши…", "Press keys…").to_owned()
+        } else if assigned {
+            format_hotkey_display(key)
+        } else {
+            i18n::tr(lang, "Назначить", "Assign").to_owned()
+        };
+        let kind = if recording { BtnKind::Primary } else if busy { BtnKind::DangerSoft } else { BtnKind::Secondary };
+        ui.horizontal(|ui| {
+            let button = tg_capsule_btn(ui, pal, &label, kind, true);
+            if button.clicked() {
+                self.set_recording_hotkey(if recording { RecordingHotkey::None } else { target });
+            }
+            if busy {
+                button.on_hover_text(i18n::tr(lang, "Сочетание занято", "Shortcut unavailable"));
+            }
+            if assigned && ui.add(egui::Button::new(RichText::new("×").color(pal.ink_secondary).size(18.)).frame(false))
+                .on_hover_text(i18n::tr(lang, "Убрать сочетание", "Clear shortcut")).clicked() {
+                self.assign_shortcut(target, String::new());
+            }
+        });
+    }
+
+    fn ui_slot_shortcuts(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
+        use crate::clip_slots::{MENU, STORE, COPY, COUNT};
+        self.search.anchor(ui, K::Slots);
+        tg_card(ui, pal, K::Slots.text(lang),
+            i18n::tr(lang,
+                "Запиши текст из буфера в слот. Скопируй его обратно и вставь как обычно. Слоты очищаются при выходе из Pixel Pal.",
+                "Save clipboard text in a slot. Copy it back and paste as usual. Slots clear when Pixel Pal quits."),
+            |_| {}, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new(i18n::tr(lang, "Меню у курсора", "Menu at cursor")).color(pal.ink));
+                    self.slot_shortcut(ui, pal, lang, MENU);
+                });
+                ui.add_space(8.);
+                ui.label(RichText::new(i18n::tr(lang,
+                    "Esc отменяет назначение, Backspace убирает сочетание. Занятые сочетания выделены красным.",
+                    "Esc cancels recording. Backspace removes a shortcut. Unavailable shortcuts appear in red."))
+                    .size(12.5).color(pal.ink_secondary));
+                ui.add_space(12.);
+                let store = i18n::tr(lang, "Записать в слот", "Save to slot");
+                let copy = i18n::tr(lang, "Скопировать из слота", "Copy from slot");
+                let slot = i18n::tr(lang, "Слот", "Slot");
+                if ui.available_width() >= 560. {
+                    egui::Grid::new("slot_keys").num_columns(3).spacing([18., 7.]).show(ui, |ui| {
+                        for heading in [slot, store, copy] {
+                            ui.label(RichText::new(heading).strong().color(pal.ink_secondary));
+                        }
+                        ui.end_row();
+                        for i in 0..COUNT as i32 {
+                            ui.label(RichText::new((i+1).to_string()).strong().color(pal.accent));
+                            for id in [STORE+i,COPY+i] {
+                                ui.allocate_ui_with_layout(Vec2::new(226.,34.), Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_min_width(226.);
+                                        self.slot_shortcut(ui, pal, lang, id);
+                                    });
+                            }
+                            ui.end_row();
+                        }
+                    });
+                } else {
+                    for i in 0..COUNT as i32 {
+                        ui.label(RichText::new(format!("{slot} {}", i+1)).strong().color(pal.accent));
+                        for (title,id) in [(store,STORE+i),(copy,COPY+i)] {
+                            ui.label(RichText::new(title).color(pal.ink_secondary));
+                            self.slot_shortcut(ui,pal,lang,id);
+                        }
+                        ui.add_space(8.);
+                    }
+                }
+            });
+    }
+
     fn ui_smart_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
         tg_page_header(ui, pal, K::Smart.text(lang), K::SmartDesc.text(lang));
         let mut changed = false;
@@ -5428,6 +5594,8 @@ impl SettingsWindow {
                 );
             },
         );
+        ui.add_space(16.);
+        self.ui_slot_shortcuts(ui, pal, lang);
 
         if changed {
             self.commit_settings();
@@ -6171,7 +6339,7 @@ fn is_valid_hhmm(s: &str) -> bool {
     )
 }
 
-fn format_hotkey_display(raw: &str) -> String {
+pub(crate) fn format_hotkey_display(raw: &str) -> String {
     raw.split('+')
         .map(|part| {
             let p = part.trim();
@@ -6626,7 +6794,7 @@ unsafe fn panel_proc(
 }
 
 #[cfg(windows)]
-fn read_clipboard_text_simple() -> Option<String> {
+pub(crate) fn read_clipboard_text_simple() -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -6920,6 +7088,10 @@ mod tests {
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
             studio_mood: CompanionMood::Neutral,
+            studio_event: 0,
+            studio_variant: 0,
+            studio_since: 0.,
+            studio_gesture: false,
             studio_compiled,
             studio_tex: None,
             studio_stage: PixelStage::new(),

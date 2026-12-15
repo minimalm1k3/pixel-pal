@@ -93,6 +93,8 @@ pub struct SkinAttach {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SkinJson {
     #[serde(default)]
+    pub motion: Option<crate::motion::Profile>,
+    #[serde(default)]
     pub format: Option<String>,
     pub id: String,
     pub name: String,
@@ -468,6 +470,15 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
     } else {
         None
     };
+    if let Some(ref s) = skin {
+        if let Some(mut profile) = s.motion.clone() {
+            warnings.extend(profile.check(s).into_iter().map(|msg| format!("motion.{msg}")));
+        }
+    } else if errors.is_empty() {
+        if let Err(e) = serde_json::from_value::<SkinJson>(patched_val.clone()) {
+            errors.push(format!("JSON: {e}"));
+        }
+    }
     let final_json = serde_json::to_string_pretty(&patched_val).unwrap_or(cleaned);
 
     ValidationResult {
@@ -479,7 +490,15 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
     }
 }
 
-pub const SKIN_PROMPT: &str = r##"You are creating a chunky, authentic pixel-art skin for Pixel Pal, my desktop companion, in JSON format ("companion-skin/1").
+pub static SKIN_PROMPT: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    use crate::motion::{EVENTS, MOVES, STYLES, TRAITS};
+    PROMPT_TEMPLATE.replace("@styles", &STYLES.join(", "))
+        .replace("@traits", &TRAITS.join(", "))
+        .replace("@moves", &MOVES.join(", "))
+        .replace("@events", &EVENTS.iter().map(|e| e.0).collect::<Vec<_>>().join(", "))
+});
+
+const PROMPT_TEMPLATE: &str = r##"You are creating a chunky, authentic pixel-art skin for Pixel Pal, my desktop companion, in JSON format ("companion-skin/1").
 Read my message and any attached images, then return ONE valid JSON file that draws my subject and looks like crisp retro pixel art (like a 16-bit/32-bit game sprite, NOT a downscaled smooth vector drawing).
 
 ### Pixel-art style & readability (CRITICAL)
@@ -491,8 +510,8 @@ Read my message and any attached images, then return ONE valid JSON file that dr
 - **Optional custom headphones**: you MAY include a "headphones" sprite (frame "on", anchor at head center) styled to match the character (matte black, metallic, fur muffs, armor plates, accent stripe). Pixel Pal puts them on automatically when music or games are playing.
 
 ### How to work
-1. Reply with at most 3 short lines of notes, then the complete JSON in ONE ```json code block (or downloadable `<id>.json`). Nothing else.
-2. Do not ask follow-up questions unless something essential is missing — pick sensible defaults and note them briefly.
+1. Return just one complete JSON object, preferably as a downloadable <id>.json.
+2. Pick sensible defaults when details are missing.
 3. **If you can run code (Python/JS)**, build the sprite matrices with code on a coarse grid (e.g. ~56x44 logical pixels scaled 2x2 to ~112x88) and programmatically verify BEFORE replying: equal row lengths in every frame, every non-"." character declared in "keys", all color names defined in "colors" as "#RRGGBB", anchors valid, every "eyeL" frame listed in "eyes.frames", and all 3 pupil sizes ("S", "M", "L") staying inside the eye when their center is anywhere in "box".
 4. If I paste validation errors back, fix only those and return the full valid JSON.
 
@@ -500,7 +519,7 @@ Read my message and any attached images, then return ONE valid JSON file that dr
 - Virtual stage: 180x158 px, head centered at (0, 0). Transparent pixel is "." (dot).
 - "faceBase" (max 128x100 px): main body/head with "anchor" at the point between the eyes, ~7 px below eye level. Leave space on the face for the eye sprites (they draw on top).
   - Required frame: "base".
-  - Recommended animation frames: "idle2" (breathing, alternates with "base"), "bounce", "happy", "sleep", "angry" (alternates with "bounce"). Keep the feet on the same row in every frame.
+  - Required additional animation frames: "idle2" (breathing, alternates with "base"), "bounce", "happy", "sleep", "angry" (alternates with "bounce"). Keep the feet on the same row in every frame.
 - Eyes: "eyeL" (anchor at eye center) and "eyeR": { "mirror": "eyeL" }.
   - Default eye offsets are (-33, -7) and (+33, -7); customize via "layout": { "eyeOffset": [dx, dy], "mouthOffset": [0, my] }.
   - Required eye frames: "open", "half", "shut". Recommended: "wide", "happy", "angry", "sad", "heart", "star", "glitch".
@@ -539,6 +558,39 @@ Read my message and any attached images, then return ONE valid JSON file that dr
     }
   }
 }
+
+### Character animation (REQUIRED for newly generated skins)
+Design a motion signature from this specific character's anatomy, material and temperament.
+Draw ALL six body poses, changing the silhouette and posture, keeping the facial anchor, feet
+and attachment points aligned. Leave room inside the stage for moving parts and equipment.
+Draw movable ears, paws, tail, wings, feelers, gears, lights or magical effects as appropriate.
+Use separate sprites with a base frame, not duplicated on the body. A rigid object can use glints.
+Add a top-level "motion" object. This miniature example shows the syntax only. Define the
+referenced tail sprite in sprites and replace the example with your character's own design.
+"motion": {
+  "style":"floating","personality":"playful","energy":0.7,"elasticity":0.9,
+  "gravity":0.15,"breathing":0.6,"cursorCuriosity":0.85,
+  "parts":[{"sprite":"tail","pivot":[12,0],"offset":[0,24],"layer":"behind","motion":"wave","amplitude":4,"periodMs":1800,"phase":20}],
+  "idleGestures":["float","stretch","fade","peek","tailFlip"],
+  "sequences":{"tailFlip":{"frames":["base","bounce","happy","idle2"],"frameMs":150,"repeats":2,"transitionMs":180}},
+  "reactions":{"music":["wave","float"],"cursorNear":["lean","peek"],"petting":["glow","tailFlip"],"throw":["trail"],"landing":["spring"]}
+}
+Style (one): @styles
+Personality (one): @traits
+Numeric personality and physics values range from 0 to 1. Up to 16 parts in drawing order.
+pivot = sprite pixel, offset = pivot location relative to faceBase anchor (+x right, +y down).
+layer = behind or front. Part motion = rotate (degrees), slide, lift, wave (pixels) or pulse (opacity).
+Amplitude 0..32, periodMs 100..60000, phase in degrees -360..360. Stagger symmetric parts.
+Sequences use 1..64 existing faceBase frame names, frameMs 30..2000, repeats 1..16,
+transitionMs 100..300. Use distinct sequence names, never override built-in moves.
+Allowed gestures (or a defined sequence name): @moves
+Define at least five distinct signature idleGestures. Fill reactions for EVERY event below
+except idle (ambient breathing). Each value is an array of alternatives. Give joy and surprise
+three alternatives each, sleep and wake two each. Make sleep subtle. Choose movements that
+express the character while typing, walking, listening to music, falling and reacting to touch.
+Events: @events
+Check all references, dimensions, palette keys, pivots, boxes and JSON syntax before output.
+Return only the complete skin JSON, no comments, ellipses, markdown or explanation.
 
 Describe the character I want below:
 "##;

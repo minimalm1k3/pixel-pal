@@ -50,6 +50,55 @@ impl CompanionState {
             if (dx as f32).hypot(dy as f32) > 4.0 {
                 self.drag_moved = true;
             }
+            if let Some(side) = self.stuck_wall {
+                let d = self.dpi_scale.max(1.0);
+                let total_dist = (dx as f32).hypot(dy as f32);
+                let pull_away = match side {
+                    skin_engine::WallStickSide::Left => (dx as f32).max(0.0),
+                    skin_engine::WallStickSide::Right => (-dx as f32).max(0.0),
+                    skin_engine::WallStickSide::Top => (dy as f32).max(0.0),
+                };
+                let effective_pull = pull_away.max(total_dist * 0.65);
+                let peel_threshold = 44.0 * d;
+                if effective_pull >= peel_threshold {
+                    // Peeled off the screen edge!
+                    self.stuck_wall = None;
+                    self.stuck_pull = 0.0;
+                    let (min_x, max_x, min_y, max_y) = self.drag_bounds(wa);
+                    self.win_x = self.win_x.clamp(min_x, max_x);
+                    self.win_y = self.win_y.clamp(min_y, max_y);
+                    self.drag_start_cursor = cur;
+                    self.drag_start_win = (self.win_x, self.win_y);
+                    self.drag_samples.clear();
+                    self.drag_samples.push_back((Instant::now(), cur.0, cur.1));
+                    self.play_sfx(crate::sound::SoundKind::SlimePeel);
+                    self.spawn_particle("💧", crate::d2d::ColorF::rgb(74, 222, 128));
+                    self.spawn_particle("✦", crate::d2d::ColorF::rgb(134, 239, 172));
+                    self.set_mood(skin_engine::CompanionMood::Surprised, 900);
+                } else {
+                    let t = (effective_pull / peel_threshold).clamp(0.0, 1.0);
+                    self.stuck_pull = t;
+                    let stretch_px = self.wall_stick_stretch_px(t);
+                    let (ax, ay) = self.stuck_anchor_win;
+                    match side {
+                        skin_engine::WallStickSide::Left => {
+                            self.win_x = ax + stretch_px;
+                            self.win_y = ay + (dy as f32 * 0.14).clamp(-10.0 * d, 10.0 * d).round() as i32;
+                        }
+                        skin_engine::WallStickSide::Right => {
+                            self.win_x = ax - stretch_px;
+                            self.win_y = ay + (dy as f32 * 0.14).clamp(-10.0 * d, 10.0 * d).round() as i32;
+                        }
+                        skin_engine::WallStickSide::Top => {
+                            self.win_x = ax + (dx as f32 * 0.14).clamp(-10.0 * d, 10.0 * d).round() as i32;
+                            self.win_y = ay + stretch_px;
+                        }
+                    }
+                }
+                self.needs_redraw = true;
+                self.hud_needs_redraw = true;
+                return true;
+            }
             let (min_x, max_x, min_y, max_y) = self.drag_bounds(wa);
             self.win_x = (self.drag_start_win.0 + dx).clamp(min_x, max_x);
             self.win_y = (self.drag_start_win.1 + dy).clamp(min_y, max_y);
@@ -65,22 +114,7 @@ impl CompanionState {
                         self.drag_dizzy_triggered = true;
                         let newly = achievements::record_dizzy(&mut self.achievements);
                         self.handle_achievement_unlocks(newly);
-                        let lang = self.lang();
                         self.set_mood(skin_engine::CompanionMood::Dizzy, 4000);
-                        self.show_bubble(companion::BubbleState {
-                            badge: i18n::tr(lang, "Укачало!", "So Dizzy!").to_string(),
-                            title: String::new(),
-                            text: i18n::pick_lang(lang, i18n::DIZZY_RU, i18n::DIZZY_EN).to_string(),
-                            color_swatch: None,
-                            accent_border: None,
-                            actions: Vec::new(),
-                            copyable_text: None,
-                            click_notif: None,
-                            click_open_settings_tab: None,
-                            click_open_hub_tab: None,
-                            expires_at: Some(now + Duration::from_secs(4)),
-                            is_break: false,
-                        });
                     }
                 }
             }
@@ -100,6 +134,16 @@ impl CompanionState {
         false
     }
     pub fn finish_drag(&mut self, wa: MonitorWorkArea) {
+        if self.stuck_wall.is_some() {
+            // Released before peeling all the way off -> spring back onto the slime!
+            self.stuck_pull = 0.0;
+            self.win_x = self.stuck_anchor_win.0;
+            self.win_y = self.stuck_anchor_win.1;
+            self.drag_samples.clear();
+            self.needs_redraw = true;
+            self.hud_needs_redraw = true;
+            return;
+        }
         let moved_dist = ((self.win_x - self.drag_start_win.0) as f32)
             .hypot((self.win_y - self.drag_start_win.1) as f32);
 

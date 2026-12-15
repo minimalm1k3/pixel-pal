@@ -25,11 +25,13 @@ On macOS, data is stored in `~/Library/Application Support/com.vaban.pixel-pal`.
 
 On macOS, notification reactions and audio analysis are off by default. When enabled, Accessibility reads visible notification banners and ScreenCaptureKit supplies system audio for the beat detector. Audio samples are processed locally in memory and discarded. Screenshot capture uses the screen recording permission.
 
+Motion preferences and character animation profiles are stored locally. Reactions use existing activity signals and do not save cursor paths or keystrokes.
+
 On Windows, settings, custom characters, achievements, activity statistics, reminders and the optional memory are stored in `%APPDATA%\com.vaban.pixel-pal`. Memory is off until you enable it. Uninstalling the app does not delete this folder; you can delete it yourself.
 
 - **Typing:** the app notices that a key was pressed, not which one, and never records text.
 - **Notifications, media and active windows:** read on your computer so the character can react to them.
-- **Clipboard:** used for the clipboard history and helper. The history is kept in memory and disappears when the app closes.
+- **Clipboard:** used for the clipboard history and helper. History and the nine manual text slots are kept in memory until the app closes. Only the shortcut assignments are saved. Slot contents are not included in the External Display protocol. Text copied to the system clipboard can still appear in clipboard history.
 - **Screenshots:** go to your clipboard or to a file you choose.
 - **Achievements & wardrobe:** progress counters (active days, time in apps/music/AI editors, breaks, cleanups, background tasks, best typing speed, throws, screenshots, first/last active dates, unlocked tiers, secrets and equipped wardrobe items) stay strictly local in `achievements.json`. Visual effects such as the moon phase are calculated locally with no internet requests.
 - **Crash log:** if the app ever crashes unexpectedly, technical error details (app version, OS, panic message, source location and backtrace) are written locally to `crash.log` in the data folder. It is never uploaded anywhere unless you choose to share it when reporting a bug.
@@ -65,11 +67,13 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 
 В macOS реакции на уведомления и анализ звука по умолчанию выключены. При включении этих функций «Универсальный доступ» позволяет читать видимые баннеры уведомлений, а ScreenCaptureKit передаёт системный звук для определения ритма. Звук обрабатывается локально в памяти и не сохраняется. Для скриншотов используется разрешение на запись экрана.
 
+Настройки движения и профили анимаций персонажей хранятся локально. Реакции используют уже доступные сигналы активности. Траектории курсора и нажатые клавиши не сохраняются.
+
 В Windows настройки, свои персонажи, достижения, статистика активности, напоминания и память хранятся в `%APPDATA%\com.vaban.pixel-pal`. Память выключена, пока вы её не включите. При удалении приложения эта папка остаётся, её можно удалить вручную.
 
 - **Печать:** приложение замечает сам факт нажатия, но не знает, какая клавиша нажата, и не записывает текст.
 - **Уведомления, медиа и активные окна:** читаются на вашем компьютере, чтобы персонаж на них реагировал.
-- **Буфер обмена:** используется для истории и подсказок. История хранится в оперативной памяти и пропадает при закрытии приложения.
+- **Буфер обмена:** используется для истории и подсказок. История и девять текстовых слотов хранятся в оперативной памяти до закрытия приложения. Сохраняются только назначения горячих клавиш. Содержимое слотов не включается в протокол внешнего экрана. Текст, скопированный в системный буфер, может попасть в историю буфера.
 - **Скриншоты:** попадают в буфер обмена или в выбранный вами файл.
 - **Достижения и гардероб:** счётчики прогресса (дни вместе, время в программах/музыке/ИИ-редакторах, перерывы, уборки, фоновые задачи, лучшая скорость печати, броски, скриншоты, даты первой и последней активности, открытые уровни, секретные ачивки и надетые вещи) хранятся только локально в `achievements.json`. Визуальные эффекты, включая фазу луны, вычисляются локально без обращения в интернет.
 - **Журнал сбоев:** при неожиданном падении технические сведения об ошибке (версия, ОС, текст ошибки, место в коде и стек вызовов) записываются локально в `crash.log` в папке данных. Файл никуда не отправляется — вы можете приложить его к баг-репорту по своему желанию.

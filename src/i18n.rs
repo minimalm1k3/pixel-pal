@@ -408,6 +408,7 @@ pub const DIZZY_EN: &[&str] = &[
     "Stop the ride, I want to get off!",
 ];
 
+#[allow(dead_code)]
 pub const THROW_RU: &[&str] = &[
     "УИИИИ!! Я тебе не баскетбольный мячик!",
     "Бум-бум! Отскок засчитан, но аккуратнее!",
@@ -415,6 +416,7 @@ pub const THROW_RU: &[&str] = &[
     "Ой-ой, стены жёсткие! Ещё разок — и я обижусь!",
     "Полетели! Жаль, парашют не выдали.",
 ];
+#[allow(dead_code)]
 pub const THROW_EN: &[&str] = &[
     "WHEEEE!! Hey, I'm not a basketball!",
     "Boing! Nice bounce, go easy on me though!",

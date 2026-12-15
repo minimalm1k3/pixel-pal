@@ -21,7 +21,7 @@ const GROUPS: &[(K, &[Page])] = &[
                 tab: SettingsTab::System,
                 icon: NavIcon::System,
                 key: K::System,
-                targets: &[K::Size, K::Opacity, K::HoverDelay, K::Eyes, K::Dock, K::Hide, K::Center],
+                targets: &[K::Size, K::Opacity, K::HoverDelay, K::Eyes, K::Motion, K::Dock, K::Hide, K::Center],
             },
             Page {
                 tab: SettingsTab::Memory,
@@ -82,6 +82,7 @@ const GROUPS: &[(K, &[Page])] = &[
                     K::Trash,
                     K::Watcher,
                     K::Clipboard,
+                    K::Slots,
                 ],
             },
             Page {
@@ -485,6 +486,8 @@ mod tests {
             ("звук", SettingsTab::General, K::Sound),
             ("курсор", SettingsTab::Finder, K::Finder),
             ("БУФЕР", SettingsTab::Smart, K::Clipboard),
+            ("слоты", SettingsTab::Smart, K::Slots),
+            ("clipboard slots", SettingsTab::Smart, K::Slots),
             (" clipboard ", SettingsTab::Smart, K::Clipboard),
             ("звук телеф", SettingsTab::Remote, K::Audio),
             ("ПРОМПТ", SettingsTab::Studio, K::Studio),

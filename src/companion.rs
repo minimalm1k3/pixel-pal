@@ -18,7 +18,8 @@ use crate::notifications::WinNotification;
 use crate::remote_display::RemoteServerHandle;
 use crate::skin_engine::{
     render_skin, CompiledSkin, CompanionMood, EquippedSlots, IdleSceneKind, PixelStage,
-    RenderState, STAGE_H, STAGE_W,
+    RenderState, WallStickSide, STAGE_CX, STAGE_CY, STAGE_H, STAGE_W, WALL_SLIME_MAX_STRETCH_V,
+    WALL_SLIME_PAD_V,
 };
 use crate::skins::{is_builtin_skin, load_single_skin, validate_skin_json};
 use crate::sound::{self, SoundKind};
@@ -322,6 +323,7 @@ pub enum HitAction {
     HubClose,
     HubNotifClick(usize),
     HubNotifCopy(usize),
+    HubNotifDismiss(usize),
     HubClipClick(usize),
     HubResize(HubResizeDir),
     MiniPlayerArea,
@@ -505,10 +507,15 @@ pub struct CompanionState {
     pub flying: bool,
     pub gravity_dropping: bool,
     pub drop_vy: f32,
+    pub throws_until_slime: u32,
+    pub throw_can_stick: bool,
+    pub stuck_wall: Option<WallStickSide>,
+    pub stuck_anchor_win: (i32, i32),
+    pub stuck_pull: f32,
     pub prefer_left: bool,
     pub temp_scale: Option<f64>,
 
-    // Poking & punishments (no hover-petting, matching v1.8.2)
+    // Pokes and punishments. Gentle cursor strokes are tracked by motion::Runtime.
     pub poke_times: VecDeque<Instant>,
     pub angry_until: Option<Instant>,
     pub strike_until: Option<Instant>,
@@ -557,6 +564,7 @@ pub struct CompanionState {
     pub last_music_particle: Instant,
     pub last_clean_particle: Instant,
     pub last_vibe_particle: Instant,
+    pub motion: crate::motion::Runtime,
     pub last_tick_at: Instant,
 
     // Break & sleep timers
@@ -566,6 +574,7 @@ pub struct CompanionState {
     pub idle_filter: IdleFilter,
     companion_click_down_until: Option<Instant>,
     companion_click_suppress_until: Option<Instant>,
+    last_hub_mouse_seq: u64,
     pub break_reminded: bool,
     pub break_escalated: bool,
     pub break_reminded_at: Option<Instant>,
@@ -693,6 +702,11 @@ impl CompanionState {
             flying: false,
             gravity_dropping: false,
             drop_vy: 0.0,
+            throws_until_slime: 6 + (i18n::rand_u64() % 2) as u32,
+            throw_can_stick: false,
+            stuck_wall: None,
+            stuck_anchor_win: (0, 0),
+            stuck_pull: 0.0,
             prefer_left: false,
             temp_scale: None,
             poke_times: VecDeque::new(),
@@ -741,6 +755,7 @@ impl CompanionState {
             last_music_particle: now,
             last_clean_particle: now,
             last_vibe_particle: now,
+            motion: crate::motion::Runtime::new(now),
             last_tick_at: now,
             active_work_sec: 0,
             idle_sec: 0,
@@ -752,6 +767,7 @@ impl CompanionState {
             ),
             companion_click_down_until: None,
             companion_click_suppress_until: None,
+            last_hub_mouse_seq: crate::activity::primary_mouse_seq(),
             break_reminded: false,
             break_escalated: false,
             break_reminded_at: None,
@@ -850,6 +866,7 @@ impl CompanionState {
     pub fn reload_skin(&mut self) {
         let skin = load_single_skin(&self.settings.active_skin_id);
         let skin_name = skin.name.clone();
+        self.motion.anim = Default::default();
         self.compiled_skin = CompiledSkin::compile(skin);
         if let Some(ref rh) = self.remote_handle {
             rh.set_skin_name(skin_name);
@@ -1016,6 +1033,68 @@ impl CompanionState {
         (min_x, max_x, min_y, max_y)
     }
 
+    /// Computes `(win_x, win_y)` so the pet's slime cushion sits flush against the target monitor edge.
+    pub fn wall_stick_anchor(&self, wa: MonitorWorkArea, side: WallStickSide) -> (i32, i32) {
+        let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
+        let (min_x, max_x, min_y, _) = self.drag_bounds(wa);
+        let floor_y = self.taskbar_dock_y(wa);
+        match side {
+            WallStickSide::Left => {
+                let edge_in_win = lay.pet_x
+                    + (STAGE_CX as f32 + self.compiled_skin.rel_left as f32 - WALL_SLIME_PAD_V)
+                        * lay.px_scale;
+                let x = wa.work.x - edge_in_win.round() as i32;
+                let y = self.win_y.clamp(min_y, floor_y);
+                (x, y)
+            }
+            WallStickSide::Right => {
+                let edge_in_win = lay.pet_x
+                    + (STAGE_CX as f32 + self.compiled_skin.rel_right as f32 + WALL_SLIME_PAD_V)
+                        * lay.px_scale;
+                let x = wa.work.x + wa.work.w - edge_in_win.round() as i32;
+                let y = self.win_y.clamp(min_y, floor_y);
+                (x, y)
+            }
+            WallStickSide::Top => {
+                let edge_in_win = lay.pet_y
+                    + (STAGE_CY as f32 + self.compiled_skin.rel_top as f32 - WALL_SLIME_PAD_V)
+                        * lay.px_scale;
+                let x = self.win_x.clamp(min_x, max_x);
+                let y = wa.work.y - edge_in_win.round() as i32;
+                (x, y)
+            }
+        }
+    }
+
+    pub fn wall_stick_stretch_px(&self, pull: f32) -> i32 {
+        let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
+        (pull.clamp(0.0, 1.0) * WALL_SLIME_MAX_STRETCH_V * lay.px_scale).round() as i32
+    }
+
+    fn stick_to_wall(&mut self, wa: MonitorWorkArea, side: WallStickSide, now: Instant) {
+        self.flying = false;
+        self.gravity_dropping = false;
+        self.fly_vx = 0.0;
+        self.fly_vy = 0.0;
+        self.fly_impact_until = None;
+        self.throw_can_stick = false;
+        self.throws_until_slime = 6 + (i18n::rand_u64() % 2) as u32;
+        self.stuck_wall = Some(side);
+        self.stuck_pull = 0.0;
+        self.idle_scene = IdleSceneKind::None;
+        let anchor = self.wall_stick_anchor(wa, side);
+        self.win_x = anchor.0;
+        self.win_y = anchor.1;
+        self.stuck_anchor_win = anchor;
+        self.shake_until = Some(now + Duration::from_millis(240));
+        self.set_mood(CompanionMood::Surprised, 1800);
+        self.spawn_particle("💧", ColorF::rgb(74, 222, 128));
+        self.spawn_particle("✦", ColorF::rgb(134, 239, 172));
+        self.play_sfx(SoundKind::SlimeStick);
+        self.needs_redraw = true;
+        self.hud_needs_redraw = true;
+    }
+
     /// Returns `(cx, cy, left, top, right, bottom)` of the pet's opaque body in physical screen coordinates.
     pub fn pet_screen_bounds(&self) -> (i32, i32, i32, i32, i32, i32) {
         let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
@@ -1117,7 +1196,7 @@ impl CompanionState {
 
     /// True when the companion's bubble menu (Pixel Hub) or an attached quick popup is open.
     pub fn is_menu_open(&self) -> bool {
-        self.hub_open || crate::settings_ui::popup_open()
+        self.hub_open || crate::settings_ui::popup_open() || crate::clip_slots::menu_open()
     }
 
     pub fn is_mini_player_visible(&self) -> bool {
@@ -1273,25 +1352,18 @@ impl CompanionState {
             self.fly_impact_until = None;
             self.flying = true;
             self.gravity_dropping = false;
+            self.stuck_wall = None;
+            self.stuck_pull = 0.0;
+            if init_speed > 260.0 * d {
+                self.throws_until_slime = self.throws_until_slime.saturating_sub(1);
+                self.throw_can_stick = self.throws_until_slime == 0;
+            } else {
+                self.throw_can_stick = false;
+            }
             self.needs_redraw = true;
 
             if init_speed > 650.0 * d && !self.settings.dnd {
-                let lang = self.lang();
                 self.set_mood(CompanionMood::Surprised, 2200);
-                self.show_bubble(BubbleState {
-                    badge: i18n::tr(lang, "Полёт!", "Wheee!").to_string(),
-                    title: String::new(),
-                    text: i18n::pick_lang(lang, i18n::THROW_RU, i18n::THROW_EN).to_string(),
-                    color_swatch: None,
-                    accent_border: None,
-                    actions: Vec::new(),
-                    copyable_text: None,
-                    click_notif: None,
-                    click_open_settings_tab: None,
-                    click_open_hub_tab: None,
-                    expires_at: Some(Instant::now() + Duration::from_secs(3)),
-                    is_break: false,
-                });
             }
         } else {
             self.flying = false;
@@ -1307,6 +1379,9 @@ impl CompanionState {
         let lang = self.lang();
         match ev {
             AppEvent::SettingsUpdated(new_s) => {
+                if let Some(trip) = self.motion.trip.take() {
+                    self.win_x = trip.home;
+                }
                 let prev_dnd = self.settings.dnd;
                 let skin_changed = new_s.active_skin_id != self.settings.active_skin_id;
                 let scale_changed = (new_s.scale - self.settings.scale).abs() > 0.001;
@@ -1331,8 +1406,19 @@ impl CompanionState {
                     self.win_x = self.win_x.clamp(min_x, max_x);
                     self.win_y = self.win_y.clamp(min_y, max_y);
                 }
+                if !self.settings.dock_to_taskbar {
+                    self.stuck_wall = None;
+                    self.stuck_pull = 0.0;
+                }
                 if dock_turned_on {
                     self.launch_throw_or_drop(wa, 0.0, 0.0);
+                } else if let Some(side) = self.stuck_wall {
+                    if scale_changed || skin_changed {
+                        let anchor = self.wall_stick_anchor(wa, side);
+                        self.win_x = anchor.0;
+                        self.win_y = anchor.1;
+                        self.stuck_anchor_win = anchor;
+                    }
                 } else if self.settings.dock_to_taskbar && (scale_changed || skin_changed) {
                     self.snap_to_taskbar(wa);
                 }
@@ -1350,6 +1436,7 @@ impl CompanionState {
                 self.needs_redraw = true;
             }
             AppEvent::SysMetrics(m) => {
+                self.motion.cpu(now, m.cpu_pct);
                 self.last_sys_metrics = Some(m);
                 self.hud_needs_redraw = true;
             }
@@ -1385,6 +1472,7 @@ impl CompanionState {
                 self.on_typing_session(ts);
             }
             AppEvent::WinNotification(n) => {
+                self.motion.fire("notification", now);
                 self.on_win_notification(n);
             }
             AppEvent::WatcherStatus(ws) => {
@@ -1491,6 +1579,10 @@ impl CompanionState {
                 self.toggle_away_break();
             }
             AppEvent::ResetWindowPosition => {
+                self.motion.trip = None;
+                self.flying = false;
+                self.stuck_wall = None;
+                self.stuck_pull = 0.0;
                 self.win_x = wa.work.x + (wa.work.w - self.win_w) / 2;
                 self.win_y = wa.work.y + (wa.work.h - self.win_h) / 2;
                 if self.settings.dock_to_taskbar {
@@ -1538,6 +1630,7 @@ impl CompanionState {
                 });
             }
             AppEvent::FileFeedback(text, success) => {
+                self.motion.fire("files", now);
                 self.set_mood(if success { CompanionMood::Happy } else { CompanionMood::Sad }, 3000);
                 self.show_bubble(BubbleState {
                     badge: i18n::files::title(lang).into(),
@@ -1555,6 +1648,7 @@ impl CompanionState {
                 });
             }
             AppEvent::FilesDropped(paths) | AppEvent::ConfirmTrash(paths) => {
+                self.motion.fire("files", now);
                 self.on_files_dropped(paths);
             }
             AppEvent::UpdateAvailable(info) => {
@@ -1607,6 +1701,9 @@ impl CompanionState {
         let prev_dur = now.duration_since(self.activity_since);
 
         let kind_changed = act.activity != prev_kind;
+        if self.activity.app_name != act.app_name && !act.app_name.is_empty() {
+            self.motion.fire("switch", Instant::now());
+        }
         self.activity = act.clone();
         if kind_changed {
             self.prev_activity_kind = prev_kind.clone();
@@ -2388,6 +2485,7 @@ impl CompanionState {
         }
         let _ = storage::save_achievements(&self.achievements);
         crate::settings_ui::push_achievements(&self.achievements);
+        self.motion.fire("achievement", Instant::now());
         for n in newly {
             if !self.pending_achievement_notices.contains(&n) {
                 self.pending_achievement_notices.push(n);
@@ -2633,7 +2731,8 @@ impl CompanionState {
                 self.needs_redraw = true;
             } else if self.blink_stage == 2 && now >= self.blink_timer {
                 self.blink_stage = 0;
-                let next_ms = 2400 + (i18n::rand_u64() % 3400);
+                self.motion.double_blink = !self.motion.double_blink && i18n::rand_u64() % 6 == 0;
+                let next_ms = if self.motion.double_blink { 135 } else { 2400 + (i18n::rand_u64() % 3400) };
                 self.next_blink_at = now + Duration::from_millis(next_ms);
                 self.needs_redraw = true;
             }
@@ -2741,7 +2840,8 @@ impl CompanionState {
             && self.mood_until.is_none()
             && !self.dragging
             && !self.flying
-            && !has_live_act;
+            && self.stuck_wall.is_none()
+            && !has_live_act && !self.motion_busy() && self.motion.trip.is_none();
 
         self.scene_mood = None;
         self.scene_gaze = None;
@@ -2757,7 +2857,8 @@ impl CompanionState {
                 self.scene_mid_fired = false;
                 self.next_scene_at = now + Duration::from_millis(6500 + (i18n::rand_u64() % 6500));
                 self.needs_redraw = true;
-            } else if self.idle_scene == IdleSceneKind::None && now >= self.next_scene_at {
+            } else if self.idle_scene == IdleSceneKind::None && now >= self.next_scene_at
+                && !matches!(self.motion.anim.cue.event, "gesture" | "rare") {
                 const BASE_POOL: &[(IdleSceneKind, u64)] = &[
                     (IdleSceneKind::CoffeeBreak, 6400),
                     (IdleSceneKind::ButterflyChase, 6800),
@@ -2954,6 +3055,7 @@ impl CompanionState {
             && !self.settings.dnd
             && !self.dragging
             && !self.flying
+            && self.stuck_wall.is_none()
             && (self.activity.is_music || self.activity.activity == "music")
             && achievements::friendship_rank(&self.achievements) >= FriendshipRank::Buddy
         {
@@ -2965,6 +3067,7 @@ impl CompanionState {
             self.needs_redraw = true;
         }
 
+        if self.settings.motion_auto && self.motion_busy() { target_walk_x *= 0.35; }
         self.walk_x += (target_walk_x - self.walk_x) * (1.0 - (-8.0 * dt).exp());
 
         // Whole-pixel bob & shake (feet firmly planted on taskbar when dock_to_taskbar == true!)
@@ -2977,7 +3080,19 @@ impl CompanionState {
         let mut new_shake = 0.0f32;
         let shaking_now = self.shake_until.map(|u| now < u).unwrap_or(false);
 
-        if self.dragging {
+        if self.stuck_wall.is_some() {
+            new_bob = 0.0;
+            if self.stuck_pull > 0.08 {
+                new_shake = ((now_ms as f32 / 36.0).sin() * (1.0 + self.stuck_pull * 2.0)).round();
+            } else if shaking_now {
+                new_shake = ((now_ms as f32 / 38.0).sin() * 2.0).round();
+            } else if !is_asleep && (now_ms % 4200) < 260 {
+                new_shake = ((now_ms as f32 / 48.0).sin() * 1.5).round();
+            }
+            if !is_asleep {
+                self.needs_redraw = true;
+            }
+        } else if self.dragging {
             new_bob = -3.0;
         } else if self.mood == CompanionMood::Dizzy && self.mood_until.is_some() {
             new_shake = ((t * 5.2).sin() * 2.0).round();
@@ -3002,6 +3117,10 @@ impl CompanionState {
             new_bob = -(((now_ms / 140) % 2) as f32 * 2.0) + self.hop_y.round();
         }
 
+        if self.settings.motion_auto && self.motion_busy() && !self.dragging && !self.flying {
+            new_bob *= 0.35;
+            new_shake *= 0.35;
+        }
         if (new_bob - self.bob_y).abs() > 0.1 || (new_shake - self.shake_x).abs() > 0.1 {
             self.bob_y = new_bob;
             self.shake_x = new_shake;
@@ -3032,91 +3151,111 @@ impl CompanionState {
                 self.fly_y += self.fly_vy * phys_dt;
 
                 let prev_bounces = self.fly_bounces;
-                // Left / right monitor wall bounce
+                let mut stuck_side: Option<WallStickSide> = None;
+                // Left / right monitor wall bounce (or slime-stick on every 6-7th throw)
                 if self.fly_x < min_x {
                     self.fly_x = min_x;
                     if self.fly_vx.abs() > 220.0 * d {
-                        let impact_speed = self.fly_vx.abs();
-                        self.fly_vx = impact_speed * 0.72;
-                        self.fly_bounces += 1;
-                        self.shake_until = Some(now + Duration::from_millis(180));
-                        self.fly_impact_until = Some(now + Duration::from_millis(260));
-                        self.spawn_particle("💥", ColorF::rgb(251, 191, 36));
-                        self.play_bounce_sfx(impact_speed, now);
+                        if self.throw_can_stick {
+                            stuck_side = Some(WallStickSide::Left);
+                        } else {
+                            let impact_speed = self.fly_vx.abs();
+                            self.fly_vx = impact_speed * 0.72;
+                            self.fly_bounces += 1;
+                            self.shake_until = Some(now + Duration::from_millis(180));
+                            self.fly_impact_until = Some(now + Duration::from_millis(260));
+                            self.spawn_particle("💥", ColorF::rgb(251, 191, 36));
+                            self.play_bounce_sfx(impact_speed, now);
+                        }
                     } else {
                         self.fly_vx = 0.0;
                     }
                 } else if self.fly_x > max_x {
                     self.fly_x = max_x;
                     if self.fly_vx.abs() > 220.0 * d {
-                        let impact_speed = self.fly_vx.abs();
-                        self.fly_vx = -impact_speed * 0.72;
-                        self.fly_bounces += 1;
-                        self.shake_until = Some(now + Duration::from_millis(180));
-                        self.fly_impact_until = Some(now + Duration::from_millis(260));
-                        self.spawn_particle("💥", ColorF::rgb(251, 191, 36));
-                        self.play_bounce_sfx(impact_speed, now);
+                        if self.throw_can_stick {
+                            stuck_side = Some(WallStickSide::Right);
+                        } else {
+                            let impact_speed = self.fly_vx.abs();
+                            self.fly_vx = -impact_speed * 0.72;
+                            self.fly_bounces += 1;
+                            self.shake_until = Some(now + Duration::from_millis(180));
+                            self.fly_impact_until = Some(now + Duration::from_millis(260));
+                            self.spawn_particle("💥", ColorF::rgb(251, 191, 36));
+                            self.play_bounce_sfx(impact_speed, now);
+                        }
                     } else {
                         self.fly_vx = 0.0;
                     }
                 }
 
-                // Top ceiling bounce
-                if self.fly_y < min_y {
+                // Top ceiling bounce (or slime-stick)
+                if stuck_side.is_none() && self.fly_y < min_y {
                     self.fly_y = min_y;
                     if self.fly_vy < -180.0 * d {
-                        let impact_speed = self.fly_vy.abs();
-                        self.fly_vy = impact_speed * 0.62;
-                        self.fly_bounces += 1;
-                        self.shake_until = Some(now + Duration::from_millis(160));
-                        self.fly_impact_until = Some(now + Duration::from_millis(240));
-                        self.spawn_particle("✦", ColorF::rgb(125, 211, 252));
-                        self.play_bounce_sfx(impact_speed, now);
+                        if self.throw_can_stick {
+                            stuck_side = Some(WallStickSide::Top);
+                        } else {
+                            let impact_speed = self.fly_vy.abs();
+                            self.fly_vy = impact_speed * 0.62;
+                            self.fly_bounces += 1;
+                            self.shake_until = Some(now + Duration::from_millis(160));
+                            self.fly_impact_until = Some(now + Duration::from_millis(240));
+                            self.spawn_particle("✦", ColorF::rgb(125, 211, 252));
+                            self.play_bounce_sfx(impact_speed, now);
+                        }
                     } else {
                         self.fly_vy = 0.0;
                     }
                 }
 
-                // Taskbar floor bounce + slide friction
-                let mut on_floor = false;
-                if self.fly_y >= floor_y {
-                    self.fly_y = floor_y;
-                    on_floor = true;
-                    if self.fly_vy.abs() > 240.0 * d {
-                        let impact_speed = self.fly_vy.abs();
-                        self.fly_vy = -impact_speed * 0.56;
-                        self.fly_vx *= 0.82;
-                        self.fly_bounces += 1;
-                        self.shake_until = Some(now + Duration::from_millis(150));
-                        self.fly_impact_until = Some(now + Duration::from_millis(220));
-                        self.spawn_particle("✦", ColorF::rgb(56, 189, 248));
-                        self.play_bounce_sfx(impact_speed, now);
-                    } else {
-                        self.fly_vy = 0.0;
-                        self.fly_vx *= 0.04_f32.powf(phys_dt);
+                if let Some(side) = stuck_side {
+                    self.win_x = self.fly_x.round() as i32;
+                    self.win_y = self.fly_y.round() as i32;
+                    self.stick_to_wall(wa, side, now);
+                    pos_changed = true;
+                } else {
+                    // Taskbar floor bounce + slide friction
+                    let mut on_floor = false;
+                    if self.fly_y >= floor_y {
+                        self.fly_y = floor_y;
+                        on_floor = true;
+                        if self.fly_vy.abs() > 240.0 * d {
+                            let impact_speed = self.fly_vy.abs();
+                            self.fly_vy = -impact_speed * 0.56;
+                            self.fly_vx *= 0.82;
+                            self.fly_bounces += 1;
+                            self.shake_until = Some(now + Duration::from_millis(150));
+                            self.fly_impact_until = Some(now + Duration::from_millis(220));
+                            self.spawn_particle("✦", ColorF::rgb(56, 189, 248));
+                            self.play_bounce_sfx(impact_speed, now);
+                        } else {
+                            self.fly_vy = 0.0;
+                            self.fly_vx *= 0.04_f32.powf(phys_dt);
+                        }
                     }
-                }
 
-                if self.fly_bounces > prev_bounces && self.fly_bounces >= 5 {
-                    let newly = achievements::record_throw_bounces(&mut self.achievements, self.fly_bounces);
-                    self.handle_achievement_unlocks(newly);
-                }
+                    if self.fly_bounces > prev_bounces && self.fly_bounces >= 5 {
+                        let newly = achievements::record_throw_bounces(&mut self.achievements, self.fly_bounces);
+                        self.handle_achievement_unlocks(newly);
+                    }
 
-                self.win_x = self.fly_x.round() as i32;
-                self.win_y = self.fly_y.round() as i32;
+                    self.win_x = self.fly_x.round() as i32;
+                    self.win_y = self.fly_y.round() as i32;
 
-                if on_floor && self.fly_vy.abs() < 1.0 && self.fly_vx.abs() < 18.0 * d {
-                    self.flying = false;
-                    self.fly_vx = 0.0;
-                    self.fly_vy = 0.0;
-                    self.fly_impact_until = None;
-                    self.win_y = floor_y.round() as i32;
-                    self.save_position();
+                    if on_floor && self.fly_vy.abs() < 1.0 && self.fly_vx.abs() < 18.0 * d {
+                        self.flying = false;
+                        self.fly_vx = 0.0;
+                        self.fly_vy = 0.0;
+                        self.fly_impact_until = None;
+                        self.win_y = floor_y.round() as i32;
+                        self.save_position();
+                    }
+                    pos_changed = true;
+                    self.needs_redraw = true;
                 }
-                pos_changed = true;
-                self.needs_redraw = true;
             }
-        } else if self.gravity_dropping && self.settings.dock_to_taskbar {
+        } else if self.gravity_dropping && self.settings.dock_to_taskbar && self.stuck_wall.is_none() {
             self.gravity_dropping = false;
             self.launch_throw_or_drop(wa, 0.0, 0.0);
         }
@@ -3136,8 +3275,22 @@ impl CompanionState {
         let primary_mouse_seq = crate::activity::primary_mouse_seq();
         let on_body = self.is_cursor_on_companion_body(cursor_pos);
         let in_hub_ui = self.is_cursor_in_hub_or_bridge(cursor_pos);
-        let ignore_companion_click =
-            on_body || in_hub_ui || self.is_companion_click_suppressed(now);
+        let click_suppressed = self.is_companion_click_suppressed(now);
+
+        let primary_mouse_changed = primary_mouse_seq != self.last_hub_mouse_seq;
+        self.last_hub_mouse_seq = primary_mouse_seq;
+        if self.should_close_hub_on_click(
+            primary_mouse_changed,
+            on_body,
+            in_hub_ui,
+            click_suppressed,
+        ) {
+            self.hub_open = false;
+            self.needs_redraw = true;
+            self.hud_needs_redraw = true;
+        }
+
+        let ignore_companion_click = on_body || in_hub_ui || click_suppressed;
         let ignore_companion_move = self.hub_open && (on_body || in_hub_ui);
         let effective_idle_ms = if self.dragging && self.drag_moved {
             self.clear_companion_click_suppress();
@@ -3164,7 +3317,7 @@ impl CompanionState {
             self.on_one_second_tick(effective_idle_ms);
         }
 
-        pos_changed
+        self.motion_tick(wa, cursor_pos, effective_idle_ms, now, dt) || pos_changed
     }
 
     pub fn note_companion_click_down(&mut self, now: Instant) {
@@ -3203,6 +3356,22 @@ impl CompanionState {
                 .unwrap_or(false)
     }
 
+    fn should_close_hub_on_click(
+        &self,
+        primary_mouse_changed: bool,
+        on_body: bool,
+        in_hub_ui: bool,
+        click_suppressed: bool,
+    ) -> bool {
+        self.hub_open
+            && primary_mouse_changed
+            && !on_body
+            && !in_hub_ui
+            && !self.dragging
+            && self.hub_resizing.is_none()
+            && !click_suppressed
+    }
+
     fn is_cursor_on_companion_body(&self, cursor_pos: (i32, i32)) -> bool {
         if self.is_desktop_hidden() {
             return false;
@@ -3235,10 +3404,10 @@ impl CompanionState {
                 .find(|z| matches!(z.action, HitAction::PetBody))
                 .map(|z| z.rect)
             {
-                let bx0 = hub.x.min(pet.x);
-                let bx1 = (hub.x + hub.w).max(pet.x + pet.w);
+                let bx0 = pet.x;
+                let bx1 = pet.x + pet.w;
                 let by0 = hub.y + hub.h;
-                let by1 = pet.y + pet.h;
+                let by1 = pet.y;
                 if lx >= bx0 && lx <= bx1 && ly >= by0 && ly <= by1 {
                     return true;
                 }
@@ -3696,7 +3865,7 @@ impl CompanionState {
     }
 
     pub fn save_position(&mut self) {
-        self.settings.pos_x = Some(self.win_x);
+        self.settings.pos_x = Some(self.motion.trip.as_ref().map_or(self.win_x, |trip| trip.home));
         self.settings.pos_y = Some(self.win_y);
         let _ = storage::save_settings(&self.settings);
     }
@@ -4247,6 +4416,13 @@ impl CompanionState {
                     self.needs_redraw = true;
                 }
             }
+            HitAction::HubNotifDismiss(idx) => {
+                if idx < self.notif_history.len() {
+                    self.notif_history.remove(idx);
+                    self.copied_notif = None;
+                    self.needs_redraw = true;
+                }
+            }
             HitAction::HubClipClick(idx) => {
                 if let Some(item) = self.clip_history.get(idx) {
                     let _ = crate::watcher::set_clipboard_text(&item.text);
@@ -4294,12 +4470,22 @@ impl CompanionState {
             }
         } else if self.file_drag_over {
             CompanionMood::Excited
+        } else if self.stuck_wall.is_some() && self.stuck_pull > 0.12 {
+            CompanionMood::Surprised
         } else if self.break_reminded {
             self.mood
         } else if is_asleep && self.mood_until.is_none() {
             CompanionMood::Sleepy
         } else if self.mood_until.is_some() {
             self.mood
+        } else if self.stuck_wall.is_some() {
+            CompanionMood::Sad
+        } else if self.motion.anim.cue.event == "petting" {
+            CompanionMood::Heart
+        } else if self.motion.anim.cue.event == "startle" {
+            CompanionMood::Surprised
+        } else if self.motion.anim.cue.event == "inactive" && self.motion.anim.cue.age < 1.5 {
+            CompanionMood::Yawn
         } else if let Some(sm) = self.scene_mood {
             sm
         } else {
@@ -4339,6 +4525,7 @@ impl CompanionState {
             (eff_gx, eff_gy)
         };
         let render_state = RenderState {
+            animation: Some(self.motion.anim),
             mood: eff_mood,
             blink_stage: if is_asleep && !self.file_drag_over { 0 } else { self.blink_stage },
             talk_phase: self.talk_phase,
@@ -4361,11 +4548,15 @@ impl CompanionState {
             stroll_dir: self.walk_dir,
             blush_alpha: if eff_mood == CompanionMood::Heart { 0.85 } else { self.scene_blush },
             glitch_intensity: glitch,
-            petting_level: 0.0,
+            petting_level: if self.motion.anim.cue.event == "petting" { 1.0 } else { 0.0 },
             vfx_time,
-            show_shadow: !self.dragging,
-            show_pillow: is_asleep || self.idle_scene == IdleSceneKind::NapPillow,
-            docked_floor: self.settings.dock_to_taskbar && !self.dragging && !self.flying && !self.gravity_dropping,
+            show_shadow: !self.dragging && self.stuck_wall.is_none(),
+            show_pillow: (is_asleep || self.idle_scene == IdleSceneKind::NapPillow) && self.stuck_wall.is_none(),
+            docked_floor: self.settings.dock_to_taskbar
+                && !self.dragging
+                && !self.flying
+                && !self.gravity_dropping
+                && self.stuck_wall.is_none(),
             prefer_left: self.prefer_left,
             activity: if is_asleep { "idle".to_string() } else { self.activity.activity.clone() },
             is_typing: !is_asleep && self.activity.is_typing,
@@ -4424,6 +4615,7 @@ impl CompanionState {
                 _ => 1.0,
             },
             trick_cursor_juggle: matches!(self.active_trick, Some((ClickTrick::CursorJuggle, _, _))),
+            wall_stick: self.stuck_wall.map(|side| (side, self.stuck_pull)),
         };
 
         render_skin(&mut self.skin_stage, &self.compiled_skin, &render_state);
@@ -6003,26 +6195,18 @@ impl CompanionState {
                                 ColorF::rgb(226, 232, 240), // #e2e8f0
                             );
 
-                            // Right-side square pixel copy button (.hub-item-copy)
-                            let is_copied = self
-                                .copied_notif
-                                .map(|(ci, until)| ci == idx && now < until)
-                                .unwrap_or(false);
-                            let cbg = if is_copied {
-                                ColorF::rgb(20, 83, 45)
+                            // Right-side square pixel dismiss button
+                            let cbg = if copy_hov {
+                                ColorF::rgb(69, 26, 36)
                             } else {
                                 ColorF::rgb(30, 41, 59)
                             };
-                            let cbdr = if is_copied {
-                                ColorF::rgb(74, 222, 128)
-                            } else if copy_hov {
-                                ColorF::rgb(125, 211, 252)
+                            let cbdr = if copy_hov {
+                                ColorF::rgb(248, 113, 113)
                             } else {
                                 ColorF::rgb(51, 65, 85)
                             };
-                            let cfg = if is_copied {
-                                ColorF::rgb(134, 239, 172)
-                            } else if copy_hov {
+                            let cfg = if copy_hov {
                                 ColorF::rgb(255, 255, 255)
                             } else {
                                 text_muted
@@ -6030,11 +6214,14 @@ impl CompanionState {
                             surf.fill_rect(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, cbg);
                             surf.stroke_rect(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, b2, cbdr);
                             let icon_px = (9.0 * d).round();
-                            if is_copied {
-                                surf.draw_pixel_check_icon(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, icon_px, cfg);
-                            } else {
-                                surf.draw_pixel_copy_icon(copy_rect.x, copy_rect.y, copy_rect.w, copy_rect.h, icon_px, cfg);
-                            }
+                            surf.draw_pixel_close_icon(
+                                copy_rect.x,
+                                copy_rect.y,
+                                copy_rect.w,
+                                copy_rect.h,
+                                icon_px,
+                                cfg,
+                            );
 
                             if vis_row_rect.h > 1.0 {
                                 self.hit_zones.push(HitZone {
@@ -6047,7 +6234,7 @@ impl CompanionState {
                             if c_bot > c_top + 1.0 {
                                 self.hit_zones.push(HitZone {
                                     rect: UiRect { x: copy_rect.x, y: c_top, w: copy_rect.w, h: c_bot - c_top },
-                                    action: HitAction::HubNotifCopy(idx),
+                                    action: HitAction::HubNotifDismiss(idx),
                                 });
                             }
                         }
@@ -6899,6 +7086,134 @@ mod tests {
     }
 
     #[test]
+    fn throw_does_not_spawn_bubbles_and_slime_sticks_every_6_to_7_throws() {
+        let (bus, _rx) = EventBus::new();
+        let mut settings = AppSettings::default();
+        settings.dock_to_taskbar = true;
+        settings.sound_enabled = false;
+        let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+        let wa = MonitorWorkArea {
+            work: MonitorRect { x: 0, y: 0, w: 1920, h: 1040 },
+            monitor: MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+        };
+        comp.last_wa = wa;
+        comp.win_x = 900;
+        comp.win_y = 500;
+        assert!((6..=7).contains(&comp.throws_until_slime));
+
+        // Simulate 5 fast throws -> none should stick yet and NO throw bubbles should appear
+        let initial_countdown = comp.throws_until_slime;
+        for _ in 0..(initial_countdown - 1) {
+            comp.win_x = 120;
+            comp.win_y = 400;
+            comp.launch_throw_or_drop(wa, -1800.0, -200.0);
+            assert!(comp.bubbles.is_empty(), "Throw must not spawn speech bubbles");
+            assert!(!comp.throw_can_stick);
+            for _ in 0..8 {
+                comp.last_tick_at = Instant::now() - Duration::from_millis(20);
+                comp.tick(wa, (500, 500), 0);
+            }
+            assert!(comp.stuck_wall.is_none(), "Must not stick before 6-7th throw");
+            assert!(comp.bubbles.is_empty(), "Wall impact must not spawn speech bubbles");
+        }
+
+        // Next throw (6th or 7th) arms slime and sticks on left wall hit!
+        comp.win_x = 100;
+        comp.win_y = 400;
+        comp.launch_throw_or_drop(wa, -1800.0, 0.0);
+        assert!(comp.throw_can_stick, "6-7th throw must arm slime stick");
+        for _ in 0..20 {
+            comp.last_tick_at = Instant::now() - Duration::from_millis(20);
+            comp.tick(wa, (500, 500), 0);
+            if comp.stuck_wall.is_some() {
+                break;
+            }
+        }
+        assert_eq!(comp.stuck_wall, Some(WallStickSide::Left));
+        assert!(!comp.flying, "Stuck pet must stop flying");
+        assert!((6..=7).contains(&comp.throws_until_slime), "Next slime countdown must reset to 6-7");
+        assert!(comp.bubbles.is_empty(), "Sticking must not spawn speech bubbles");
+
+        // Short tug (< 44px) stretches slime and snaps back on release without unsticking
+        let anchor = comp.stuck_anchor_win;
+        comp.dragging = true;
+        comp.drag_moved = false;
+        comp.drag_start_cursor = (100, 400);
+        comp.drag_start_win = anchor;
+        comp.pointer_motion((122, 400));
+        assert_eq!(comp.stuck_wall, Some(WallStickSide::Left));
+        assert!(comp.stuck_pull > 0.3 && comp.stuck_pull < 1.0);
+        assert!(comp.win_x > anchor.0, "Pet should stretch slightly away from left wall");
+        comp.dragging = false;
+        comp.finish_drag(wa);
+        assert_eq!(comp.stuck_wall, Some(WallStickSide::Left));
+        assert_eq!(comp.win_x, anchor.0, "Releasing early must snap back onto slime");
+        assert_eq!(comp.stuck_pull, 0.0);
+
+        // Pulling past peel threshold (>= 44px) peels pet off the wall!
+        comp.dragging = true;
+        comp.drag_start_cursor = (100, 400);
+        comp.drag_start_win = anchor;
+        comp.pointer_motion((155, 400));
+        assert_eq!(comp.stuck_wall, None, "Pulling past threshold must peel pet off");
+        assert_eq!(comp.stuck_pull, 0.0);
+    }
+
+    #[test]
+    fn hub_closes_only_on_click_outside_hub_and_pet() {
+        let (bus, _rx) = EventBus::new();
+        let mut comp = CompanionState::new(bus, AppSettings::default(), AchievementsData::default(), 1.0);
+        comp.win_x = 1000;
+        comp.win_y = 500;
+        comp.hub_open = true;
+        comp.hub_rect = Some(UiRect { x: 40.0, y: 20.0, w: 300.0, h: 220.0 });
+        comp.hit_zones.push(HitZone {
+            rect: UiRect { x: 140.0, y: 248.0, w: 100.0, h: 100.0 },
+            action: HitAction::PetBody,
+        });
+
+        let check = |comp: &CompanionState, cursor: (i32, i32), clicked: bool, suppressed: bool| {
+            comp.should_close_hub_on_click(
+                clicked,
+                comp.is_cursor_on_companion_body(cursor),
+                comp.is_cursor_in_hub_or_bridge(cursor),
+                suppressed,
+            )
+        };
+
+        // Click inside Hub -> stays open
+        assert!(!check(&comp, (1150, 620), true, false));
+        // Click on PetBody -> stays open
+        assert!(!check(&comp, (1180, 790), true, false));
+        // Click outside, but still within opening-click suppression window -> stays open
+        assert!(!check(&comp, (500, 500), true, true));
+        // Click outside Hub and PetBody (including empty space beside pet under Hub) -> closes!
+        assert!(check(&comp, (500, 500), true, false));
+        assert!(check(&comp, (1060, 790), true, false));
+        // No click outside -> stays open
+        assert!(!check(&comp, (500, 500), false, false));
+
+        // Dismissing an individual notification removes only that item
+        for i in 0..3 {
+            comp.notif_history.push_back(NotifHistoryItem {
+                app_name: format!("App{i}"),
+                primary_id: String::new(),
+                title: format!("Title{i}"),
+                body: format!("Body{i}"),
+                time_str: "12:00".to_string(),
+                launch_args: String::new(),
+                activation_type: String::new(),
+            });
+        }
+        comp.handle_hit_action(HitAction::HubNotifDismiss(1));
+        assert_eq!(comp.notif_history.len(), 2);
+        assert_eq!(comp.notif_history[0].app_name, "App0");
+        assert_eq!(comp.notif_history[1].app_name, "App2");
+        comp.handle_hit_action(HitAction::HubNotifDismiss(99));
+        assert_eq!(comp.notif_history.len(), 2);
+    }
+
+    #[test]
     fn dropped_skin_is_saved_at_once_and_can_be_undone() {
         let raw = |name: &str| {
             format!(
@@ -7246,6 +7561,28 @@ mod tests {
         comp.render_main(&d2d, &mut surf);
         let _ = surf.end_draw_to_dib();
         save_pbgra_png(&dump_dir.join("verify_hub_rest.png"), &surf);
+
+        // 11. Visual dumps of wall-stick slime (left wall, stretched pull, top ceiling)
+        comp.hub_open = false;
+        comp.idle_sec = 0;
+        comp.mood = CompanionMood::Neutral;
+        comp.mood_until = None;
+        comp.stuck_wall = Some(WallStickSide::Left);
+        comp.stuck_pull = 0.0;
+        comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
+        save_pbgra_png(&dump_dir.join("verify_slime_left.png"), &surf);
+
+        comp.stuck_pull = 0.85;
+        comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
+        save_pbgra_png(&dump_dir.join("verify_slime_left_pull.png"), &surf);
+
+        comp.stuck_wall = Some(WallStickSide::Top);
+        comp.stuck_pull = 0.0;
+        comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
+        save_pbgra_png(&dump_dir.join("verify_slime_top.png"), &surf);
     }
 
     fn write_rgba_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {

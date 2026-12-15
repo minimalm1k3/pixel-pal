@@ -8,6 +8,8 @@ mod activity_sprites;
 #[cfg_attr(target_os = "macos", path = "macos/audio_beat.rs")]
 mod audio_beat;
 mod companion;
+mod clip_slots;
+mod motion;
 mod cursor_finder;
 #[cfg_attr(target_os = "macos", path = "macos/d2d.rs")]
 mod d2d;
@@ -1550,6 +1552,23 @@ unsafe extern "system" fn main_wnd_proc(
             if settings_ui::capture_registered_shortcut(id) {
                 return LRESULT(0);
             }
+            if (clip_slots::MENU..=clip_slots::LAST).contains(&id) {
+                let info = APP.with(|cell| {
+                    let guard = cell.try_borrow().ok()?;
+                    let pet = &guard.as_ref()?.companion;
+                    Some((pet.lang(), pet.settings.clip_slots.clone()))
+                });
+                if let Some((lang, keys)) = info {
+                    if let Some(msg) = clip_slots::run(id, lang, &keys, hwnd) {
+                        APP.with(|cell| {
+                            if let Ok(mut guard) = cell.try_borrow_mut() {
+                                if let Some(app) = guard.as_mut() { app.companion.slot_notice(msg); }
+                            }
+                        });
+                    }
+                }
+                return LRESULT(0);
+            }
             if id == screenshot::REMINDER || id == screenshot::FINDER {
                 APP.with(|c| {
                     if let Ok(mut g) = c.try_borrow_mut() {
@@ -1690,6 +1709,7 @@ unsafe extern "system" fn main_wnd_proc(
                             | HitAction::HubClose
                             | HitAction::HubNotifClick(_)
                             | HitAction::HubNotifCopy(_)
+                            | HitAction::HubNotifDismiss(_)
                             | HitAction::HubClipClick(_)
                             | HitAction::MiniPlayerPrev
                             | HitAction::MiniPlayerPlayPause
@@ -1747,6 +1767,7 @@ unsafe extern "system" fn main_wnd_proc(
                         app.companion.note_companion_click_down(Instant::now());
                         app.hide_radial_immediate();
                         let cur = win_monitor::get_cursor_pos();
+                        app.companion.motion.trip = None;
                         app.companion.dragging = true;
                         app.companion.drag_moved = false;
                         app.companion.drag_dizzy_triggered = false;

@@ -161,6 +161,8 @@ pub enum SoundKind {
     BreakEscalated,
     BounceSoft,
     BounceHard,
+    SlimeStick,
+    SlimePeel,
 }
 
 pub fn play_sound(kind: SoundKind) {
@@ -180,7 +182,24 @@ pub fn play_sound(kind: SoundKind) {
         SoundKind::BreakEscalated => play_break_chime(true),
         SoundKind::BounceSoft => play_bounce_impact(false),
         SoundKind::BounceHard => play_bounce_impact(true),
+        SoundKind::SlimeStick => play_slime_stick(),
+        SoundKind::SlimePeel => play_slime_peel(),
     }
+}
+
+pub fn play_slime_stick() {
+    play_tones(&[
+        Tone::sweep(320.0, 95.0, 0.0, 0.085, 0.002, Wave::Sine, 0.28),
+        Tone::sweep(130.0, 260.0, 0.045, 0.075, 0.004, Wave::Sine, 0.20),
+        Tone::sweep(0.0, 0.0, 0.0, 0.055, 0.002, Wave::Noise, 0.15),
+    ]);
+}
+
+pub fn play_slime_peel() {
+    play_tones(&[
+        Tone::sweep(170.0, 560.0, 0.0, 0.09, 0.003, Wave::Sine, 0.26),
+        Tone::sweep(480.0, 740.0, 0.055, 0.055, 0.002, Wave::Triangle, 0.16),
+    ]);
 }
 
 pub fn play_bounce_impact(hard: bool) {

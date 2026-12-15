@@ -616,7 +616,47 @@ static NSPanel *overlays[4];
 static NSWindow *panels[3];
 static id closeObservers[3];
 static NSStatusItem *statusItem;
-static EventHotKeyRef keys[4];
+// IDs 1001..1023, including the slot menu and nine save/copy pairs.
+static EventHotKeyRef keys[23];
+@interface PalSlotChoice : NSObject
+@property NSInteger selected;
+@end
+@implementation PalSlotChoice
+- (void)pick:(NSMenuItem *)item { self.selected = item.tag; }
+@end
+
+int pal_slots(const char *const *labels, int n, uint32_t mask) {
+    @autoreleasepool {
+        PalSlotChoice *target = [PalSlotChoice new];
+        target.selected = -1;
+        NSMenu *root = [NSMenu new];
+        for (int group = 0; group < 3; group++) {
+            NSMenu *menu = root;
+            if (group) {
+                if (group == 1) [root addItem:NSMenuItem.separatorItem];
+                NSString *title = [NSString stringWithUTF8String:labels[3*n+group-1]];
+                NSMenuItem *parent = [root addItemWithTitle:title action:nil keyEquivalent:@""];
+                menu = [[NSMenu alloc] initWithTitle:title];
+                parent.submenu = menu;
+            }
+            menu.autoenablesItems = NO;
+            for (int i = 0; i < n; i++) {
+                int index = group*n+i;
+                NSString *title = [NSString stringWithUTF8String:labels[index]];
+                NSMenuItem *item = [menu addItemWithTitle:title action:@selector(pick:) keyEquivalent:@""];
+                item.tag = index;
+                if (group == 0) {
+                    item.keyEquivalent = [NSString stringWithFormat:@"%d", i+1];
+                    item.keyEquivalentModifierMask = 0;
+                }
+                item.target = target;
+                item.enabled = group == 1 || (mask & (1u << i));
+            }
+        }
+        [root popUpMenuPositioningItem:nil atLocation:NSEvent.mouseLocation inView:nil];
+        return (int)target.selected;
+    }
+}
 static const uint32_t codes[] = {
     65,  83,  68,  70,  72,  71,  90,  88, 67,  86,  0,   66,  81,  87,  69,  82,  89, 84,  49, 50,  51,  52,
     54,  53,  187, 57,  55,  189, 56,  48, 221, 79,  85,  219, 73,  80,  13,  76,  74, 222, 75, 186, 220, 188,
@@ -626,7 +666,7 @@ static const uint32_t codes[] = {
     0,   121, 0,   123, 0,   126, 45,  36, 33,  46,  115, 35,  113, 34,  112, 37,  39, 40,  38};
 bool pal_bind(int id, uint32_t mods, uint32_t vk) {
     int i = id - 1001;
-    if (i < 0 || i > 3)
+    if (i < 0 || i >= (int)(sizeof(keys) / sizeof(keys[0])))
         return false;
     EventHotKeyRef next = NULL;
     if (vk) {

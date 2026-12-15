@@ -438,6 +438,7 @@ impl Desktop {
                     r.pressed_action = None;
                     c.hovered_radial = false;
                     LayeredSurface::hide(2);
+                    c.motion.trip = None;
                     c.dragging = true;
                     c.drag_moved = false;
                     c.drag_dizzy_triggered = false;
@@ -685,6 +686,7 @@ impl Desktop {
                             | HitAction::HubClose
                             | HitAction::HubNotifClick(_)
                             | HitAction::HubNotifCopy(_)
+                            | HitAction::HubNotifDismiss(_)
                             | HitAction::HubClipClick(_)
                             | HitAction::MiniPlayerPrev
                             | HitAction::MiniPlayerPlayPause
@@ -776,6 +778,25 @@ extern "C" fn rust_start() -> bool {
 }
 #[no_mangle]
 extern "C" fn rust_event(kind: i32, id: i32, delta: f32) {
+    use crate::clip_slots;
+    if kind == 10 && (clip_slots::MENU..=clip_slots::LAST).contains(&id) {
+        if settings_ui::capture_registered_shortcut(id) { return; }
+        let info = APP.with(|cell| {
+            let guard = cell.try_borrow().ok()?;
+            let pet = &guard.as_ref()?.pet;
+            Some((pet.lang(), pet.settings.clip_slots.clone()))
+        });
+        if let Some((lang, keys)) = info {
+            if let Some(msg) = clip_slots::run(id, lang, &keys, ()) {
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() { app.pet.slot_notice(msg); }
+                    }
+                });
+            }
+        }
+        return;
+    }
     APP.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return;

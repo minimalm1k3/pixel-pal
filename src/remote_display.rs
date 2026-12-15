@@ -557,8 +557,8 @@ impl RemoteServerHandle {
             SoundKind::Reminder => "reminder",
             SoundKind::BreakSoft => "break_soft",
             SoundKind::BreakEscalated => "break_escalated",
-            SoundKind::BounceSoft => "bounce_soft",
-            SoundKind::BounceHard => "bounce_hard",
+            SoundKind::BounceSoft | SoundKind::SlimePeel => "bounce_soft",
+            SoundKind::BounceHard | SoundKind::SlimeStick => "bounce_hard",
         };
         let msg = format!("{{\"type\":\"sound\",\"kind\":\"{kind_str}\"}}");
         if let Ok(mut ob) = self.outbox.lock() {

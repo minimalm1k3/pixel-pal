@@ -120,6 +120,15 @@ type ShortcutWindow = HWND;
 #[cfg(target_os = "macos")]
 type ShortcutWindow = ();
 pub fn register_startup(hwnd: ShortcutWindow, s: &mut crate::storage::AppSettings) -> bool {
+    let fallback = register_core(hwnd, s);
+    for id in crate::clip_slots::MENU..=crate::clip_slots::LAST {
+        let combo = s.clip_slots.get(id);
+        if !combo.is_empty() { bind_shortcut(hwnd, id, combo); }
+    }
+    fallback
+}
+
+fn register_core(hwnd: ShortcutWindow, s: &mut crate::storage::AppSettings) -> bool {
     bind_shortcut(hwnd, HOTKEY_ID_REGION, &s.screenshot_hotkey);
     bind_shortcut(hwnd, HOTKEY_ID_FULL, &s.screenshot_full_hotkey);
     bind_shortcut(hwnd, FINDER, &s.finder.hotkey);

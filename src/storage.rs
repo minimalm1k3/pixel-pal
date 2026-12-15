@@ -7,6 +7,8 @@ fn default_language() -> String {
     "ru".to_string()
 }
 
+fn default_motion_level() -> u8 { 2 }
+
 fn default_true() -> bool {
     true
 }
@@ -123,6 +125,8 @@ pub struct AppSettings {
     pub finder: crate::cursor_finder::Options,
     #[serde(default = "default_reminder_key")]
     pub reminder_hotkey: String,
+    #[serde(default)]
+    pub clip_slots: crate::clip_slots::Keys,
     #[serde(default = "default_language")]
     pub language: String,
     #[serde(default = "default_theme")]
@@ -157,6 +161,14 @@ pub struct AppSettings {
     pub radial_hover_delay_ms: u32,
     #[serde(default = "default_true")]
     pub follow_cursor: bool,
+    #[serde(default = "default_motion_level")]
+    pub motion_level: u8,
+    #[serde(default = "default_true")]
+    pub motion_auto: bool,
+    #[serde(default = "default_true")]
+    pub motion_walk: bool,
+    #[serde(default = "default_true")]
+    pub motion_cursor: bool,
     #[serde(default = "default_true")]
     pub hide_in_fullscreen: bool,
     #[serde(default)]
@@ -291,6 +303,10 @@ impl Default for AppSettings {
             opacity: 1.0,
             radial_hover_delay_ms: default_radial_hover_delay_ms(),
             follow_cursor: true,
+            motion_level: default_motion_level(),
+            motion_auto: true,
+            motion_walk: true,
+            motion_cursor: true,
             hide_in_fullscreen: true,
             dock_to_taskbar: false,
             dnd: false,
@@ -318,6 +334,7 @@ impl Default for AppSettings {
             memory: Default::default(),
             finder: Default::default(),
             reminder_hotkey: default_reminder_key(),
+            clip_slots: Default::default(),
             screenshot_hotkey: default_screenshot_hotkey(),
             screenshot_full_hotkey: default_screenshot_full_hotkey(),
             sys_monitor_enabled: false,
