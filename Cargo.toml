@@ -1,6 +1,6 @@
 [package]
 name = "pixel-pal"
-version = "2.4.3"
+version = "2.4.4"
 description = "Personal desktop pixel companion — pure native Rust on Windows and macOS"
 authors = ["User"]
 edition = "2021"

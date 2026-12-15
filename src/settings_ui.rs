@@ -5416,7 +5416,7 @@ impl SettingsWindow {
                 changed |= tg_switch_row(
                     ui, pal,
                     i18n::tr(lang, "Караульный загрузок и процессов", "Download & Process Watcher"),
-                    i18n::tr(lang, "Следит за долгими загрузками и тяжёлыми процессами (FFmpeg, Blender, Cargo и др.)", "Watches long browser downloads and heavy processes (FFmpeg, Blender, Cargo, etc.)"),
+                    i18n::tr(lang, "Уведомляет об окончании долгих загрузок и тихо следит за тяжёлыми процессами (бинокль)", "Notifies when long browser downloads finish and quietly watches heavy processes"),
                     &mut self.settings.watcher_enabled, true,
                 );
                 self.search.anchor(ui, K::Clipboard);

@@ -1337,19 +1337,12 @@ impl CompanionState {
             AppEvent::WatcherDone(wd) => {
                 let newly = achievements::record_watch_completed(&mut self.achievements, &local_date_key());
                 self.handle_achievement_unlocks(newly);
-                if !self.settings.dnd && !self.is_menu_open() {
+                if wd.kind == "download" && !self.settings.dnd && !self.is_menu_open() {
                     self.set_mood(CompanionMood::Excited, 4500);
                     self.play_sfx(SoundKind::Notify);
-                    let text = if wd.kind == "download" {
-                        match lang {
-                            Lang::Ru => format!("Докачалось: {}!", wd.name),
-                            Lang::En => format!("Download finished: {}!", wd.name),
-                        }
-                    } else {
-                        match lang {
-                            Lang::Ru => format!("Готово! {} завершил работу.", wd.name),
-                            Lang::En => format!("Done! {} has finished.", wd.name),
-                        }
+                    let text = match lang {
+                        Lang::Ru => format!("Докачалось: {}!", wd.name),
+                        Lang::En => format!("Download finished: {}!", wd.name),
                     };
                     self.show_bubble(BubbleState {
                         badge: i18n::tr(lang, "Караульный", "Watcher").to_string(),
@@ -7380,4 +7373,38 @@ fn hub_open_suppresses_spontaneous_speech_and_stays_open() {
     assert!(comp.hub_open, "Hub menu must remain open on spontaneous events");
     assert!(comp.bubbles.is_empty(), "No speech bubbles should open while Hub is open");
     assert_eq!(comp.notif_history.len(), 1, "Notifications must still be logged into Hub history");
+}
+
+#[test]
+fn watcher_done_notifies_only_for_downloads_not_processes() {
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+    let wa = MonitorWorkArea {
+        monitor: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+        work: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1032 },
+    };
+
+    comp.handle_event(
+        AppEvent::WatcherDone(crate::watcher::WatcherDonePayload {
+            kind: "process".into(),
+            name: "FFmpeg".into(),
+        }),
+        wa,
+    );
+    assert!(
+        comp.bubbles.is_empty(),
+        "Process completion must not pop up a Watcher bubble"
+    );
+
+    comp.handle_event(
+        AppEvent::WatcherDone(crate::watcher::WatcherDonePayload {
+            kind: "download".into(),
+            name: "archive.zip".into(),
+        }),
+        wa,
+    );
+    assert_eq!(comp.bubbles.len(), 1, "Download completion must still show a bubble");
+    assert!(comp.bubbles[0].text.contains("archive.zip"));
 }
