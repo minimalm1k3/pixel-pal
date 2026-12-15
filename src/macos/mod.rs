@@ -36,19 +36,16 @@ pub fn local_ips() -> Vec<std::net::Ipv4Addr> {
         .filter_map(|s| s.parse().ok())
         .collect()
 }
-pub fn input_counts() -> (bool, u32, bool) {
-    thread_local! {static PREV:std::cell::Cell<Option<(u32,u32)>>=const{std::cell::Cell::new(None)}}
+pub fn input_counts() -> (bool, u32, bool, bool) {
+    thread_local! {static PREV:std::cell::Cell<Option<(u32,u32,u32)>>=const{std::cell::Cell::new(None)}}
     let keys = unsafe { pal_count(10) };
-    let clicks = unsafe {
-        pal_count(1)
-            .wrapping_add(pal_count(3))
-            .wrapping_add(pal_count(25))
-    };
-    let (k, c) = PREV
-        .with(|p| p.replace(Some((keys, clicks))))
-        .unwrap_or((keys, clicks));
+    let primary_clicks = unsafe { pal_count(1).wrapping_add(pal_count(3)) };
+    let other_clicks = unsafe { pal_count(25) };
+    let (k, pc, oc) = PREV
+        .with(|p| p.replace(Some((keys, primary_clicks, other_clicks))))
+        .unwrap_or((keys, primary_clicks, other_clicks));
     let delta = keys.wrapping_sub(k).min(100);
-    (delta > 0, delta, delta > 0 || clicks != c)
+    (delta > 0, delta, delta > 0 || other_clicks != oc, primary_clicks != pc)
 }
 pub fn run() {
     // Let the previous process release global shortcuts before registration.
@@ -435,6 +432,7 @@ impl Desktop {
             1 if action.is_some() => r.pressed_action = action,
             1 => match hit {
                 Some(HitAction::PetBody) => {
+                    c.note_companion_click_down(Instant::now());
                     r.progress = 0.;
                     r.hovered_action = None;
                     r.pressed_action = None;
@@ -452,6 +450,7 @@ impl Desktop {
                     c.shake_accum = 0.;
                 }
                 Some(HitAction::HubResize(d)) => {
+                    c.note_companion_click_down(Instant::now());
                     c.hub_resizing = Some(d);
                     c.hub_resize_start_cursor = p;
                     c.hub_resize_start_size = c
@@ -459,7 +458,12 @@ impl Desktop {
                         .map(|r| (r.w as u32, r.h as u32))
                         .unwrap_or((270, 220));
                 }
-                Some(a) => c.handle_hit_action(a),
+                Some(a) => {
+                    if !matches!(a, HitAction::HubSettings | HitAction::HubNotifClick(_)) {
+                        c.note_companion_click_down(Instant::now());
+                    }
+                    c.handle_hit_action(a);
+                }
                 None => {}
             },
             2 => {
@@ -477,14 +481,17 @@ impl Desktop {
                 }
             }
             3 if c.hub_resizing.take().is_some() => {
+                c.note_companion_click_up(Instant::now());
                 let _ = storage::save_settings_file(&c.settings);
                 *self.shared.lock().unwrap() = c.settings.clone();
             }
             3 if c.dragging => {
                 c.dragging = false;
                 if c.drag_moved {
+                    c.clear_companion_click_suppress();
                     c.finish_drag(wa)
                 } else {
+                    c.note_companion_click_up(Instant::now());
                     c.radial_suppressed = true;
                     c.set_hovered_pet(false);
                     c.hovered_radial = false;
@@ -496,7 +503,11 @@ impl Desktop {
                     c.on_pet_poke(wa)
                 }
             }
+            3 => {
+                c.note_companion_click_up(Instant::now());
+            }
             4 => {
+                c.note_companion_right_click_up(Instant::now());
                 c.hub_open = !c.hub_open;
                 if c.hub_open {
                     r.progress = 0.;

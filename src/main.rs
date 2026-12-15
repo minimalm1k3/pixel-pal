@@ -148,7 +148,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
     SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_DESTROY,
     WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
+    WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
@@ -1726,6 +1727,7 @@ unsafe extern "system" fn main_wnd_proc(
 
                 match hit {
                     Some(HitAction::HubResize(dir)) => {
+                        app.companion.note_companion_click_down(Instant::now());
                         let cur = win_monitor::get_cursor_pos();
                         let d = app.companion.dpi_scale.max(1.0);
                         let (sw, sh) = app
@@ -1741,7 +1743,8 @@ unsafe extern "system" fn main_wnd_proc(
                         return;
                     }
                     Some(HitAction::PetBody) => {
-                        // Start dragging pet
+                        // Start potential drag/poke (do not reset rest timer on a stationary click)
+                        app.companion.note_companion_click_down(Instant::now());
                         app.hide_radial_immediate();
                         let cur = win_monitor::get_cursor_pos();
                         app.companion.dragging = true;
@@ -1757,6 +1760,9 @@ unsafe extern "system" fn main_wnd_proc(
                         let _ = SetCapture(hwnd);
                     }
                     Some(action) => {
+                        if !matches!(action, HitAction::HubSettings | HitAction::HubNotifClick(_)) {
+                            app.companion.note_companion_click_down(Instant::now());
+                        }
                         app.companion.handle_hit_action(action);
                         app.present_main();
                         app.update_hud();
@@ -1897,6 +1903,9 @@ unsafe extern "system" fn main_wnd_proc(
                 if let Some(app) = cell.borrow_mut().as_mut() {
                     app.mouse_tracked = false;
                     app.companion.cursor_local = None;
+                    if !app.companion.dragging {
+                        app.companion.clear_companion_click_down();
+                    }
                     app.companion.radial_suppressed = false;
                     app.companion.set_bubble_hovered(false);
                     if (app.companion.hovered_pet || app.companion.hovered_ui)
@@ -1929,12 +1938,14 @@ unsafe extern "system" fn main_wnd_proc(
                     return;
                 };
                 if app.companion.hub_resizing.take().is_some() {
+                    app.companion.note_companion_click_up(Instant::now());
                     let _ = storage::save_settings(&app.companion.settings);
                     *app.shared_settings.lock().unwrap() = app.companion.settings.clone();
                     app.present_main();
                     return;
                 }
                 if !app.companion.dragging {
+                    app.companion.note_companion_click_up(Instant::now());
                     return;
                 }
                 app.companion.dragging = false;
@@ -1944,6 +1955,7 @@ unsafe extern "system" fn main_wnd_proc(
                 );
 
                 if !app.companion.drag_moved {
+                    app.companion.note_companion_click_up(Instant::now());
                     app.companion.radial_suppressed = true;
                     app.companion.set_hovered_pet(false);
                     app.companion.hovered_radial = false;
@@ -1955,6 +1967,7 @@ unsafe extern "system" fn main_wnd_proc(
                     return;
                 }
 
+                app.companion.clear_companion_click_suppress();
                 app.companion.finish_drag(wa);
                 app.adjust_timer_rate();
                 app.present_main();
@@ -1962,9 +1975,18 @@ unsafe extern "system" fn main_wnd_proc(
             });
             return LRESULT(0);
         }
+        WM_RBUTTONDOWN => {
+            APP.with(|cell| {
+                if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.companion.note_companion_click_down(Instant::now());
+                }
+            });
+            return LRESULT(0);
+        }
         WM_RBUTTONUP => {
             APP.with(|cell| {
                 if let Some(app) = cell.borrow_mut().as_mut() {
+                    app.companion.note_companion_right_click_up(Instant::now());
                     app.companion.hub_open = !app.companion.hub_open;
                     if app.companion.hub_open {
                         app.hide_radial_immediate();

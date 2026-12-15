@@ -89,12 +89,16 @@ const TYPING_VKS: &[i32] = &[
     0xBA, 0xBB, 0xBC, 0xBD, 0xBE, 0xBF, 0xC0, 0xDB, 0xDC, 0xDD, 0xDE,
 ];
 
-/// Additional non-typing keys and mouse buttons checked purely to distinguish
+/// Left and right mouse buttons, tracked separately from keyboard/other input so
+/// clicking on the companion (e.g. opening Pixel Hub or poking) does not reset the rest timer.
+const PRIMARY_MOUSE_VKS: &[i32] = &[0x01, 0x02];
+
+/// Additional non-typing keys and extra mouse buttons checked purely to distinguish
 /// deliberate clicks/keypresses from accidental micro-mouse bumps while resting.
 /// We never record which key or button was pressed — only bump a monotonic sequence counter.
 const EXPLICIT_NON_TYPING_VKS: &[i32] = &[
-    // Mouse buttons: LMB, RMB, MMB, X1, X2
-    0x01, 0x02, 0x04, 0x05, 0x06,
+    // Extra mouse buttons: MMB, X1, X2
+    0x04, 0x05, 0x06,
     // Modifiers, Esc, Navigation, PrintScreen, Insert, Win
     0x10, 0x11, 0x12, 0x1B,
     0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28,
@@ -106,12 +110,19 @@ const EXPLICIT_NON_TYPING_VKS: &[i32] = &[
 ];
 
 static EXPLICIT_INPUT_SEQ: AtomicU64 = AtomicU64::new(0);
+static PRIMARY_MOUSE_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Monotonic sequence counter incremented whenever any keyboard key or mouse button
+/// Monotonic sequence counter incremented whenever any keyboard key or extra mouse button
 /// is pressed (never identifies which key). Used by `IdleFilter` to distinguish real
 /// input from accidental desk bumps on the mouse sensor.
 pub fn explicit_input_seq() -> u64 {
     EXPLICIT_INPUT_SEQ.load(Ordering::Relaxed)
+}
+
+/// Monotonic sequence counter incremented whenever the left or right mouse button is pressed.
+/// Checked separately from `explicit_input_seq()` so clicks on the companion itself can be ignored.
+pub fn primary_mouse_seq() -> u64 {
+    PRIMARY_MOUSE_SEQ.load(Ordering::Relaxed)
 }
 
 pub struct ActivityTracker {
@@ -137,7 +148,11 @@ impl ActivityTracker {
         #[cfg(windows)]
         if !cfg!(test) {
             unsafe {
-                for &vk in TYPING_VKS.iter().chain(EXPLICIT_NON_TYPING_VKS.iter()) {
+                for &vk in TYPING_VKS
+                    .iter()
+                    .chain(EXPLICIT_NON_TYPING_VKS.iter())
+                    .chain(PRIMARY_MOUSE_VKS.iter())
+                {
                     let _ = GetAsyncKeyState(vk);
                 }
             }
@@ -164,10 +179,11 @@ impl ActivityTracker {
     /// Call every ~50ms to detect key press edges cleanly without hooks or keylogging.
     pub fn poll_keyboard(&mut self) {
         #[cfg(windows)]
-        let (pressed_now, presses, any_explicit) = {
+        let (pressed_now, presses, any_explicit, any_primary_mouse) = {
         let mut pressed_now = false;
         let mut presses: u32 = 0;
         let mut any_explicit = false;
+        let mut any_primary_mouse = false;
         unsafe {
             for (idx, &vk) in TYPING_VKS.iter().enumerate() {
                 let state = GetAsyncKeyState(vk) as u16;
@@ -187,13 +203,22 @@ impl ActivityTracker {
                     any_explicit = true;
                 }
             }
+            for &vk in PRIMARY_MOUSE_VKS {
+                let state = GetAsyncKeyState(vk) as u16;
+                if (state & 0x8001) != 0 {
+                    any_primary_mouse = true;
+                }
+            }
         }
-        (pressed_now, presses, any_explicit)
+        (pressed_now, presses, any_explicit, any_primary_mouse)
         };
         #[cfg(target_os = "macos")]
-        let (pressed_now, presses, any_explicit) = crate::macos::input_counts();
+        let (pressed_now, presses, any_explicit, any_primary_mouse) = crate::macos::input_counts();
         if any_explicit {
             EXPLICIT_INPUT_SEQ.fetch_add(1, Ordering::Relaxed);
+        }
+        if any_primary_mouse {
+            PRIMARY_MOUSE_SEQ.fetch_add(1, Ordering::Relaxed);
         }
         let now = Instant::now();
         // Close the speed-measurement session after a pause.

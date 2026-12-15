@@ -52,10 +52,12 @@ const IDLE_MOUSE_TRAVEL_LOGICAL_PX: f32 = 220.0;
 const IDLE_BURST_RESET_MS: u64 = 1500;
 
 /// Filters out accidental micro-mouse bumps (e.g. bumping the desk or optical sensor jitter)
-/// so the rest / break timer only resets on deliberate user interaction:
-/// - any keyboard press or mouse button click (`explicit_seq` increments),
+/// and direct clicks/navigation on the companion itself so the rest / break timer only resets
+/// on deliberate user interaction outside the companion:
+/// - any keyboard press or extra mouse button (`explicit_seq` increments),
+/// - any left/right mouse click outside the companion (`primary_mouse_seq` increments),
 /// - deliberate mouse movement beyond a DPI-scaled deadzone from the resting cursor anchor, or
-/// - sustained non-motion OS input (e.g. scrolling the mouse wheel).
+/// - sustained non-motion OS input (e.g. scrolling the mouse wheel outside Hub).
 #[derive(Clone, Debug)]
 pub struct IdleFilter {
     initialized: bool,
@@ -65,6 +67,7 @@ pub struct IdleFilter {
     prev_cursor: (i32, i32),
     prev_raw_idle_ms: u64,
     last_explicit_seq: u64,
+    last_primary_mouse_seq: u64,
     burst_travel_px: f32,
     burst_last_move: Option<Instant>,
     zero_delta_count: u32,
@@ -73,7 +76,7 @@ pub struct IdleFilter {
 }
 
 impl IdleFilter {
-    pub fn new(now: Instant, explicit_seq: u64) -> Self {
+    pub fn new(now: Instant, explicit_seq: u64, primary_mouse_seq: u64) -> Self {
         Self {
             initialized: false,
             last_real_activity: now,
@@ -82,6 +85,7 @@ impl IdleFilter {
             prev_cursor: (0, 0),
             prev_raw_idle_ms: 0,
             last_explicit_seq: explicit_seq,
+            last_primary_mouse_seq: primary_mouse_seq,
             burst_travel_px: 0.0,
             burst_last_move: None,
             zero_delta_count: 0,
@@ -90,7 +94,13 @@ impl IdleFilter {
         }
     }
 
-    pub fn mark_active(&mut self, now: Instant, cursor: (i32, i32), explicit_seq: u64) {
+    pub fn mark_active(
+        &mut self,
+        now: Instant,
+        cursor: (i32, i32),
+        explicit_seq: u64,
+        primary_mouse_seq: u64,
+    ) {
         self.initialized = true;
         self.last_real_activity = now;
         self.prev_tick_at = now;
@@ -98,6 +108,7 @@ impl IdleFilter {
         self.prev_cursor = cursor;
         self.prev_raw_idle_ms = 0;
         self.last_explicit_seq = explicit_seq;
+        self.last_primary_mouse_seq = primary_mouse_seq;
         self.burst_travel_px = 0.0;
         self.burst_last_move = None;
         self.zero_delta_count = 0;
@@ -105,6 +116,7 @@ impl IdleFilter {
         self.was_filtering = false;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         now: Instant,
@@ -112,7 +124,10 @@ impl IdleFilter {
         cursor: (i32, i32),
         dpi_scale: f32,
         explicit_seq: u64,
+        primary_mouse_seq: u64,
         force_filter: bool,
+        ignore_companion_click: bool,
+        ignore_companion_move: bool,
     ) -> u64 {
         if !self.initialized {
             self.initialized = true;
@@ -121,6 +136,7 @@ impl IdleFilter {
             self.prev_cursor = cursor;
             self.prev_raw_idle_ms = raw_idle_ms;
             self.last_explicit_seq = explicit_seq;
+            self.last_primary_mouse_seq = primary_mouse_seq;
             self.last_real_activity = now
                 .checked_sub(Duration::from_millis(raw_idle_ms))
                 .unwrap_or(now);
@@ -145,6 +161,7 @@ impl IdleFilter {
             self.prev_cursor = cursor;
             self.prev_raw_idle_ms = raw_idle_ms;
             self.last_explicit_seq = explicit_seq;
+            self.last_primary_mouse_seq = primary_mouse_seq;
             self.burst_travel_px = 0.0;
             self.burst_last_move = None;
             self.zero_delta_count = 0;
@@ -164,15 +181,25 @@ impl IdleFilter {
         let explicit_changed = explicit_seq != self.last_explicit_seq;
         self.last_explicit_seq = explicit_seq;
 
+        let primary_mouse_changed = primary_mouse_seq != self.last_primary_mouse_seq;
+        self.last_primary_mouse_seq = primary_mouse_seq;
+
         let step_dist = ((cursor.0 - self.prev_cursor.0) as f32)
             .hypot((cursor.1 - self.prev_cursor.1) as f32);
         let expected_raw_idle_ms = self.prev_raw_idle_ms.saturating_add(dt_ms);
         let raw_dropped = raw_idle_ms.saturating_add(45) < expected_raw_idle_ms;
         let dpi = dpi_scale.max(1.0);
 
-        let mut real_activity = explicit_changed;
+        let mut real_activity =
+            explicit_changed || (primary_mouse_changed && !ignore_companion_click);
 
-        if !real_activity && step_dist > 0.0 {
+        if !real_activity && ignore_companion_move {
+            // Re-anchor inside open Hub / companion UI so moving between the pet and Hub tabs
+            // (or closing Hub) never trips the 120px distance threshold while resting.
+            self.anchor = cursor;
+            self.burst_travel_px = 0.0;
+            self.burst_last_move = None;
+        } else if !real_activity && step_dist > 0.0 {
             let burst_expired = self
                 .burst_last_move
                 .map(|t| now.duration_since(t) > Duration::from_millis(IDLE_BURST_RESET_MS))
@@ -192,7 +219,12 @@ impl IdleFilter {
             }
         }
 
-        if !real_activity && raw_dropped && step_dist == 0.0 {
+        if !real_activity && (ignore_companion_click || ignore_companion_move) {
+            // Clicking or wheel-scrolling on the companion drops OS raw_idle_ms to 0 on both
+            // press and release with 0px cursor delta; do not misclassify those as wake-ups.
+            self.zero_delta_count = 0;
+            self.zero_delta_last = None;
+        } else if !real_activity && raw_dropped && step_dist == 0.0 {
             match self.zero_delta_last {
                 Some(prev) if now.duration_since(prev) <= Duration::from_secs(2) => {
                     if now.duration_since(prev) >= Duration::from_millis(80) {
@@ -233,6 +265,23 @@ impl IdleFilter {
                 tracked
             }
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionTimerState {
+    Working(u64),
+    Resting(u64),
+}
+
+fn format_clock_hms(sec: u64) -> String {
+    let h = sec / 3600;
+    let m = (sec % 3600) / 60;
+    let s = sec % 60;
+    if h > 0 {
+        format!("{h}:{m:02}:{s:02}")
+    } else {
+        format!("{m:02}:{s:02}")
     }
 }
 
@@ -515,6 +564,8 @@ pub struct CompanionState {
     pub idle_sec: u64,
     pub prev_idle_sec: u64,
     pub idle_filter: IdleFilter,
+    companion_click_down_until: Option<Instant>,
+    companion_click_suppress_until: Option<Instant>,
     pub break_reminded: bool,
     pub break_escalated: bool,
     pub break_reminded_at: Option<Instant>,
@@ -694,7 +745,13 @@ impl CompanionState {
             active_work_sec: 0,
             idle_sec: 0,
             prev_idle_sec: 0,
-            idle_filter: IdleFilter::new(now, crate::activity::explicit_input_seq()),
+            idle_filter: IdleFilter::new(
+                now,
+                crate::activity::explicit_input_seq(),
+                crate::activity::primary_mouse_seq(),
+            ),
+            companion_click_down_until: None,
+            companion_click_suppress_until: None,
             break_reminded: false,
             break_escalated: false,
             break_reminded_at: None,
@@ -3068,15 +3125,24 @@ impl CompanionState {
         let center_x = self.win_x + self.win_w / 2;
         self.prefer_left = center_x > wa.work.x + wa.work.w - (self.win_w * 3 / 4);
 
-        // Filter accidental desk bumps / micro-mouse jitter before feeding break & rest timers
+        // Filter accidental desk bumps / micro-mouse jitter and direct clicks on the companion
+        // before feeding break & rest timers
         let grace_sec = self.settings.away_grace_sec as u64;
         let in_away_post_grace = self
             .away_started_at
             .map(|st| now.duration_since(st).as_secs() >= grace_sec)
             .unwrap_or(false);
         let explicit_seq = crate::activity::explicit_input_seq();
-        let effective_idle_ms = if self.dragging {
-            self.idle_filter.mark_active(now, cursor_pos, explicit_seq);
+        let primary_mouse_seq = crate::activity::primary_mouse_seq();
+        let on_body = self.is_cursor_on_companion_body(cursor_pos);
+        let in_hub_ui = self.is_cursor_in_hub_or_bridge(cursor_pos);
+        let ignore_companion_click =
+            on_body || in_hub_ui || self.is_companion_click_suppressed(now);
+        let ignore_companion_move = self.hub_open && (on_body || in_hub_ui);
+        let effective_idle_ms = if self.dragging && self.drag_moved {
+            self.clear_companion_click_suppress();
+            self.idle_filter
+                .mark_active(now, cursor_pos, explicit_seq, primary_mouse_seq);
             0
         } else {
             self.idle_filter.update(
@@ -3085,7 +3151,10 @@ impl CompanionState {
                 cursor_pos,
                 self.dpi_scale,
                 explicit_seq,
+                primary_mouse_seq,
                 in_away_post_grace,
+                ignore_companion_click,
+                ignore_companion_move,
             )
         };
 
@@ -3096,6 +3165,103 @@ impl CompanionState {
         }
 
         pos_changed
+    }
+
+    pub fn note_companion_click_down(&mut self, now: Instant) {
+        self.companion_click_down_until = Some(now + Duration::from_secs(3));
+        self.companion_click_suppress_until = Some(now + Duration::from_millis(300));
+    }
+
+    pub fn note_companion_click_up(&mut self, now: Instant) {
+        let had_down = self.companion_click_down_until.take().is_some();
+        if had_down || self.companion_click_suppress_until.is_some() {
+            self.companion_click_suppress_until = Some(now + Duration::from_millis(220));
+        }
+    }
+
+    pub fn note_companion_right_click_up(&mut self, now: Instant) {
+        self.companion_click_down_until = None;
+        self.companion_click_suppress_until = Some(now + Duration::from_millis(220));
+    }
+
+    pub fn clear_companion_click_down(&mut self) {
+        self.companion_click_down_until = None;
+    }
+
+    pub fn clear_companion_click_suppress(&mut self) {
+        self.companion_click_down_until = None;
+        self.companion_click_suppress_until = None;
+    }
+
+    fn is_companion_click_suppressed(&self, now: Instant) -> bool {
+        self.companion_click_down_until
+            .map(|until| now < until)
+            .unwrap_or(false)
+            || self
+                .companion_click_suppress_until
+                .map(|until| now < until)
+                .unwrap_or(false)
+    }
+
+    fn is_cursor_on_companion_body(&self, cursor_pos: (i32, i32)) -> bool {
+        if self.is_desktop_hidden() {
+            return false;
+        }
+        let lx = (cursor_pos.0 - self.win_x) as f32;
+        let ly = (cursor_pos.1 - self.win_y) as f32;
+        self.hit_zones
+            .iter()
+            .any(|z| matches!(z.action, HitAction::PetBody) && z.rect.contains(lx, ly))
+    }
+
+    fn is_cursor_in_hub_or_bridge(&self, cursor_pos: (i32, i32)) -> bool {
+        if !self.hub_open || self.is_desktop_hidden() {
+            return false;
+        }
+        let lx = (cursor_pos.0 - self.win_x) as f32;
+        let ly = (cursor_pos.1 - self.win_y) as f32;
+        if let Some(hub) = self.hub_rect {
+            let pad = 6.0 * self.dpi_scale.max(1.0);
+            if lx >= hub.x - pad
+                && lx <= hub.x + hub.w + pad
+                && ly >= hub.y - pad
+                && ly <= hub.y + hub.h + pad
+            {
+                return true;
+            }
+            if let Some(pet) = self
+                .hit_zones
+                .iter()
+                .find(|z| matches!(z.action, HitAction::PetBody))
+                .map(|z| z.rect)
+            {
+                let bx0 = hub.x.min(pet.x);
+                let bx1 = (hub.x + hub.w).max(pet.x + pet.w);
+                let by0 = hub.y + hub.h;
+                let by1 = pet.y + pet.h;
+                if lx >= bx0 && lx <= bx1 && ly >= by0 && ly <= by1 {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns whether the user is currently in an active work stretch or resting,
+    /// along with the elapsed seconds in that stretch.
+    pub fn session_timer_state(&self, now: Instant) -> SessionTimerState {
+        if let Some(away_start) = self.away_started_at {
+            let elapsed = now.duration_since(away_start).as_secs();
+            let grace = self.settings.away_grace_sec as u64;
+            if elapsed >= grace {
+                return SessionTimerState::Resting(elapsed.saturating_sub(grace));
+            }
+        }
+        if self.idle_sec >= crate::daily_stats::ACTIVE_IDLE_LIMIT_SEC {
+            SessionTimerState::Resting(self.idle_sec)
+        } else {
+            SessionTimerState::Working(self.active_work_sec)
+        }
     }
 
     /// Starts the manual "I'm away" break timer: waits `away_grace_sec` (N) seconds
@@ -3210,7 +3376,8 @@ impl CompanionState {
 
         // Sleep after 90s idle (or 25s idle while explicitly away on break)
         let sleep_threshold = if self.away_started_at.is_some() { 25 } else { 90 };
-        let should_sleep = idle_sec >= sleep_threshold && !self.dragging && !self.flying;
+        let should_sleep =
+            idle_sec >= sleep_threshold && !(self.dragging && self.drag_moved) && !self.flying;
         if should_sleep != self.sleeping {
             self.sleeping = should_sleep;
             if self.sleeping {
@@ -3424,6 +3591,9 @@ impl CompanionState {
             }
         }
         self.prev_idle_sec = idle_sec;
+        if self.hub_open {
+            self.needs_redraw = true;
+        }
 
         if !self.settings.dnd && !self.is_menu_open() && !self.pending_achievement_notices.is_empty() {
             self.flush_pending_achievements();
@@ -5204,6 +5374,7 @@ impl CompanionState {
 
         let Ok(fmt_tab) = ctx.make_text_format("Consolas", fs_tab, true, false, TextAlign::Center, true, false) else { return; };
         let Ok(fmt_meta_l) = ctx.make_text_format("Consolas", fs_meta, true, false, TextAlign::Left, true, false) else { return; };
+        let Ok(fmt_meta_t) = ctx.make_text_format("Consolas", fs_meta, false, true, TextAlign::Left, true, false) else { return; };
         let Ok(fmt_meta_r) = ctx.make_text_format("Consolas", fs_meta, false, true, TextAlign::Right, true, false) else { return; };
         let Ok(fmt_text) = ctx.make_text_format("Consolas", fs_text, false, false, TextAlign::Left, false, true) else { return; };
         let Ok(fmt_empty) = ctx.make_text_format("Consolas", fs_empty, false, false, TextAlign::Center, false, true) else { return; };
@@ -5310,7 +5481,7 @@ impl CompanionState {
             action: HitAction::HubArea,
         });
 
-        // --- 0.5. Compact Pet Name & Rank Title Bar (Legend rank = golden name!) ---
+        // --- 0.5. Compact Pet Name, Live Work/Rest Timer & Rank Title Bar (Legend rank = golden name!) ---
         let rank = achievements::friendship_rank(&self.achievements);
         let is_legend = rank == FriendshipRank::Legend;
         let name_y = card_y + pad_y;
@@ -5324,14 +5495,111 @@ impl CompanionState {
         } else {
             text_primary
         };
-        surf.draw_text(&name_txt, &fmt_meta_l, inner_x, name_y, inner_w * 0.62, name_bar_h, name_col);
+
+        let (timer_full, timer_short, timer_col) = match self.session_timer_state(now) {
+            SessionTimerState::Working(sec) => {
+                let clock = format_clock_hms(sec);
+                let col = if self.break_reminded && self.break_escalated {
+                    ColorF::rgb(248, 113, 113)
+                } else if self.break_reminded {
+                    ColorF::rgb(251, 191, 36)
+                } else {
+                    ColorF::rgb(56, 189, 248)
+                };
+                (
+                    format!("{} {clock}", i18n::tr(lang, "Работа", "Work")),
+                    clock,
+                    col,
+                )
+            }
+            SessionTimerState::Resting(sec) => {
+                let clock = format_clock_hms(sec);
+                (
+                    format!("{} {clock}", i18n::tr(lang, "Отдых", "Rest")),
+                    clock,
+                    ColorF::rgb(74, 222, 128),
+                )
+            }
+        };
+
+        let rank_gap = (6.0 * d).round();
+        let rank_w = if rank != FriendshipRank::None {
+            let r_txt = rank.title(lang.as_str());
+            (ctx.measure_text(r_txt, &fmt_meta_r, inner_w * 0.38, name_bar_h)
+                .0
+                .ceil()
+                + 2.0 * d)
+                .min(inner_w * 0.38)
+        } else {
+            0.0
+        };
+        let left_avail = if rank_w > 0.0 {
+            (inner_w - rank_w - rank_gap).max(40.0)
+        } else {
+            inner_w
+        };
+
+        let name_nat_w = ctx
+            .measure_text(&name_txt, &fmt_meta_l, left_avail, name_bar_h)
+            .0
+            .ceil();
+        let full_w = ctx
+            .measure_text(&timer_full, &fmt_meta_t, left_avail, name_bar_h)
+            .0
+            .ceil();
+        let short_w = ctx
+            .measure_text(&timer_short, &fmt_meta_t, left_avail, name_bar_h)
+            .0
+            .ceil();
+
+        let sep_gap = (8.0 * d).round();
+        let dot_sz = (4.0 * d).round().max(3.0);
+        let dot_gap = (4.0 * d).round();
+        let dot_total = dot_sz + dot_gap;
+
+        let (name_alloc, timer_txt, timer_text_w) =
+            if name_nat_w + sep_gap + dot_total + full_w <= left_avail {
+                (name_nat_w, timer_full.as_str(), full_w)
+            } else if name_nat_w + sep_gap + dot_total + short_w <= left_avail {
+                (name_nat_w, timer_short.as_str(), short_w)
+            } else {
+                let alloc = (left_avail - sep_gap - dot_total - short_w).max(24.0);
+                (alloc, timer_short.as_str(), short_w)
+            };
+
+        surf.draw_text(
+            &name_txt,
+            &fmt_meta_l,
+            inner_x,
+            name_y,
+            (name_alloc + 2.0 * d).min(left_avail),
+            name_bar_h,
+            name_col,
+        );
+
+        let timer_x = (inner_x + name_alloc + sep_gap).round();
+        let timer_rem = (inner_x + left_avail - timer_x).max(0.0);
+        if timer_rem >= dot_total + 12.0 * d {
+            let dot_y = (name_y + (name_bar_h - dot_sz) * 0.5).round();
+            surf.fill_rect(timer_x, dot_y, dot_sz, dot_sz, timer_col);
+            surf.draw_text(
+                timer_txt,
+                &fmt_meta_t,
+                timer_x + dot_total,
+                name_y,
+                (timer_text_w + 2.0 * d).min((timer_rem - dot_total).max(0.0)),
+                name_bar_h,
+                timer_col,
+            );
+        }
+
         if rank != FriendshipRank::None {
             surf.draw_text(
                 rank.title(lang.as_str()),
                 &fmt_meta_r,
-                inner_x + inner_w * 0.62,
+                inner_x + inner_w - rank_w,
                 name_y,
-                inner_w * 0.38,
+                rank_w,
                 name_bar_h,
                 if is_legend { ColorF::rgb(251, 191, 36) } else { text_muted },
             );
@@ -6437,56 +6705,197 @@ mod tests {
     #[test]
     fn idle_filter_ignores_desk_bumps_and_wakes_on_real_input() {
         let t0 = Instant::now();
-        let mut f = IdleFilter::new(t0, 0);
+        let mut f = IdleFilter::new(t0, 0, 0);
 
         // Active work -> passes through raw idle
-        assert_eq!(f.update(t0, 100, (500, 500), 1.0, 0, false), 100);
+        assert_eq!(f.update(t0, 100, (500, 500), 1.0, 0, 0, false, false, false), 100);
 
         // User walks away for 90 seconds
         let t_idle = t0 + Duration::from_secs(90);
-        let eff = f.update(t_idle, 90_000, (500, 500), 1.0, 0, false);
+        let eff = f.update(t_idle, 90_000, (500, 500), 1.0, 0, 0, false, false, false);
         assert!(eff >= 90_000, "expected >= 90s idle, got {eff}");
 
         // Desk bump #1: mouse jumps 25px, Windows resets raw_idle_ms to 0
         let t_bump1 = t_idle + Duration::from_secs(1);
-        let eff_b1 = f.update(t_bump1, 0, (520, 515), 1.0, 0, false);
+        let eff_b1 = f.update(t_bump1, 0, (520, 515), 1.0, 0, 0, false, false, false);
         assert!(eff_b1 >= 91_000, "small desk bump must NOT reset idle: got {eff_b1}");
 
         // Desk bump #2: another 20px nudge (total ~45px < 120px)
         let t_bump2 = t_bump1 + Duration::from_secs(5);
-        let eff_b2 = f.update(t_bump2, 0, (535, 530), 1.0, 0, false);
+        let eff_b2 = f.update(t_bump2, 0, (535, 530), 1.0, 0, 0, false, false, false);
         assert!(eff_b2 >= 96_000, "second small desk bump must NOT reset idle: got {eff_b2}");
 
         // Single edge-clamped / +1,-1 vibration (zero cursor delta, single raw drop)
         let t_vib = t_bump2 + Duration::from_secs(2);
-        let eff_vib = f.update(t_vib, 0, (535, 530), 1.0, 0, false);
+        let eff_vib = f.update(t_vib, 0, (535, 530), 1.0, 0, 0, false, false, false);
         assert!(eff_vib >= 98_000, "single zero-delta vibration must NOT reset idle: got {eff_vib}");
 
         // Deliberate mouse move (>= 120px from anchor (500,500)) -> wakes up immediately!
         let t_move = t_vib + Duration::from_secs(1);
-        assert_eq!(f.update(t_move, 0, (660, 500), 1.0, 0, false), 0);
+        assert_eq!(f.update(t_move, 0, (660, 500), 1.0, 0, 0, false, false, false), 0);
 
-        // Enter idle again and wake up via keyboard/click (explicit_seq increment) with 0px move
+        // Enter idle again and wake up via keyboard (explicit_seq increment) with 0px move
         let t_idle2 = t_move + Duration::from_secs(60);
-        assert!(f.update(t_idle2, 60_000, (660, 500), 1.0, 0, false) >= 60_000);
+        assert!(f.update(t_idle2, 60_000, (660, 500), 1.0, 0, 0, false, false, false) >= 60_000);
         let t_key = t_idle2 + Duration::from_secs(1);
-        assert_eq!(f.update(t_key, 0, (660, 500), 1.0, 1, false), 0);
+        assert_eq!(f.update(t_key, 0, (660, 500), 1.0, 1, 0, false, false, false), 0);
+
+        // Enter idle again and wake up via primary mouse click OUTSIDE companion
+        let t_idle2b = t_key + Duration::from_secs(60);
+        assert!(f.update(t_idle2b, 60_000, (660, 500), 1.0, 1, 0, false, false, false) >= 60_000);
+        let t_click_out = t_idle2b + Duration::from_secs(1);
+        assert_eq!(f.update(t_click_out, 0, (660, 500), 1.0, 1, 1, false, false, false), 0);
 
         // Enter idle again and wake up via sustained mouse wheel scroll (2 zero-delta drops >= 80ms apart)
-        let t_idle3 = t_key + Duration::from_secs(60);
-        assert!(f.update(t_idle3, 60_000, (660, 500), 1.0, 1, false) >= 60_000);
+        let t_idle3 = t_click_out + Duration::from_secs(60);
+        assert!(f.update(t_idle3, 60_000, (660, 500), 1.0, 1, 1, false, false, false) >= 60_000);
         let t_scroll1 = t_idle3 + Duration::from_millis(500);
-        assert!(f.update(t_scroll1, 0, (660, 500), 1.0, 1, false) >= 60_000);
+        assert!(f.update(t_scroll1, 0, (660, 500), 1.0, 1, 1, false, false, false) >= 60_000);
         let t_scroll2 = t_scroll1 + Duration::from_millis(200);
-        assert_eq!(f.update(t_scroll2, 0, (660, 500), 1.0, 1, false), 0);
+        assert_eq!(f.update(t_scroll2, 0, (660, 500), 1.0, 1, 1, false, false, false), 0);
 
         // DPI scaling check: at 1.5x DPI, 140 physical px (< 180) is still ignored; 190px wakes up
         let t_idle4 = t_scroll2 + Duration::from_secs(60);
-        assert!(f.update(t_idle4, 60_000, (500, 500), 1.5, 1, false) >= 60_000);
+        assert!(f.update(t_idle4, 60_000, (500, 500), 1.5, 1, 1, false, false, false) >= 60_000);
         let t_dpi_bump = t_idle4 + Duration::from_secs(1);
-        assert!(f.update(t_dpi_bump, 0, (640, 500), 1.5, 1, false) >= 61_000);
+        assert!(f.update(t_dpi_bump, 0, (640, 500), 1.5, 1, 1, false, false, false) >= 61_000);
         let t_dpi_move = t_dpi_bump + Duration::from_secs(1);
-        assert_eq!(f.update(t_dpi_move, 0, (690, 500), 1.5, 1, false), 0);
+        assert_eq!(f.update(t_dpi_move, 0, (690, 500), 1.5, 1, 1, false, false, false), 0);
+    }
+
+    #[test]
+    fn idle_filter_preserves_rest_on_companion_clicks_and_hub_navigation() {
+        let t0 = Instant::now();
+        let mut f = IdleFilter::new(t0, 0, 0);
+        assert_eq!(f.update(t0, 100, (1700, 950), 1.0, 0, 0, false, false, false), 100);
+
+        // User rests for 2 minutes
+        let t1 = t0 + Duration::from_secs(120);
+        assert!(f.update(t1, 120_000, (1700, 950), 1.0, 0, 0, false, false, false) >= 120_000);
+
+        // Right-click press + release on companion drops raw_idle_ms twice and bumps primary_mouse_seq
+        let t_rdown = t1 + Duration::from_millis(100);
+        let eff_rdown = f.update(t_rdown, 0, (1700, 950), 1.0, 0, 1, false, true, false);
+        assert!(eff_rdown >= 120_100, "RMB down on companion must NOT reset rest: {eff_rdown}");
+
+        let t_rup = t_rdown + Duration::from_millis(150);
+        let eff_rup = f.update(t_rup, 0, (1700, 950), 1.0, 0, 2, false, true, true);
+        assert!(eff_rup >= 120_250, "RMB up on companion must NOT reset rest: {eff_rup}");
+
+        // Move up 180px inside open Hub and click a tab
+        let t_tab = t_rup + Duration::from_millis(400);
+        let eff_tab = f.update(t_tab, 0, (1700, 770), 1.0, 0, 3, false, true, true);
+        assert!(eff_tab >= 120_650, "Hub tab move & click must NOT reset rest: {eff_tab}");
+
+        // Move back down to companion body while Hub is open, then close Hub via RMB
+        let t_back = t_tab + Duration::from_millis(200);
+        let eff_back = f.update(t_back, 0, (1700, 950), 1.0, 0, 3, false, true, true);
+        assert!(eff_back >= 120_850, "Moving back to pet while Hub open must NOT reset rest: {eff_back}");
+
+        // Left-click press + release on companion body (with Hub closed)
+        let t_ldown = t_back + Duration::from_millis(300);
+        let eff_ldown = f.update(t_ldown, 0, (1700, 950), 1.0, 0, 4, false, true, false);
+        assert!(eff_ldown >= 121_150, "LMB down on companion must NOT reset rest: {eff_ldown}");
+        let t_lup = t_ldown + Duration::from_millis(140);
+        let eff_lup = f.update(t_lup, 0, (1700, 950), 1.0, 0, 5, false, true, false);
+        assert!(eff_lup >= 121_290, "LMB up on companion must NOT reset rest: {eff_lup}");
+
+        // Pressing a keyboard key while cursor is on companion MUST still wake up immediately
+        let t_key = t_lup + Duration::from_millis(200);
+        assert_eq!(f.update(t_key, 0, (1700, 950), 1.0, 1, 5, false, true, true), 0);
+
+        // Rest again, then clicking outside companion MUST wake up immediately
+        let t_rest2 = t_key + Duration::from_secs(90);
+        assert!(f.update(t_rest2, 90_000, (1700, 950), 1.0, 1, 5, false, false, false) >= 90_000);
+        let t_outside = t_rest2 + Duration::from_millis(500);
+        assert_eq!(f.update(t_outside, 0, (1700, 950), 1.0, 1, 6, false, false, false), 0);
+    }
+
+    #[test]
+    fn session_timer_state_tracks_work_and_rest_and_formats_clock() {
+        assert_eq!(format_clock_hms(0), "00:00");
+        assert_eq!(format_clock_hms(65), "01:05");
+        assert_eq!(format_clock_hms(3661), "1:01:01");
+
+        let (bus, _rx) = EventBus::new();
+        let mut settings = AppSettings::default();
+        settings.away_grace_sec = 15;
+        let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+        let now = Instant::now();
+
+        // Active work stretch
+        comp.active_work_sec = 1455;
+        comp.idle_sec = 12;
+        assert_eq!(comp.session_timer_state(now), SessionTimerState::Working(1455));
+
+        // Automatic idle >= 60s switches to Resting
+        comp.idle_sec = 95;
+        assert_eq!(comp.session_timer_state(now), SessionTimerState::Resting(95));
+
+        // Manual away break during grace still shows work stretch (until grace ends)
+        comp.idle_sec = 5;
+        comp.away_started_at = Some(now - Duration::from_secs(10));
+        assert_eq!(comp.session_timer_state(now), SessionTimerState::Working(1455));
+
+        // Manual away break after grace shows post-grace rest seconds
+        comp.away_started_at = Some(now - Duration::from_secs(15 + 42));
+        assert_eq!(comp.session_timer_state(now), SessionTimerState::Resting(42));
+    }
+
+    #[test]
+    fn companion_clicks_keep_rest_timer_and_away_break_running() {
+        let (bus, _rx) = EventBus::new();
+        let mut settings = AppSettings::default();
+        settings.away_grace_sec = 10;
+        let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+        let wa = MonitorWorkArea {
+            work: MonitorRect { x: 0, y: 0, w: 1920, h: 1040 },
+            monitor: MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+        };
+        comp.win_x = 1500;
+        comp.win_y = 600;
+        comp.hit_zones.push(HitZone {
+            rect: UiRect { x: 100.0, y: 200.0, w: 120.0, h: 120.0 },
+            action: HitAction::PetBody,
+        });
+        let pet_cursor = (1660, 860);
+
+        // Arm idle filter at 90s rest
+        comp.last_sec_tick = Instant::now() - Duration::from_secs(2);
+        comp.tick(wa, pet_cursor, 90_000);
+        assert!(comp.idle_sec >= 90, "expected >= 90s rest, got {}", comp.idle_sec);
+
+        // Simulate stationary left-click press (dragging = true, drag_moved = false)
+        comp.note_companion_click_down(Instant::now());
+        comp.dragging = true;
+        comp.drag_moved = false;
+        comp.last_sec_tick = Instant::now() - Duration::from_secs(2);
+        comp.tick(wa, pet_cursor, 0);
+        assert!(comp.idle_sec >= 90, "LMB press on pet must not reset rest: {}", comp.idle_sec);
+
+        // Release LMB without drag
+        comp.dragging = false;
+        comp.note_companion_click_up(Instant::now());
+        comp.last_sec_tick = Instant::now() - Duration::from_secs(2);
+        comp.tick(wa, pet_cursor, 0);
+        assert!(comp.idle_sec >= 90, "LMB release on pet must not reset rest: {}", comp.idle_sec);
+
+        // Simulate right-click toggling Hub open while resting
+        comp.note_companion_click_down(Instant::now());
+        comp.note_companion_right_click_up(Instant::now());
+        comp.hub_open = true;
+        comp.needs_redraw = false;
+        comp.last_sec_tick = Instant::now() - Duration::from_secs(2);
+        comp.tick(wa, pet_cursor, 0);
+        assert!(comp.idle_sec >= 90, "RMB opening Hub must not reset rest: {}", comp.idle_sec);
+        assert!(comp.needs_redraw, "open Hub must redraw on 1-second tick for live timer");
+
+        // Actual drag (drag_moved = true) DOES mark active and reset rest
+        comp.dragging = true;
+        comp.drag_moved = true;
+        comp.last_sec_tick = Instant::now() - Duration::from_secs(2);
+        comp.tick(wa, pet_cursor, 0);
+        assert_eq!(comp.idle_sec, 0, "actual pet drag must reset rest timer");
     }
 
     #[test]
@@ -6815,6 +7224,28 @@ mod tests {
         comp.last_short_break_grumble = Instant::now() - Duration::from_secs(120);
         comp.on_one_second_tick(100);
         assert_eq!(comp.mood, CompanionMood::Angry, "Short idle return during reminder must grumble");
+
+        // 10. Visual dumps of Pixel Hub header with live work & rest timers
+        comp.win_x = 800;
+        comp.win_y = 400;
+        comp.bubbles.clear();
+        comp.break_reminded = false;
+        comp.break_escalated = false;
+        comp.away_started_at = None;
+        comp.hub_open = true;
+        comp.hub_tab = HubTab::Typing;
+        comp.achievements.stats.total_active_sec = 50 * 3600;
+        comp.achievements.unlocked.push("veteran".to_string());
+        comp.active_work_sec = 24 * 60 + 15;
+        comp.idle_sec = 0;
+        comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
+        save_pbgra_png(&dump_dir.join("verify_hub_work.png"), &surf);
+
+        comp.idle_sec = 2 * 60 + 35;
+        comp.render_main(&d2d, &mut surf);
+        let _ = surf.end_draw_to_dib();
+        save_pbgra_png(&dump_dir.join("verify_hub_rest.png"), &surf);
     }
 
     fn write_rgba_png(path: &std::path::Path, w: u32, h: u32, rgba: &[u8]) {
