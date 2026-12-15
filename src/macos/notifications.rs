@@ -6,6 +6,8 @@ pub struct WinNotification {
     pub primary_id: String,
     pub title: String,
     pub body: String,
+    pub launch_args: String,
+    pub activation_type: String,
 }
 
 use crate::{
@@ -43,6 +45,8 @@ pub fn spawn_notification_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings
                     primary_id: String::new(),
                     title: lines[1].clone(),
                     body: lines[2..].join("\n"),
+                    launch_args: String::new(),
+                    activation_type: String::new(),
                 }));
             }
             previous = current;

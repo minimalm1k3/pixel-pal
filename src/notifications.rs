@@ -15,6 +15,8 @@ pub struct WinNotification {
     pub primary_id: String,
     pub title: String,
     pub body: String,
+    pub launch_args: String,
+    pub activation_type: String,
 }
 
 fn wpn_db_path() -> Option<PathBuf> {
@@ -143,17 +145,40 @@ fn clean_app_name(raw: &str) -> String {
     }
 }
 
-fn parse_toast_xml(payload: &[u8]) -> (String, String) {
+struct ParsedToast {
+    title: String,
+    body: String,
+    launch_args: String,
+    activation_type: String,
+}
+
+fn parse_toast_xml(payload: &[u8]) -> ParsedToast {
     let xml_str = String::from_utf8_lossy(payload);
     let mut reader = Reader::from_str(&xml_str);
     reader.config_mut().trim_text(true);
 
     let mut texts: Vec<String> = Vec::new();
+    let mut launch_args = String::new();
+    let mut activation_type = String::new();
     let mut in_text = false;
     let mut buf = Vec::new();
 
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) if e.name().as_ref() == b"toast" => {
+                for attr in e.attributes().flatten() {
+                    let key = attr.key.as_ref();
+                    if key.eq_ignore_ascii_case(b"launch") {
+                        if let Ok(v) = attr.unescape_value() {
+                            launch_args = v.into_owned();
+                        }
+                    } else if key.eq_ignore_ascii_case(b"activationType") {
+                        if let Ok(v) = attr.unescape_value() {
+                            activation_type = v.into_owned();
+                        }
+                    }
+                }
+            }
             Ok(Event::Start(ref e)) if e.name().as_ref() == b"text" => {
                 in_text = true;
             }
@@ -181,7 +206,12 @@ fn parse_toast_xml(payload: &[u8]) -> (String, String) {
     } else {
         String::new()
     };
-    (title, body)
+    ParsedToast {
+        title,
+        body,
+        launch_args,
+        activation_type,
+    }
 }
 
 fn get_max_id(db_path: &PathBuf) -> i64 {
@@ -224,7 +254,12 @@ fn fetch_new_notifications(db_path: &PathBuf, last_id: i64) -> Vec<(WinNotificat
         let Some(payload) = payload_opt else {
             continue;
         };
-        let (mut title, body) = parse_toast_xml(&payload);
+        let ParsedToast {
+            mut title,
+            body,
+            launch_args,
+            activation_type,
+        } = parse_toast_xml(&payload);
         if title.is_empty() && body.is_empty() {
             continue;
         }
@@ -248,6 +283,8 @@ fn fetch_new_notifications(db_path: &PathBuf, last_id: i64) -> Vec<(WinNotificat
                 primary_id: primary_id.clone(),
                 title,
                 body,
+                launch_args,
+                activation_type,
             },
             primary_id,
         ));
@@ -288,4 +325,28 @@ pub fn spawn_notification_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_toast_xml_extracts_launch_and_activation_type() {
+        let chrome_xml = br#"<toast launch="0|0|Default|Chrome|0|https://www.avito.ru/|p#https://www.avito.ru/#015287&amp;x=1" scenario="reminder"><visual><binding template="ToastGeneric"><text>New message</text><text>Hello there</text></binding></visual></toast>"#;
+        let parsed = parse_toast_xml(chrome_xml);
+        assert_eq!(parsed.title, "New message");
+        assert_eq!(parsed.body, "Hello there");
+        assert_eq!(
+            parsed.launch_args,
+            "0|0|Default|Chrome|0|https://www.avito.ru/|p#https://www.avito.ru/#015287&x=1"
+        );
+        assert_eq!(parsed.activation_type, "");
+
+        let proto_xml = br#"<toast launch="nvidiaapp://route/#nvapp/rewards" activationType="protocol"><visual><binding template="ToastGeneric"><text>Reward</text></binding></visual></toast>"#;
+        let proto = parse_toast_xml(proto_xml);
+        assert_eq!(proto.title, "Reward");
+        assert_eq!(proto.launch_args, "nvidiaapp://route/#nvapp/rewards");
+        assert_eq!(proto.activation_type, "protocol");
+    }
 }

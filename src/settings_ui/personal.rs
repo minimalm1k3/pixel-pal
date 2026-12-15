@@ -124,62 +124,77 @@ impl SettingsWindow {
  for (i,s) in [tr(l,"Выкл.","Off"),tr(l,"Редко · 1","Rare · 1"),tr(l,"Обычно · 2","Normal · 2"),tr(l,"Часто · 3","Often · 3")].iter().enumerate(){if chip(ui,p,s,o.frequency==i as u8).clicked(){o.frequency=i as u8;changed=true}}
  });
  });
-        let facts = STORE.with_borrow(|m| m.facts(o, l, crate::memory::active_date(Local::now())));
-        if !summary.is_empty() {
-            tg_card(
-                ui,
-                p,
-                tr(l, "Наблюдения и даты", "Observations and milestones"),
-                tr(
-                    l,
-                    "Под каждым фактом указано его основание. × удаляет наблюдение.",
-                    "Each fact includes its evidence. × forgets it.",
-                ),
-                |_| {},
-                |ui| {
-                    if facts.is_empty() {
-                        ui.label(tr(
-                            l,
-                            "Пока присматриваюсь к твоим привычкам.",
-                            "Still learning your routines.",
-                        ));
+        let today = crate::memory::active_date(Local::now());
+        let (facts, status) = STORE.with_borrow(|m| {
+            let facts = m.facts(o, l, today);
+            let status = m.status(o, l, today, &facts);
+            (facts, status)
+        });
+        tg_card(
+            ui,
+            p,
+            tr(l, "Наблюдения и даты", "Observations and milestones"),
+            tr(
+                l,
+                "Под каждым фактом указано его основание. × удаляет наблюдение.",
+                "Each fact includes its evidence. × forgets it.",
+            ),
+            |_| {},
+            |ui| {
+                ui.weak(&status.collected_line);
+                if !status.pending_hints.is_empty() {
+                    ui.add_space(4.);
+                    ui.weak(format!(
+                        "{}: {}",
+                        tr(l, "Ещё накапливаю", "Still gathering"),
+                        status.pending_hints.join(" · ")
+                    ));
+                }
+                if facts.is_empty() {
+                    ui.add_space(6.);
+                    ui.label(tr(
+                        l,
+                        "Пока присматриваюсь к твоим привычкам — факты появятся автоматически.",
+                        "Still learning your routines — observations will appear automatically.",
+                    ));
+                }
+                let mut last = "";
+                for fact in facts {
+                    let group = match fact.key.split(':').next().unwrap_or_default() {
+                        "app" => tr(l, "Любимые приложения", "Favorite apps"),
+                        "track" | "artist" => tr(l, "Музыка", "Music"),
+                        "event" => tr(l, "Наши даты", "Milestones"),
+                        "work" | "session" | "cpm" => tr(l, "Рекорды", "Records"),
+                        _ => tr(l, "Распорядок и привычки", "Routine and habits"),
+                    };
+                    if last != group {
+                        ui.add_space(12.);
+                        ui.colored_label(p.accent, group);
+                        ui.add_space(6.);
+                        last = group;
                     }
-                    let mut last = "";
-                    for fact in facts {
-                        let group = match fact.key.split(':').next().unwrap_or_default() {
-                            "app" => tr(l, "Любимые приложения", "Favorite apps"),
-                            "track" | "artist" => tr(l, "Музыка", "Music"),
-                            "event" => tr(l, "Наши даты", "Milestones"),
-                            "work" | "session" | "cpm" => tr(l, "Рекорды", "Records"),
-                            _ => tr(l, "Распорядок и привычки", "Routine and habits"),
-                        };
-                        if last != group {
-                            ui.add_space(12.);
-                            ui.colored_label(p.accent, group);
-                            ui.add_space(6.);
-                            last = group;
-                        }
-                        ui.push_id(&fact.key, |ui| {
-                            ui.add_space(6.);
-                            ui.horizontal(|ui| {
-                                if chip(ui, p, "×", false)
-                                    .on_hover_text(tr(l, "Забыть", "Forget"))
-                                    .clicked()
-                                {
-                                    STORE.with_borrow_mut(|m| m.forget(&fact.key))
-                                }
-                                ui.vertical(|ui| {
-                                    ui.strong(fact.label);
-                                    ui.add_space(3.);
-                                    ui.weak(fact.why);
-                                });
+                    ui.push_id(&fact.key, |ui| {
+                        ui.add_space(6.);
+                        ui.horizontal(|ui| {
+                            if chip(ui, p, "×", false)
+                                .on_hover_text(tr(l, "Забыть", "Forget"))
+                                .clicked()
+                            {
+                                STORE.with_borrow_mut(|m| m.forget(&fact.key))
+                            }
+                            ui.vertical(|ui| {
+                                ui.strong(fact.label);
+                                ui.add_space(3.);
+                                ui.weak(fact.why);
                             });
-                            ui.add_space(6.);
-                            ui.separator();
                         });
-                    }
-                },
-            );
+                        ui.add_space(6.);
+                        ui.separator();
+                    });
+                }
+            },
+        );
+        if !summary.is_empty() {
             if self.personal.confirm {
                 ui.label(tr(
                     l,

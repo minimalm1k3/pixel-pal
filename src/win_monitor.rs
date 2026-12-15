@@ -1,23 +1,30 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, BOOL, ERROR_NO_MORE_ITEMS, HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
     MONITORINFO, MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::Com::{
+    CLSIDFromString, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
+    CLSCTX_INPROC_SERVER, CLSCTX_LOCAL_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_READ,
     KEY_WRITE, REG_DWORD, REG_SZ,
 };
+use windows::Win32::UI::Notifications::INotificationActivationCallback;
+use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::Shell::{
-    SHFileOperationW, SHQueryUserNotificationState, ShellExecuteW, FOF_ALLOWUNDO,
-    FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, QUNS_PRESENTATION_MODE,
-    QUNS_RUNNING_D3D_FULL_SCREEN, SHFILEOPSTRUCTW,
+    ApplicationActivationManager, IApplicationActivationManager, IShellItem2,
+    SHCreateItemFromParsingName, SHFileOperationW, SHQueryUserNotificationState, ShellExecuteW,
+    AO_NONE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE,
+    QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHFILEOPSTRUCTW,
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
@@ -641,6 +648,314 @@ fn can_activate_via_apps_folder(primary_id: &str) -> bool {
     true
 }
 
+const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 5,
+};
+const PKEY_APPUSERMODEL_TOAST_ACTIVATOR_CLSID: PROPERTYKEY = PROPERTYKEY {
+    fmtid: GUID::from_u128(0x9F4C2855_9F79_4B39_A8D0_E1D42DE1D5F3),
+    pid: 26,
+};
+
+static TOAST_ACTIVATOR_CACHE: LazyLock<Mutex<HashMap<String, GUID>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
+    let sub_w = to_wide(subkey);
+    let val_w = to_wide(value_name);
+    let mut hkey = HKEY::default();
+    unsafe {
+        if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
+            return None;
+        }
+        let mut cb: u32 = 0;
+        let query_len = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            None,
+            None,
+            Some(&mut cb),
+        );
+        if query_len.is_err() || cb < 2 || cb > 4096 {
+            let _ = RegCloseKey(hkey);
+            return None;
+        }
+        let mut buf = vec![0u16; (cb as usize + 1) / 2];
+        let ok = RegQueryValueExW(
+            hkey,
+            PCWSTR(val_w.as_ptr()),
+            None,
+            None,
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut cb),
+        )
+        .is_ok();
+        let _ = RegCloseKey(hkey);
+        if !ok {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+}
+
+fn parse_guid_string(raw: &str) -> Option<GUID> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let braced = if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        trimmed.to_string()
+    } else {
+        format!("{{{trimmed}}}")
+    };
+    let wide = to_wide(&braced);
+    unsafe { CLSIDFromString(PCWSTR(wide.as_ptr())).ok() }
+}
+
+fn collect_shortcut_activators(dir: &Path, depth: u8, out: &mut HashMap<String, GUID>) {
+    if depth > 4 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_shortcut_activators(&path, depth + 1, out);
+            continue;
+        }
+        if !path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.eq_ignore_ascii_case("lnk"))
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Some(path_str) = path.to_str() else {
+            continue;
+        };
+        let wide = to_wide(path_str);
+        unsafe {
+            let Ok(item) =
+                SHCreateItemFromParsingName::<_, _, IShellItem2>(PCWSTR(wide.as_ptr()), None)
+            else {
+                continue;
+            };
+            let Ok(clsid) = item.GetCLSID(&PKEY_APPUSERMODEL_TOAST_ACTIVATOR_CLSID) else {
+                continue;
+            };
+            let Ok(aumid_pwstr) = item.GetString(&PKEY_APPUSERMODEL_ID) else {
+                continue;
+            };
+            let aumid = aumid_pwstr.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(aumid_pwstr.0 as *const _));
+            let trimmed = aumid.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed.to_lowercase(), clsid);
+            }
+        }
+    }
+}
+
+fn resolve_toast_activator_clsid(primary_id: &str) -> Option<GUID> {
+    let trimmed = primary_id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let key_lower = trimmed.to_lowercase();
+    if let Ok(cache) = TOAST_ACTIVATOR_CACHE.lock() {
+        if let Some(&clsid) = cache.get(&key_lower) {
+            return Some(clsid);
+        }
+    }
+
+    // 1. Registry-registered CustomActivator (HKCU then HKLM)
+    let reg_subkey = format!("SOFTWARE\\Classes\\AppUserModelId\\{trimmed}");
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        if let Some(raw) = read_reg_string(root, &reg_subkey, "CustomActivator") {
+            if let Some(clsid) = parse_guid_string(&raw) {
+                if let Ok(mut cache) = TOAST_ACTIVATOR_CACHE.lock() {
+                    cache.insert(key_lower, clsid);
+                }
+                return Some(clsid);
+            }
+        }
+    }
+
+    // 2. Start Menu & pinned taskbar shortcuts (Chrome, Edge, Telegram, Electron apps, etc.)
+    let mut found = HashMap::new();
+    if let Some(pd) = std::env::var_os("ProgramData") {
+        let p = PathBuf::from(pd)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        collect_shortcut_activators(&p, 0, &mut found);
+    }
+    if let Some(ad) = std::env::var_os("APPDATA") {
+        let p = PathBuf::from(&ad)
+            .join("Microsoft")
+            .join("Windows")
+            .join("Start Menu")
+            .join("Programs");
+        collect_shortcut_activators(&p, 0, &mut found);
+        let pinned = PathBuf::from(ad)
+            .join("Microsoft")
+            .join("Internet Explorer")
+            .join("Quick Launch")
+            .join("User Pinned")
+            .join("TaskBar");
+        collect_shortcut_activators(&pinned, 0, &mut found);
+    }
+
+    let result = found.get(&key_lower).copied();
+    if !found.is_empty() {
+        if let Ok(mut cache) = TOAST_ACTIVATOR_CACHE.lock() {
+            cache.extend(found);
+        }
+    }
+    result
+}
+
+fn try_activate_toast_com(primary_id: &str, launch_args: &str) -> bool {
+    let Some(clsid) = resolve_toast_activator_clsid(primary_id) else {
+        return false;
+    };
+    let aumid_w = to_wide(primary_id);
+    let args_w = to_wide(launch_args);
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let Ok(callback) = CoCreateInstance::<_, INotificationActivationCallback>(
+            &clsid,
+            None,
+            CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+        ) else {
+            return false;
+        };
+        callback
+            .Activate(PCWSTR(aumid_w.as_ptr()), PCWSTR(args_w.as_ptr()), &[])
+            .is_ok()
+    }
+}
+
+fn try_activate_uwp_with_args(primary_id: &str, launch_args: &str) -> bool {
+    if !primary_id.contains('!') {
+        return false;
+    }
+    let aumid_w = to_wide(primary_id);
+    let args_w = to_wide(launch_args);
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let Ok(mgr) = CoCreateInstance::<_, IApplicationActivationManager>(
+            &ApplicationActivationManager,
+            None,
+            CLSCTX_LOCAL_SERVER | CLSCTX_INPROC_SERVER,
+        ) else {
+            return false;
+        };
+        mgr.ActivateApplication(PCWSTR(aumid_w.as_ptr()), PCWSTR(args_w.as_ptr()), AO_NONE)
+            .is_ok()
+    }
+}
+
+fn extract_launch_url(launch_args: &str) -> Option<String> {
+    let trimmed = launch_args.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    // Direct URL
+    if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+        return Some(trimmed.to_string());
+    }
+    // Pipe-delimited payload (Chrome/Edge/Chromium: 0|0|Default|Chrome|0|https://example.com/|p#...)
+    for part in trimmed.split('|') {
+        let p = part.trim();
+        if p.starts_with("https://") || p.starts_with("http://") {
+            return Some(p.to_string());
+        }
+    }
+    // Generic fallback: whitespace/quote delimited URL token
+    for tok in trimmed.split_whitespace() {
+        let t = tok.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | ','));
+        if t.starts_with("https://") || t.starts_with("http://") {
+            return Some(t.to_string());
+        }
+    }
+    None
+}
+
+fn shell_open_target(target: &str) -> bool {
+    let verb = to_wide("open");
+    let target_w = to_wide(target);
+    let res = unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        ShellExecuteW(
+            HWND::default(),
+            PCWSTR(verb.as_ptr()),
+            PCWSTR(target_w.as_ptr()),
+            PCWSTR::null(),
+            PCWSTR::null(),
+            SW_SHOW,
+        )
+    };
+    (res.0 as isize) > 32
+}
+
+/// Activate a Windows toast notification like clicking it in the native Action Center.
+/// Runs COM activation on a short background worker so the UI thread never blocks on
+/// out-of-process activators (e.g. Chrome's `notification_helper.exe`).
+pub fn activate_notification(
+    primary_id: &str,
+    app_name: &str,
+    launch_args: &str,
+    activation_type: &str,
+) -> Result<bool, String> {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+
+    // Protocol activation (e.g. nvidiaapp://..., custom URI schemes)
+    if activation_type.eq_ignore_ascii_case("protocol") && !launch_args.trim().is_empty() {
+        if shell_open_target(launch_args.trim()) {
+            return Ok(true);
+        }
+    }
+
+    let primary_owned = primary_id.trim().to_string();
+    let app_owned = app_name.to_string();
+    let launch_owned = launch_args.to_string();
+
+    if !launch_owned.is_empty() && !primary_owned.is_empty() {
+        std::thread::spawn(move || {
+            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+
+            let activated = try_activate_toast_com(&primary_owned, &launch_owned)
+                || try_activate_uwp_with_args(&primary_owned, &launch_owned)
+                || extract_launch_url(&launch_owned)
+                    .map(|url| shell_open_target(&url))
+                    .unwrap_or(false);
+
+            if com_ok {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+
+            if !activated {
+                let _ = activate_notification_app(&primary_owned, &app_owned);
+            }
+        });
+        return Ok(true);
+    }
+
+    activate_notification_app(primary_id, app_name)
+}
+
 /// Bring the application that sent a Windows notification to the foreground.
 /// Tier 1: find an existing top-level window (including taskbar-minimized) and focus it directly.
 /// Tier 2: fall back to `shell:AppsFolder\<primary_id>` (restores tray-minimized or UWP/MSIX apps).
@@ -668,19 +983,7 @@ pub fn activate_notification_app(primary_id: &str, app_name: &str) -> Result<boo
     }
 
     if can_activate_via_apps_folder(primary_id) {
-        let verb = to_wide("open");
-        let target = to_wide(&format!("shell:AppsFolder\\{}", primary_id.trim()));
-        let res = unsafe {
-            ShellExecuteW(
-                HWND::default(),
-                PCWSTR(verb.as_ptr()),
-                PCWSTR(target.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOW,
-            )
-        };
-        if (res.0 as isize) > 32 {
+        if shell_open_target(&format!("shell:AppsFolder\\{}", primary_id.trim())) {
             return Ok(true);
         }
     }
@@ -987,5 +1290,19 @@ mod tests {
         if windows_current_build() >= 26100 {
             assert_eq!(uri, "ms-settings:devices-keyboard");
         }
+    }
+
+    #[test]
+    fn extract_launch_url_handles_chromium_and_plain_urls() {
+        let chrome_launch = "0|0|Default|Chrome|0|https://www.avito.ru/|p#https://www.avito.ru/#015287";
+        assert_eq!(
+            extract_launch_url(chrome_launch).as_deref(),
+            Some("https://www.avito.ru/")
+        );
+        assert_eq!(
+            extract_launch_url("https://www.youtube.com/watch?v=123").as_deref(),
+            Some("https://www.youtube.com/watch?v=123")
+        );
+        assert_eq!(extract_launch_url("type=click&tag=12345"), None);
     }
 }

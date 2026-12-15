@@ -310,6 +310,16 @@ pub struct NotifHistoryItem {
     pub title: String,
     pub body: String,
     pub time_str: String,
+    pub launch_args: String,
+    pub activation_type: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct NotifClickTarget {
+    pub primary_id: String,
+    pub app_name: String,
+    pub launch_args: String,
+    pub activation_type: String,
 }
 
 #[derive(Clone, Debug)]
@@ -350,7 +360,7 @@ pub struct BubbleState {
     pub accent_border: Option<ColorF>,
     pub actions: Vec<BubbleActionBtn>,
     pub copyable_text: Option<String>,
-    pub click_notif: Option<(String, String)>, // (primary_id, app_name)
+    pub click_notif: Option<NotifClickTarget>,
     pub click_open_settings_tab: Option<String>,
     pub click_open_hub_tab: Option<HubTab>,
     pub expires_at: Option<Instant>,
@@ -442,6 +452,7 @@ pub struct CompanionState {
     pub fly_init_speed: f32,
     pub fly_bounces: u32,
     pub fly_impact_until: Option<Instant>,
+    pub last_bounce_sfx_at: Option<Instant>,
     pub flying: bool,
     pub gravity_dropping: bool,
     pub drop_vy: f32,
@@ -627,6 +638,7 @@ impl CompanionState {
             fly_init_speed: 0.0,
             fly_bounces: 0,
             fly_impact_until: None,
+            last_bounce_sfx_at: None,
             flying: false,
             gravity_dropping: false,
             drop_vy: 0.0,
@@ -821,6 +833,26 @@ impl CompanionState {
         sound::play_sound(kind);
     }
 
+    fn play_bounce_sfx(&mut self, impact_speed: f32, now: Instant) {
+        if self.fly_bounces > 6 {
+            return;
+        }
+        if self
+            .last_bounce_sfx_at
+            .is_some_and(|t| now.duration_since(t) < Duration::from_millis(55))
+        {
+            return;
+        }
+        self.last_bounce_sfx_at = Some(now);
+        let d = self.dpi_scale.max(1.0);
+        let kind = if impact_speed >= 900.0 * d {
+            SoundKind::BounceHard
+        } else {
+            SoundKind::BounceSoft
+        };
+        self.play_sfx(kind);
+    }
+
     pub fn spawn_particle(&mut self, sym: &str, color: ColorF) {
         if self.particles.len() >= 12 {
             self.particles.remove(0);
@@ -974,11 +1006,11 @@ impl CompanionState {
         }
 
         // Update existing grouped Windows notification from the same app in place
-        if let Some((_, ref app)) = bubble.click_notif {
+        if let Some(ref target) = bubble.click_notif {
             if let Some(pos) = self.bubbles.iter().position(|b| {
                 b.click_notif
                     .as_ref()
-                    .map(|(_, a)| a.eq_ignore_ascii_case(app))
+                    .map(|t| t.app_name.eq_ignore_ascii_case(&target.app_name))
                     .unwrap_or(false)
             }) {
                 self.bubbles[pos] = bubble;
@@ -1026,6 +1058,11 @@ impl CompanionState {
         }
     }
 
+    /// True when the companion's bubble menu (Pixel Hub) or an attached quick popup is open.
+    pub fn is_menu_open(&self) -> bool {
+        self.hub_open || crate::settings_ui::popup_open()
+    }
+
     pub fn is_mini_player_visible(&self) -> bool {
         !self.hub_open
             && !self.has_visible_bubbles()
@@ -1051,7 +1088,7 @@ impl CompanionState {
     }
 
     fn trigger_startup_greeting(&mut self) {
-        if self.greeted || self.settings.dnd {
+        if self.greeted || self.settings.dnd || self.is_menu_open() {
             return;
         }
         self.greeted = true;
@@ -1265,7 +1302,7 @@ impl CompanionState {
                     self.beat_bounce = 5.0;
                     self.last_beat_time = now;
                 }
-                if ab.spike && !self.settings.dnd && self.bubbles.is_empty() {
+                if ab.spike && !self.settings.dnd && self.bubbles.is_empty() && !self.is_menu_open() {
                     self.set_mood(CompanionMood::Surprised, 2200);
                     self.show_bubble(BubbleState {
                         badge: i18n::tr(lang, "Ой!", "Whoa!").to_string(),
@@ -1300,7 +1337,7 @@ impl CompanionState {
             AppEvent::WatcherDone(wd) => {
                 let newly = achievements::record_watch_completed(&mut self.achievements, &local_date_key());
                 self.handle_achievement_unlocks(newly);
-                if !self.settings.dnd {
+                if !self.settings.dnd && !self.is_menu_open() {
                     self.set_mood(CompanionMood::Excited, 4500);
                     self.play_sfx(SoundKind::Notify);
                     let text = if wd.kind == "download" {
@@ -1370,6 +1407,8 @@ impl CompanionState {
                         "Hey! Want to grab coffee in 5 minutes?",
                     )
                     .to_string(),
+                    launch_args: String::new(),
+                    activation_type: String::new(),
                 };
                 self.on_win_notification(sample);
             }
@@ -1470,7 +1509,7 @@ impl CompanionState {
             }
             AppEvent::UpdateAvailable(info) => {
                 self.pending_update = Some(info.clone());
-                if !self.settings.dnd {
+                if !self.settings.dnd && !self.is_menu_open() {
                     self.set_mood(CompanionMood::Excited, 5000);
                     self.show_bubble(BubbleState {
                         badge: i18n::tr(lang, "Обновление", "Update").to_string(),
@@ -1531,7 +1570,7 @@ impl CompanionState {
         }
 
         // Call start / end reaction
-        if act.is_in_call && !prev_call && !self.settings.dnd {
+        if act.is_in_call && !prev_call && !self.settings.dnd && !self.is_menu_open() {
             self.set_mood(CompanionMood::Focus, 3500);
             self.show_bubble(BubbleState {
                 badge: i18n::tr(lang, "Созвон", "On Call").to_string(),
@@ -1549,7 +1588,7 @@ impl CompanionState {
             });
             self.last_activity_remark = now;
             return;
-        } else if !act.is_in_call && prev_call && !self.settings.dnd {
+        } else if !act.is_in_call && prev_call && !self.settings.dnd && !self.is_menu_open() {
             self.set_mood(CompanionMood::Happy, 3500);
             self.show_bubble(BubbleState {
                 badge: i18n::tr(lang, "Созвон", "On Call").to_string(),
@@ -1569,7 +1608,13 @@ impl CompanionState {
             return;
         }
 
-        if !kind_changed || self.settings.dnd || self.sleeping || !self.bubbles.is_empty() || act.is_in_call {
+        if !kind_changed
+            || self.settings.dnd
+            || self.sleeping
+            || self.is_menu_open()
+            || !self.bubbles.is_empty()
+            || act.is_in_call
+        {
             self.needs_redraw = true;
             return;
         }
@@ -1682,7 +1727,7 @@ impl CompanionState {
         let newly = achievements::record_typing(&mut self.achievements, ts.keys, cpm);
         self.handle_achievement_unlocks(newly);
         crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, Some(cpm)));
-        if is_record && !self.settings.dnd && self.bubbles.is_empty() {
+        if is_record && !self.settings.dnd && self.bubbles.is_empty() && !self.is_menu_open() {
             let lang = self.lang();
             self.set_mood(CompanionMood::Excited, 4500);
             self.play_sfx(SoundKind::Notify);
@@ -1727,6 +1772,8 @@ impl CompanionState {
             title: n.title.clone(),
             body: n.body.clone(),
             time_str: format!("{hh:02}:{mm:02}"),
+            launch_args: n.launch_args.clone(),
+            activation_type: n.activation_type.clone(),
         });
         while self.notif_history.len() > 40 {
             self.notif_history.pop_back();
@@ -1763,6 +1810,11 @@ impl CompanionState {
 
         self.set_mood(CompanionMood::Surprised, 2800);
         self.play_sfx(SoundKind::Notify);
+        if self.is_menu_open() {
+            self.needs_redraw = true;
+            self.hud_needs_redraw = true;
+            return;
+        }
         self.show_bubble(BubbleState {
             badge,
             title,
@@ -1771,7 +1823,12 @@ impl CompanionState {
             accent_border: Some(ColorF::rgb(56, 189, 248)),
             actions: Vec::new(),
             copyable_text: None,
-            click_notif: Some((n.primary_id, n.app_name)),
+            click_notif: Some(NotifClickTarget {
+                primary_id: n.primary_id,
+                app_name: n.app_name,
+                launch_args: n.launch_args,
+                activation_type: n.activation_type,
+            }),
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: Some(now + Duration::from_secs(self.settings.notification_duration_sec.clamp(2, 30) as u64)),
@@ -1780,7 +1837,7 @@ impl CompanionState {
     }
 
     fn on_clipboard_reaction(&mut self, cr: ClipboardReactionPayload) {
-        if self.settings.dnd || self.sleeping {
+        if self.settings.dnd || self.sleeping || self.is_menu_open() {
             return;
         }
         let now = Instant::now();
@@ -1963,7 +2020,7 @@ impl CompanionState {
     }
 
     fn on_system_event(&mut self, se: SystemEventPayload) {
-        if self.settings.dnd {
+        if self.settings.dnd || self.is_menu_open() {
             return;
         }
         let now = Instant::now();
@@ -2292,7 +2349,7 @@ impl CompanionState {
     }
 
     pub fn flush_pending_achievements(&mut self) {
-        if self.settings.dnd || self.pending_achievement_notices.is_empty() {
+        if self.settings.dnd || self.is_menu_open() || self.pending_achievement_notices.is_empty() {
             return;
         }
         let notices = std::mem::take(&mut self.pending_achievement_notices);
@@ -2929,28 +2986,26 @@ impl CompanionState {
                 if self.fly_x < min_x {
                     self.fly_x = min_x;
                     if self.fly_vx.abs() > 220.0 * d {
-                        self.fly_vx = self.fly_vx.abs() * 0.72;
+                        let impact_speed = self.fly_vx.abs();
+                        self.fly_vx = impact_speed * 0.72;
                         self.fly_bounces += 1;
                         self.shake_until = Some(now + Duration::from_millis(180));
                         self.fly_impact_until = Some(now + Duration::from_millis(260));
                         self.spawn_particle("💥", ColorF::rgb(251, 191, 36));
-                        if self.fly_bounces <= 3 {
-                            self.play_sfx(SoundKind::Click);
-                        }
+                        self.play_bounce_sfx(impact_speed, now);
                     } else {
                         self.fly_vx = 0.0;
                     }
                 } else if self.fly_x > max_x {
                     self.fly_x = max_x;
                     if self.fly_vx.abs() > 220.0 * d {
-                        self.fly_vx = -self.fly_vx.abs() * 0.72;
+                        let impact_speed = self.fly_vx.abs();
+                        self.fly_vx = -impact_speed * 0.72;
                         self.fly_bounces += 1;
                         self.shake_until = Some(now + Duration::from_millis(180));
                         self.fly_impact_until = Some(now + Duration::from_millis(260));
                         self.spawn_particle("💥", ColorF::rgb(251, 191, 36));
-                        if self.fly_bounces <= 3 {
-                            self.play_sfx(SoundKind::Click);
-                        }
+                        self.play_bounce_sfx(impact_speed, now);
                     } else {
                         self.fly_vx = 0.0;
                     }
@@ -2960,11 +3015,13 @@ impl CompanionState {
                 if self.fly_y < min_y {
                     self.fly_y = min_y;
                     if self.fly_vy < -180.0 * d {
-                        self.fly_vy = self.fly_vy.abs() * 0.62;
+                        let impact_speed = self.fly_vy.abs();
+                        self.fly_vy = impact_speed * 0.62;
                         self.fly_bounces += 1;
                         self.shake_until = Some(now + Duration::from_millis(160));
                         self.fly_impact_until = Some(now + Duration::from_millis(240));
                         self.spawn_particle("✦", ColorF::rgb(125, 211, 252));
+                        self.play_bounce_sfx(impact_speed, now);
                     } else {
                         self.fly_vy = 0.0;
                     }
@@ -2976,17 +3033,14 @@ impl CompanionState {
                     self.fly_y = floor_y;
                     on_floor = true;
                     if self.fly_vy.abs() > 240.0 * d {
-                        self.fly_vy = -self.fly_vy.abs() * 0.56;
+                        let impact_speed = self.fly_vy.abs();
+                        self.fly_vy = -impact_speed * 0.56;
                         self.fly_vx *= 0.82;
                         self.fly_bounces += 1;
                         self.shake_until = Some(now + Duration::from_millis(150));
                         self.fly_impact_until = Some(now + Duration::from_millis(220));
                         self.spawn_particle("✦", ColorF::rgb(56, 189, 248));
-                        if self.fly_bounces == 1
-                            && self.fly_init_speed > 500.0 * d
-                        {
-                            self.play_sfx(SoundKind::Click);
-                        }
+                        self.play_bounce_sfx(impact_speed, now);
                     } else {
                         self.fly_vy = 0.0;
                         self.fly_vx *= 0.04_f32.powf(phys_dt);
@@ -3242,7 +3296,7 @@ impl CompanionState {
                     crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, None));
                     let newly = achievements::record_break_taken(&mut self.achievements, &local_date_key());
                     self.handle_achievement_unlocks(newly);
-                    if !self.settings.dnd {
+                    if !self.settings.dnd && !self.is_menu_open() {
                         self.set_mood(CompanionMood::Happy, 4000);
                         self.play_sfx(SoundKind::Click);
                         self.show_bubble(BubbleState {
@@ -3264,10 +3318,10 @@ impl CompanionState {
                     // Returned before K minutes -> grumble & do NOT reset global work timer!
                     let was_reminded = self.break_reminded;
                     let was_escalated = self.break_escalated;
-                    if was_reminded && !self.settings.dnd {
+                    if was_reminded && !self.settings.dnd && !self.is_menu_open() {
                         self.show_break_bubble(was_escalated);
                     }
-                    if !self.settings.dnd {
+                    if !self.settings.dnd && !self.is_menu_open() {
                         self.set_mood(CompanionMood::Angry, 4000);
                         self.shake_until = Some(now + Duration::from_millis(260));
                         self.play_sfx(SoundKind::BreakSoft);
@@ -3305,7 +3359,7 @@ impl CompanionState {
                 crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, None));
                 let newly = achievements::record_break_taken(&mut self.achievements, &local_date_key());
                 self.handle_achievement_unlocks(newly);
-                if !self.settings.dnd {
+                if !self.settings.dnd && !self.is_menu_open() {
                     let lang = self.lang();
                     self.set_mood(CompanionMood::Happy, 4000);
                     self.show_bubble(BubbleState {
@@ -3331,6 +3385,7 @@ impl CompanionState {
                 && self.prev_idle_sec >= 20
                 && self.prev_idle_sec < idle_reset_sec
                 && !self.settings.dnd
+                && !self.is_menu_open()
                 && now.duration_since(self.last_short_break_grumble) >= Duration::from_secs(90)
             {
                 self.last_short_break_grumble = now;
@@ -3360,9 +3415,13 @@ impl CompanionState {
             if idle_sec < 60 && !self.settings.dnd {
                 self.active_work_sec += 1;
                 let snoozed = self.snooze_until.map(|t| now < t).unwrap_or(false);
-                if !self.break_reminded && !snoozed && self.active_work_sec >= break_interval_sec {
+                if !self.break_reminded
+                    && !snoozed
+                    && !self.is_menu_open()
+                    && self.active_work_sec >= break_interval_sec
+                {
                     self.show_break_bubble(false);
-                } else if self.break_reminded && !self.break_escalated {
+                } else if self.break_reminded && !self.break_escalated && !self.is_menu_open() {
                     if let Some(rem_at) = self.break_reminded_at {
                         if now.duration_since(rem_at) >= Duration::from_secs(escalate_sec) {
                             self.show_break_bubble(true);
@@ -3373,8 +3432,13 @@ impl CompanionState {
         }
         self.prev_idle_sec = idle_sec;
 
+        if !self.settings.dnd && !self.is_menu_open() && !self.pending_achievement_notices.is_empty() {
+            self.flush_pending_achievements();
+        }
+
         // Daily summary check
         if !self.settings.dnd
+            && !self.is_menu_open()
             && self.bubbles.is_empty()
             && self
                 .daily_stats
@@ -3424,6 +3488,7 @@ impl CompanionState {
         // Occasional witty thought (every ~18 min when idle)
         if !self.settings.dnd
             && !self.sleeping
+            && !self.is_menu_open()
             && self.bubbles.is_empty()
             && now.duration_since(self.last_easter_egg) >= Duration::from_secs(18 * 60)
         {
@@ -3827,8 +3892,13 @@ impl CompanionState {
             }
             HitAction::BubbleBodyClick(idx) => {
                 if let Some(b) = self.bubbles.get(idx).cloned() {
-                    if let Some((pid, app)) = b.click_notif {
-                        let _ = crate::win_monitor::activate_notification_app(&pid, &app);
+                    if let Some(target) = b.click_notif {
+                        let _ = crate::win_monitor::activate_notification(
+                            &target.primary_id,
+                            &target.app_name,
+                            &target.launch_args,
+                            &target.activation_type,
+                        );
                         self.clear_bubble_at(idx);
                     } else if let Some(tab) = b.click_open_settings_tab {
                         self.bus.send(AppEvent::OpenSettings(Some(tab)));
@@ -3989,7 +4059,12 @@ impl CompanionState {
             }
             HitAction::HubNotifClick(idx) => {
                 if let Some(item) = self.notif_history.get(idx) {
-                    let _ = crate::win_monitor::activate_notification_app(&item.primary_id, &item.app_name);
+                    let _ = crate::win_monitor::activate_notification(
+                        &item.primary_id,
+                        &item.app_name,
+                        &item.launch_args,
+                        &item.activation_type,
+                    );
                     self.hub_open = false;
                     self.needs_redraw = true;
                     self.hud_needs_redraw = true;
@@ -6873,7 +6948,7 @@ impl CompanionState {
         self.needs_redraw = true;
         if self.settings.finder.speech
             && self.bubbles.is_empty()
-            && !self.hub_open
+            && !self.is_menu_open()
             && !self.activity.is_in_call
             && self.last_find.is_none_or(|t| t.elapsed().as_secs() >= 900)
         {
@@ -6911,7 +6986,7 @@ impl CompanionState {
             self.hud_needs_redraw = true;
             self.needs_redraw = true
         }
-        if !quiet && !self.hub_open && !self.bubbles.iter().any(|b| b.alarm().is_some()) {
+        if !quiet && !self.is_menu_open() && !self.bubbles.iter().any(|b| b.alarm().is_some()) {
             if let Some(r) = due {
                 let mut b = BubbleState::personal(r.text.clone());
                 b.expires_at = None;
@@ -6933,7 +7008,7 @@ impl CompanionState {
         }
         let blocked = quiet
             || !active
-            || self.hub_open
+            || self.is_menu_open()
             || self.has_bubbles()
             || self.is_radial_active()
             || self.strike_until.is_some()
@@ -7148,6 +7223,8 @@ fn hub_stats_tab_does_not_panic_at_small_scale_top_edge_hidpi() {
                     title: format!("Title {i}"),
                     body: "Body".into(),
                     time_str: "12:00".into(),
+                    launch_args: String::new(),
+                    activation_type: String::new(),
                 });
             }
             for i in 0..16 {
@@ -7242,4 +7319,64 @@ fn hub_stats_tab_does_not_panic_at_small_scale_top_edge_hidpi() {
     let bw_small = measure_bubble_w(0.5);
     let bw_normal = measure_bubble_w(1.0);
     assert_eq!(bw_small, bw_normal, "bubble width must not shrink when pet scale is 0.5");
+}
+
+#[test]
+fn hub_open_suppresses_spontaneous_speech_and_stays_open() {
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+    let wa = MonitorWorkArea {
+        monitor: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+        work: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1032 },
+    };
+    comp.hub_open = true;
+    comp.last_easter_egg = Instant::now() - Duration::from_secs(3600);
+    comp.last_activity_remark = Instant::now() - Duration::from_secs(600);
+
+    comp.handle_event(
+        AppEvent::AudioBeat(crate::audio_beat::AudioBeatPayload {
+            bands: [0.0; 5],
+            level: 0.9,
+            bass: 0.0,
+            beat: false,
+            spike: true,
+        }),
+        wa,
+    );
+    comp.handle_event(
+        AppEvent::ClipboardReaction(crate::watcher::ClipboardReactionPayload {
+            kind: "color".into(),
+            display: "#50a8eb".into(),
+            raw: "#50a8eb".into(),
+            hex_color: Some("#50a8eb".into()),
+            detail: None,
+        }),
+        wa,
+    );
+    comp.handle_event(
+        AppEvent::SystemEvent(crate::watcher::SystemEventPayload {
+            kind: "battery_plugged".into(),
+            detail: String::new(),
+        }),
+        wa,
+    );
+    comp.handle_event(
+        AppEvent::WinNotification(WinNotification {
+            id: 1,
+            app_name: "Chrome".into(),
+            primary_id: "Chrome".into(),
+            title: "Site".into(),
+            body: "Hello".into(),
+            launch_args: "0|0|Default|Chrome|0|https://example.com/|id".into(),
+            activation_type: String::new(),
+        }),
+        wa,
+    );
+    comp.on_one_second_tick(0);
+
+    assert!(comp.hub_open, "Hub menu must remain open on spontaneous events");
+    assert!(comp.bubbles.is_empty(), "No speech bubbles should open while Hub is open");
+    assert_eq!(comp.notif_history.len(), 1, "Notifications must still be logged into Hub history");
 }

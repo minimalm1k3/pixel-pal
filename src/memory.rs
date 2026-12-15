@@ -94,7 +94,42 @@ fn clock(t: u32) -> String {
 fn median(mut a: Vec<u32>) -> Option<u32> {
     a.sort_unstable();
     let n = a.len();
-    (n >= 5).then(|| (a[n / 2] + a[(n - 1) / 2]) / 2)
+    (n >= 3).then(|| (a[n / 2] + a[(n - 1) / 2]) / 2)
+}
+
+fn is_noise_app(name: &str) -> bool {
+    let low = name.trim().to_ascii_lowercase();
+    let stem = low.trim_end_matches(".exe");
+    stem.is_empty()
+        || stem == "pixel-pal"
+        || stem == "pixel_pal"
+        || stem.starts_with("pixel_pal-")
+        || matches!(
+            stem,
+            "shellexperiencehost"
+                | "searchhost"
+                | "applicationframehost"
+                | "pickerhost"
+                | "shellhost"
+                | "startmenuexperiencehost"
+                | "lockapp"
+                | "textinputhost"
+                | "screenclippinghost"
+                | "dwm"
+                | "csrss"
+        )
+}
+
+fn is_video_filename(title: &str) -> bool {
+    let low = title.trim().to_ascii_lowercase();
+    [".mp4", ".mkv", ".avi", ".mov", ".webm", ".wmv", ".flv"]
+        .iter()
+        .any(|ext| low.ends_with(ext))
+}
+
+pub struct LearningStatus {
+    pub collected_line: String,
+    pub pending_hints: Vec<String>,
 }
 pub fn active_date(t: DateTime<Local>) -> NaiveDate {
     t.date_naive() - Duration::days((t.hour() < 4) as i64)
@@ -228,7 +263,12 @@ impl Memory {
                     self.milestone(format!("hours:{h}"), date, 1, h, now)
                 }
             }
-            if o.apps && !excluded && !a.app_name.is_empty() && (a.app_name != self.live.app || fresh) {
+            if o.apps
+                && !excluded
+                && !a.app_name.is_empty()
+                && !is_noise_app(&a.app_name)
+                && (a.app_name != self.live.app || fresh)
+            {
                 let mut past = self
                     .days
                     .iter()
@@ -248,7 +288,7 @@ impl Memory {
                 self.live.app = a.app_name.clone();
             }
             let day = self.days.entry(date).or_default();
-            if o.apps && !excluded && !a.app_name.is_empty() {
+            if o.apps && !excluded && !a.app_name.is_empty() && !is_noise_app(&a.app_name) {
                 *day.apps.entry(a.app_name.clone()).or_default() += 1;
             }
             if o.routine {
@@ -297,6 +337,7 @@ impl Memory {
             && a.is_music
             && !a.is_watching
             && !a.media_title.trim().is_empty()
+            && !is_video_filename(&a.media_title)
         {
             let song = if a.media_artist.is_empty() {
                 a.media_title.clone()
@@ -391,10 +432,14 @@ impl Memory {
             }
             let mut rows: Vec<_> = grouped.into_iter().collect();
             rows.sort_by_key(|r| std::cmp::Reverse(r.1 .0));
+            let mut shown = 0usize;
             for (v, (n, days)) in rows {
+                if shown >= 8 {
+                    break;
+                }
                 let why = if prefix == "app" {
-                    if days < 5
-                        || n < 10800
+                    if is_noise_app(&v)
+                        || (n < 3600 && (days < 2 || n < 1800))
                         || o.excluded
                             .split(',')
                             .any(|s| s.trim().trim_end_matches(".exe").eq_ignore_ascii_case(&v))
@@ -408,11 +453,12 @@ impl Memory {
                         tr(l, "дн. за 30 дней", "days in 30")
                     )
                 } else {
-                    if n < 5 {
+                    if n < 3 {
                         continue;
                     }
                     format!("{n} {}", tr(l, "прослушиваний за 30 дней", "plays in 30 days"))
                 };
+                shown += 1;
                 push(format!("{prefix}:{v}"), format!("{name} · {v}"), why, kind, v)
             }
         }
@@ -461,7 +507,8 @@ impl Memory {
                     .filter(|(d, day)| weekend(**d) == w && day.start.is_some())
                     .take(6)
                     .collect();
-                if comparable.len() == 6 {
+                let comp_len = comparable.len();
+                if comp_len >= 4 {
                     let mut counts: Map<usize> = Map::new();
                     for (d, day) in comparable {
                         for (k, n) in day.hours.iter().chain(day.transitions.iter()) {
@@ -472,7 +519,7 @@ impl Memory {
                         }
                     }
                     for (k, n) in counts {
-                        if n < 4 {
+                        if n * 3 < comp_len * 2 {
                             continue;
                         }
                         let (kind, v) = if let Some((a, b)) = k.split_once('/') {
@@ -485,7 +532,11 @@ impl Memory {
                         push(
                             format!("habit{}:{k}", w as u8),
                             v.clone(),
-                            format!("{n} {}", tr(l, "из 6 дней", "of 6 days")),
+                            format!(
+                                "{n} {} {comp_len} {}",
+                                tr(l, "из", "of"),
+                                tr(l, "дней", "days")
+                            ),
                             kind,
                             v,
                         )
@@ -584,7 +635,7 @@ impl Memory {
             let nights = recent()
                 .filter(|(d, day)| self.valid("night", **d) && day.end >= 1440)
                 .count();
-            if nights >= 5 {
+            if nights >= 3 {
                 push(
                     "night".into(),
                     tr(l, "Часто за ПК после полуночи", "Often active after midnight").into(),
@@ -609,7 +660,7 @@ impl Memory {
                 }
             }
             if let Some((h, n)) = peak.iter().enumerate().max_by_key(|p| p.1) {
-                if *n >= 3600 {
+                if *n >= 1800 {
                     let v = format!("{h}:00");
                     push(
                         "peak".into(),
@@ -647,6 +698,121 @@ impl Memory {
             _ => 0,
         });
         out
+    }
+    pub fn status(&self, o: &Options, l: Lang, date: NaiveDate, facts: &[Fact]) -> LearningStatus {
+        let mut apps = std::collections::BTreeSet::new();
+        let mut tracks = std::collections::BTreeSet::new();
+        for (_, day) in self.days.range(date - Duration::days(29)..=date) {
+            for app in day.apps.keys() {
+                if !is_noise_app(app) {
+                    apps.insert(app.as_str());
+                }
+            }
+            for trk in day.tracks.keys() {
+                tracks.insert(trk.as_str());
+            }
+        }
+        let h = self.seconds / 3600;
+        let m = (self.seconds % 3600) / 60;
+        let time_str = if h > 0 {
+            format!("{h} {} {m} {}", tr(l, "ч", "h"), tr(l, "мин", "min"))
+        } else {
+            format!("{m} {}", tr(l, "мин", "min"))
+        };
+        let collected_line = if self.days.is_empty() && self.seconds == 0 {
+            if o.consent == Some(true) {
+                tr(
+                    l,
+                    "Сбор включён — данные начнут копиться, пока ты работаешь за ПК.",
+                    "Collection is on — observations will accumulate as you use your PC.",
+                )
+                .to_string()
+            } else {
+                tr(
+                    l,
+                    "Сбор выключен — включи «Запоминать привычки» выше, чтобы помощник запоминал твои ритмы.",
+                    "Collection is off — enable \"Learn my habits\" above to start observing.",
+                )
+                .to_string()
+            }
+        } else {
+            let state = if o.consent == Some(true) {
+                tr(l, "Сбор идёт", "Observing")
+            } else {
+                tr(l, "На паузе", "Paused")
+            };
+            format!(
+                "{state} · {} {} · {time_str} · {} {} · {} {}",
+                self.days.len(),
+                tr(l, "дн.", "days"),
+                apps.len(),
+                tr(l, "прил.", "apps"),
+                tracks.len(),
+                tr(l, "трек.", "tracks"),
+            )
+        };
+
+        let mut pending_hints = Vec::new();
+        if o.consent == Some(true) {
+            let has_prefix = |p: &str| facts.iter().any(|f| f.key.starts_with(p));
+            if o.apps && !has_prefix("app:") {
+                pending_hints.push(
+                    tr(
+                        l,
+                        "приложения (от 30 мин за 2 дн. или 1 ч)",
+                        "apps (30 min over 2 days or 1 h)",
+                    )
+                    .to_string(),
+                );
+            }
+            if o.routine {
+                let past_weekdays = self
+                    .days
+                    .range(date - Duration::days(90)..date)
+                    .filter(|(d, day)| !weekend(**d) && day.start.is_some())
+                    .count();
+                if past_weekdays < 3 {
+                    pending_hints.push(format!(
+                        "{} ({past_weekdays}/3 {})",
+                        tr(l, "распорядок", "routine"),
+                        tr(l, "прошлых будн.", "past weekdays")
+                    ));
+                } else if past_weekdays < 4 {
+                    pending_hints.push(format!(
+                        "{} ({past_weekdays}/4 {})",
+                        tr(l, "привычки", "habits"),
+                        tr(l, "прошлых будн.", "past weekdays")
+                    ));
+                }
+            }
+            if o.music && !has_prefix("track:") && !has_prefix("artist:") {
+                pending_hints.push(
+                    tr(
+                        l,
+                        "музыка (от 3 прослушиваний одного трека/артиста)",
+                        "music (3+ plays of a track/artist)",
+                    )
+                    .to_string(),
+                );
+            }
+            if self.milestones.is_empty() {
+                let age = self
+                    .since
+                    .map(|s| (date - s).num_days().max(0))
+                    .unwrap_or(0);
+                if age < 7 {
+                    pending_hints.push(format!(
+                        "{} ({age}/7 {})",
+                        tr(l, "памятные даты", "milestones"),
+                        tr(l, "дн.", "days")
+                    ));
+                }
+            }
+        }
+        LearningStatus {
+            collected_line,
+            pending_hints,
+        }
     }
     pub fn line(
         &mut self,
@@ -687,7 +853,7 @@ impl Memory {
         }
         if candidates.is_empty() {
             let mut facts = self.facts(o, l, date);
-            facts.retain(|f| f.kind < 20 && (!(15..=16).contains(&f.kind) || self.days.len() >= 5));
+            facts.retain(|f| f.kind < 20 && (!(15..=16).contains(&f.kind) || self.days.len() >= 2));
             if facts.is_empty() {
                 return None;
             }
@@ -820,5 +986,50 @@ mod tests {
             m.line(&o, Lang::Ru, false, 0, t + Duration::minutes(90)).unwrap()
         );
         assert!(m.line(&o, Lang::Ru, true, 0, t + Duration::hours(5)).is_none());
+    }
+
+    #[test]
+    fn early_facts_noise_filtering_and_status() {
+        let mut m = Memory::default();
+        let o = enabled();
+        let d1 = Local.with_ymd_and_hms(2026, 12, 13, 10, 0, 0).unwrap();
+        let d2 = d1 + Duration::days(1);
+        let d3 = d1 + Duration::days(2);
+
+        // Noise app & video file should be ignored
+        let noise = ActivityPayload {
+            activity: "coding".into(),
+            app_name: "pixel-pal".into(),
+            is_music: true,
+            has_media_session: true,
+            media_playing: true,
+            media_title: "clip.mp4".into(),
+            ..Default::default()
+        };
+        for _ in 0..35 {
+            m.observe(&o, &noise, true, d1);
+        }
+        assert!(m.days[&active_date(d1)].apps.is_empty());
+        assert!(m.days[&active_date(d1)].tracks.is_empty());
+
+        // Real app across 2 days with 35 min total should surface in facts
+        let real = ActivityPayload {
+            activity: "coding".into(),
+            app_name: "chrome".into(),
+            ..Default::default()
+        };
+        m.observe(&o, &real, true, d1);
+        m.observe(&o, &real, true, d2);
+        m.days.get_mut(&active_date(d1)).unwrap().apps.insert("chrome".into(), 1200);
+        m.days.get_mut(&active_date(d2)).unwrap().apps.insert("chrome".into(), 1200);
+        m.days.get_mut(&active_date(d2)).unwrap().apps.insert("ShellExperienceHost".into(), 9999);
+
+        let facts = m.facts(&o, Lang::Ru, active_date(d3));
+        assert!(facts.iter().any(|f| f.key == "app:chrome"));
+        assert!(!facts.iter().any(|f| f.key == "app:ShellExperienceHost"));
+
+        let st = m.status(&o, Lang::Ru, active_date(d3), &facts);
+        assert!(st.collected_line.contains("Сбор идёт"));
+        assert!(!st.pending_hints.is_empty());
     }
 }

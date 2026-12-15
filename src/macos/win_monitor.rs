@@ -48,6 +48,15 @@ pub fn is_system_dark_mode() -> bool {
 pub fn eat_cursor(x: i32, y: i32, dx: i32, ms: u64) {
     unsafe { pal_eat(x, y, dx, ms) }
 }
+pub fn activate_notification(
+    id: &str,
+    name: &str,
+    _launch_args: &str,
+    _activation_type: &str,
+) -> Result<bool, String> {
+    activate_notification_app(id, name)
+}
+
 pub fn activate_notification_app(id: &str, name: &str) -> Result<bool, String> {
     let args = if id.is_empty() {
         ["-a", name]

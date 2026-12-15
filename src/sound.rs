@@ -16,14 +16,51 @@ static LAST_WAV: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 enum Wave {
     Sine,
     Triangle,
+    Noise,
 }
 
 struct Tone {
     freq: f32,
+    freq_end: f32,
     start_sec: f32,
     dur_sec: f32,
+    attack_sec: f32,
     wave: Wave,
     gain: f32,
+}
+
+impl Tone {
+    const fn fixed(freq: f32, start_sec: f32, dur_sec: f32, wave: Wave, gain: f32) -> Self {
+        Self {
+            freq,
+            freq_end: freq,
+            start_sec,
+            dur_sec,
+            attack_sec: 0.015,
+            wave,
+            gain,
+        }
+    }
+
+    const fn sweep(
+        freq: f32,
+        freq_end: f32,
+        start_sec: f32,
+        dur_sec: f32,
+        attack_sec: f32,
+        wave: Wave,
+        gain: f32,
+    ) -> Self {
+        Self {
+            freq,
+            freq_end,
+            start_sec,
+            dur_sec,
+            attack_sec,
+            wave,
+            gain,
+        }
+    }
 }
 
 fn build_wav(tones: &[Tone]) -> Vec<u8> {
@@ -37,7 +74,10 @@ fn build_wav(tones: &[Tone]) -> Vec<u8> {
     for t in tones {
         let start_i = (t.start_sec * SAMPLE_RATE as f32) as usize;
         let len_i = ((t.dur_sec + 0.02) * SAMPLE_RATE as f32) as usize;
-        let attack_i = (0.015 * SAMPLE_RATE as f32).max(1.0);
+        let attack_sec = t.attack_sec.max(0.0005);
+        let attack_i = (attack_sec * SAMPLE_RATE as f32).max(1.0);
+        let mut phase = 0.0f32;
+        let mut lfsr: u32 = 0xACE1_1337;
         for k in 0..len_i {
             let idx = start_i + k;
             if idx >= num_samples {
@@ -47,13 +87,27 @@ fn build_wav(tones: &[Tone]) -> Vec<u8> {
             let env = if (k as f32) < attack_i {
                 k as f32 / attack_i
             } else {
-                let decay_t = (local_t - 0.015).max(0.0) / t.dur_sec.max(0.01);
+                let decay_t = (local_t - attack_sec).max(0.0) / t.dur_sec.max(0.01);
                 (1.0 - decay_t).clamp(0.0, 1.0).powf(2.2)
             };
-            let phase = (local_t * t.freq).fract();
             let raw = match t.wave {
-                Wave::Sine => (phase * TAU).sin(),
-                Wave::Triangle => 4.0 * (phase - 0.5).abs() - 1.0,
+                Wave::Noise => {
+                    lfsr ^= lfsr << 13;
+                    lfsr ^= lfsr >> 17;
+                    lfsr ^= lfsr << 5;
+                    (lfsr as f32 / u32::MAX as f32) * 2.0 - 1.0
+                }
+                Wave::Sine | Wave::Triangle => {
+                    let frac = (local_t / t.dur_sec.max(0.001)).clamp(0.0, 1.0);
+                    let inst_freq = t.freq + (t.freq_end - t.freq) * frac;
+                    let sample = match t.wave {
+                        Wave::Sine => (phase * TAU).sin(),
+                        Wave::Triangle => 4.0 * (phase - 0.5).abs() - 1.0,
+                        Wave::Noise => 0.0,
+                    };
+                    phase = (phase + inst_freq / SAMPLE_RATE as f32).fract();
+                    sample
+                }
             };
             mix[idx] += raw * env * t.gain;
         }
@@ -105,50 +159,71 @@ pub enum SoundKind {
     Reminder,
     BreakSoft,
     BreakEscalated,
+    BounceSoft,
+    BounceHard,
 }
 
 pub fn play_sound(kind: SoundKind) {
     match kind {
         SoundKind::Click => play_pet_chirp(),
         SoundKind::Notify => play_notification_pop(),
-        SoundKind::Reminder => play_tones(&[0., 0.12, 0.28].map(|start_sec| Tone {
-            freq: if start_sec > 0.2 { 1174.66 } else { 880. },
-            start_sec,
-            dur_sec: 0.09,
-            wave: Wave::Triangle,
-            gain: 0.29,
+        SoundKind::Reminder => play_tones(&[0., 0.12, 0.28].map(|start_sec| {
+            Tone::fixed(
+                if start_sec > 0.2 { 1174.66 } else { 880. },
+                start_sec,
+                0.09,
+                Wave::Triangle,
+                0.29,
+            )
         })),
         SoundKind::BreakSoft => play_break_chime(false),
         SoundKind::BreakEscalated => play_break_chime(true),
+        SoundKind::BounceSoft => play_bounce_impact(false),
+        SoundKind::BounceHard => play_bounce_impact(true),
+    }
+}
+
+pub fn play_bounce_impact(hard: bool) {
+    if hard {
+        play_tones(&[
+            Tone::sweep(260.0, 68.0, 0.0, 0.11, 0.002, Wave::Triangle, 0.34),
+            Tone::sweep(420.0, 165.0, 0.0, 0.048, 0.001, Wave::Sine, 0.16),
+            Tone::sweep(0.0, 0.0, 0.0, 0.028, 0.001, Wave::Noise, 0.14),
+        ]);
+    } else {
+        play_tones(&[
+            Tone::sweep(210.0, 92.0, 0.0, 0.075, 0.003, Wave::Sine, 0.22),
+            Tone::sweep(330.0, 175.0, 0.0, 0.032, 0.002, Wave::Triangle, 0.10),
+        ]);
     }
 }
 
 pub fn play_break_chime(escalated: bool) {
     if !escalated {
         play_tones(&[
-            Tone { freq: 523.25, start_sec: 0.0, dur_sec: 0.25, wave: Wave::Sine, gain: 0.28 },
-            Tone { freq: 659.25, start_sec: 0.14, dur_sec: 0.35, wave: Wave::Sine, gain: 0.28 },
+            Tone::fixed(523.25, 0.0, 0.25, Wave::Sine, 0.28),
+            Tone::fixed(659.25, 0.14, 0.35, Wave::Sine, 0.28),
         ]);
     } else {
         play_tones(&[
-            Tone { freq: 587.33, start_sec: 0.0, dur_sec: 0.16, wave: Wave::Triangle, gain: 0.30 },
-            Tone { freq: 783.99, start_sec: 0.16, dur_sec: 0.16, wave: Wave::Triangle, gain: 0.30 },
-            Tone { freq: 587.33, start_sec: 0.34, dur_sec: 0.22, wave: Wave::Triangle, gain: 0.30 },
+            Tone::fixed(587.33, 0.0, 0.16, Wave::Triangle, 0.30),
+            Tone::fixed(783.99, 0.16, 0.16, Wave::Triangle, 0.30),
+            Tone::fixed(587.33, 0.34, 0.22, Wave::Triangle, 0.30),
         ]);
     }
 }
 
 pub fn play_notification_pop() {
     play_tones(&[
-        Tone { freq: 740.0, start_sec: 0.0, dur_sec: 0.11, wave: Wave::Sine, gain: 0.18 },
-        Tone { freq: 987.77, start_sec: 0.07, dur_sec: 0.14, wave: Wave::Sine, gain: 0.18 },
+        Tone::fixed(740.0, 0.0, 0.11, Wave::Sine, 0.18),
+        Tone::fixed(987.77, 0.07, 0.14, Wave::Sine, 0.18),
     ]);
 }
 
 pub fn play_pet_chirp() {
     play_tones(&[
-        Tone { freq: 660.0, start_sec: 0.0, dur_sec: 0.08, wave: Wave::Sine, gain: 0.16 },
-        Tone { freq: 880.0, start_sec: 0.06, dur_sec: 0.12, wave: Wave::Sine, gain: 0.16 },
+        Tone::fixed(660.0, 0.0, 0.08, Wave::Sine, 0.16),
+        Tone::fixed(880.0, 0.06, 0.12, Wave::Sine, 0.16),
     ]);
 }
 

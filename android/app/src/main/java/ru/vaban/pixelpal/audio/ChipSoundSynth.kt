@@ -23,7 +23,7 @@ object ChipSoundSynth {
     private const val SAMPLE_RATE = 22050
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    private enum class Wave { SINE, TRIANGLE }
+    private enum class Wave { SINE, TRIANGLE, NOISE }
 
     private data class Tone(
         val freq: Float,
@@ -31,6 +31,8 @@ object ChipSoundSynth {
         val durSec: Float,
         val wave: Wave,
         val gain: Float,
+        val freqEnd: Float = freq,
+        val attackSec: Float = 0.015f,
     )
 
     private val cache = HashMap<String, ShortArray>()
@@ -67,6 +69,15 @@ object ChipSoundSynth {
                 Tone(783.99f, 0.16f, 0.16f, Wave.TRIANGLE, 0.34f),
                 Tone(587.33f, 0.34f, 0.22f, Wave.TRIANGLE, 0.34f),
             )
+            "bounce_hard" -> listOf(
+                Tone(260f, 0f, 0.11f, Wave.TRIANGLE, 0.34f, freqEnd = 68f, attackSec = 0.002f),
+                Tone(420f, 0f, 0.048f, Wave.SINE, 0.16f, freqEnd = 165f, attackSec = 0.001f),
+                Tone(0f, 0f, 0.028f, Wave.NOISE, 0.14f, freqEnd = 0f, attackSec = 0.001f),
+            )
+            "bounce_soft" -> listOf(
+                Tone(210f, 0f, 0.075f, Wave.SINE, 0.22f, freqEnd = 92f, attackSec = 0.003f),
+                Tone(330f, 0f, 0.032f, Wave.TRIANGLE, 0.10f, freqEnd = 175f, attackSec = 0.002f),
+            )
             else -> listOf( // "click"
                 Tone(660.0f, 0.0f, 0.08f, Wave.SINE, 0.20f),
                 Tone(880.0f, 0.06f, 0.12f, Wave.SINE, 0.20f),
@@ -86,7 +97,10 @@ object ChipSoundSynth {
         for (t in tones) {
             val startI = (t.startSec * SAMPLE_RATE).toInt()
             val lenI = ((t.durSec + 0.02f) * SAMPLE_RATE).toInt()
-            val attackI = max(1f, 0.015f * SAMPLE_RATE)
+            val attackSec = max(0.0005f, t.attackSec)
+            val attackI = max(1f, attackSec * SAMPLE_RATE)
+            var phase = 0f
+            var lfsr = 0xACE11337u
             for (k in 0 until lenI) {
                 val idx = startI + k
                 if (idx >= numSamples) break
@@ -94,13 +108,27 @@ object ChipSoundSynth {
                 val env = if (k < attackI) {
                     k / attackI
                 } else {
-                    val decayT = max(0f, localT - 0.015f) / max(0.01f, t.durSec)
+                    val decayT = max(0f, localT - attackSec) / max(0.01f, t.durSec)
                     (1f - decayT).coerceIn(0f, 1f).toDouble().pow(2.2).toFloat()
                 }
-                val phase = (localT * t.freq) % 1f
                 val raw = when (t.wave) {
-                    Wave.SINE -> sin(phase * 2.0 * PI).toFloat()
-                    Wave.TRIANGLE -> 4f * abs(phase - 0.5f) - 1f
+                    Wave.NOISE -> {
+                        lfsr = lfsr xor (lfsr shl 13)
+                        lfsr = lfsr xor (lfsr shr 17)
+                        lfsr = lfsr xor (lfsr shl 5)
+                        (lfsr.toFloat() / UInt.MAX_VALUE.toFloat()) * 2f - 1f
+                    }
+                    Wave.SINE, Wave.TRIANGLE -> {
+                        val frac = (localT / max(0.001f, t.durSec)).coerceIn(0f, 1f)
+                        val instFreq = t.freq + (t.freqEnd - t.freq) * frac
+                        val sample = when (t.wave) {
+                            Wave.SINE -> sin(phase * 2.0 * PI).toFloat()
+                            Wave.TRIANGLE -> 4f * abs(phase - 0.5f) - 1f
+                            Wave.NOISE -> 0f
+                        }
+                        phase = (phase + instFreq / SAMPLE_RATE) % 1f
+                        sample
+                    }
                 }
                 mix[idx] += raw * env * t.gain
             }
