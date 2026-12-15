@@ -51,9 +51,20 @@ pub fn eat_cursor(x: i32, y: i32, dx: i32, ms: u64) {
 pub fn activate_notification(
     id: &str,
     name: &str,
-    _launch_args: &str,
+    launch_args: &str,
     _activation_type: &str,
 ) -> Result<bool, String> {
+    let url = launch_args.trim();
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let mut cmd = std::process::Command::new("/usr/bin/open");
+        if !name.trim().is_empty() {
+            cmd.args(["-a", name.trim()]);
+        }
+        cmd.arg(url);
+        if cmd.status().map(|s| s.success()).unwrap_or(false) {
+            return Ok(true);
+        }
+    }
     activate_notification_app(id, name)
 }
 

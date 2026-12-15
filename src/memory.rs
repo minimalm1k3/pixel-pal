@@ -103,6 +103,7 @@ fn is_noise_app(name: &str) -> bool {
     stem.is_empty()
         || stem == "pixel-pal"
         || stem == "pixel_pal"
+        || stem == "pixel pal"
         || stem.starts_with("pixel_pal-")
         || matches!(
             stem,
@@ -117,6 +118,14 @@ fn is_noise_app(name: &str) -> bool {
                 | "screenclippinghost"
                 | "dwm"
                 | "csrss"
+                | "notificationcenter"
+                | "usernotificationcenter"
+                | "controlcenter"
+                | "dock"
+                | "loginwindow"
+                | "spotlight"
+                | "universalcontrol"
+                | "windowmanager"
         )
 }
 

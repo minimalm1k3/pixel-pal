@@ -7326,6 +7326,7 @@ fn hub_open_suppresses_spontaneous_speech_and_stays_open() {
     let (bus, _rx) = EventBus::new();
     let mut settings = AppSettings::default();
     settings.sound_enabled = false;
+    settings.notifications_enabled = true;
     let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
     let wa = MonitorWorkArea {
         monitor: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
