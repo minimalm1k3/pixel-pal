@@ -63,7 +63,7 @@ impl Tone {
     }
 }
 
-fn build_wav(tones: &[Tone]) -> Vec<u8> {
+fn build_wav(tones: &[Tone], volume: u32) -> Vec<u8> {
     let total_sec = tones
         .iter()
         .map(|t| t.start_sec + t.dur_sec + 0.03)
@@ -129,16 +129,17 @@ fn build_wav(tones: &[Tone]) -> Vec<u8> {
     wav.extend_from_slice(&16u16.to_le_bytes());
     wav.extend_from_slice(b"data");
     wav.extend_from_slice(&data_bytes.to_le_bytes());
+    let gain = volume.min(100) as f32 / 100.0;
     for s in mix {
-        let clamped = (s.clamp(-0.98, 0.98) * 32767.0) as i16;
+        let clamped = (s.clamp(-0.98, 0.98) * 32767.0 * gain) as i16;
         wav.extend_from_slice(&clamped.to_le_bytes());
     }
     wav
 }
 
 #[cfg(windows)]
-fn play_tones(tones: &[Tone]) {
-    let wav = build_wav(tones);
+fn play_tones(volume: u32, tones: &[Tone]) {
+    let wav = build_wav(tones, volume);
     if let Ok(mut slot) = LAST_WAV.lock() {
         // Stop any previous async memory sound before dropping its buffer.
         unsafe {
@@ -165,11 +166,29 @@ pub enum SoundKind {
     SlimePeel,
 }
 
-pub fn play_sound(kind: SoundKind) {
+impl SoundKind {
+    pub fn volume(self, settings: &crate::storage::AppSettings) -> u32 {
+        if !settings.sound_enabled || settings.dnd {
+            return 0;
+        }
+        match self {
+            Self::Click => settings.click_volume,
+            Self::Notify | Self::Reminder | Self::BreakSoft | Self::BreakEscalated => {
+                settings.notification_volume
+            }
+            Self::BounceSoft | Self::BounceHard | Self::SlimeStick | Self::SlimePeel => {
+                settings.impact_volume
+            }
+        }
+        .min(100)
+    }
+}
+
+pub fn play_sound(kind: SoundKind, volume: u32) {
     match kind {
-        SoundKind::Click => play_pet_chirp(),
-        SoundKind::Notify => play_notification_pop(),
-        SoundKind::Reminder => play_tones(&[0., 0.12, 0.28].map(|start_sec| {
+        SoundKind::Click => play_pet_chirp(volume),
+        SoundKind::Notify => play_notification_pop(volume),
+        SoundKind::Reminder => play_tones(volume, &[0., 0.12, 0.28].map(|start_sec| {
             Tone::fixed(
                 if start_sec > 0.2 { 1174.66 } else { 880. },
                 start_sec,
@@ -178,53 +197,53 @@ pub fn play_sound(kind: SoundKind) {
                 0.29,
             )
         })),
-        SoundKind::BreakSoft => play_break_chime(false),
-        SoundKind::BreakEscalated => play_break_chime(true),
-        SoundKind::BounceSoft => play_bounce_impact(false),
-        SoundKind::BounceHard => play_bounce_impact(true),
-        SoundKind::SlimeStick => play_slime_stick(),
-        SoundKind::SlimePeel => play_slime_peel(),
+        SoundKind::BreakSoft => play_break_chime(volume, false),
+        SoundKind::BreakEscalated => play_break_chime(volume, true),
+        SoundKind::BounceSoft => play_bounce_impact(volume, false),
+        SoundKind::BounceHard => play_bounce_impact(volume, true),
+        SoundKind::SlimeStick => play_slime_stick(volume),
+        SoundKind::SlimePeel => play_slime_peel(volume),
     }
 }
 
-pub fn play_slime_stick() {
-    play_tones(&[
+fn play_slime_stick(volume: u32) {
+    play_tones(volume, &[
         Tone::sweep(320.0, 95.0, 0.0, 0.085, 0.002, Wave::Sine, 0.28),
         Tone::sweep(130.0, 260.0, 0.045, 0.075, 0.004, Wave::Sine, 0.20),
         Tone::sweep(0.0, 0.0, 0.0, 0.055, 0.002, Wave::Noise, 0.15),
     ]);
 }
 
-pub fn play_slime_peel() {
-    play_tones(&[
+fn play_slime_peel(volume: u32) {
+    play_tones(volume, &[
         Tone::sweep(170.0, 560.0, 0.0, 0.09, 0.003, Wave::Sine, 0.26),
         Tone::sweep(480.0, 740.0, 0.055, 0.055, 0.002, Wave::Triangle, 0.16),
     ]);
 }
 
-pub fn play_bounce_impact(hard: bool) {
+fn play_bounce_impact(volume: u32, hard: bool) {
     if hard {
-        play_tones(&[
+        play_tones(volume, &[
             Tone::sweep(260.0, 68.0, 0.0, 0.11, 0.002, Wave::Triangle, 0.34),
             Tone::sweep(420.0, 165.0, 0.0, 0.048, 0.001, Wave::Sine, 0.16),
             Tone::sweep(0.0, 0.0, 0.0, 0.028, 0.001, Wave::Noise, 0.14),
         ]);
     } else {
-        play_tones(&[
+        play_tones(volume, &[
             Tone::sweep(210.0, 92.0, 0.0, 0.075, 0.003, Wave::Sine, 0.22),
             Tone::sweep(330.0, 175.0, 0.0, 0.032, 0.002, Wave::Triangle, 0.10),
         ]);
     }
 }
 
-pub fn play_break_chime(escalated: bool) {
+fn play_break_chime(volume: u32, escalated: bool) {
     if !escalated {
-        play_tones(&[
+        play_tones(volume, &[
             Tone::fixed(523.25, 0.0, 0.25, Wave::Sine, 0.28),
             Tone::fixed(659.25, 0.14, 0.35, Wave::Sine, 0.28),
         ]);
     } else {
-        play_tones(&[
+        play_tones(volume, &[
             Tone::fixed(587.33, 0.0, 0.16, Wave::Triangle, 0.30),
             Tone::fixed(783.99, 0.16, 0.16, Wave::Triangle, 0.30),
             Tone::fixed(587.33, 0.34, 0.22, Wave::Triangle, 0.30),
@@ -232,24 +251,72 @@ pub fn play_break_chime(escalated: bool) {
     }
 }
 
-pub fn play_notification_pop() {
-    play_tones(&[
+fn play_notification_pop(volume: u32) {
+    play_tones(volume, &[
         Tone::fixed(740.0, 0.0, 0.11, Wave::Sine, 0.18),
         Tone::fixed(987.77, 0.07, 0.14, Wave::Sine, 0.18),
     ]);
 }
 
-pub fn play_pet_chirp() {
-    play_tones(&[
+fn play_pet_chirp(volume: u32) {
+    play_tones(volume, &[
         Tone::fixed(660.0, 0.0, 0.08, Wave::Sine, 0.16),
         Tone::fixed(880.0, 0.06, 0.12, Wave::Sine, 0.16),
     ]);
 }
 
 #[cfg(target_os = "macos")]
-fn play_tones(tones: &[Tone]) {
-    let wav = build_wav(tones);
+fn play_tones(volume: u32, tones: &[Tone]) {
+    let wav = build_wav(tones, volume);
     unsafe { extern "C" { fn pal_sound(data: *const u8, len: usize); }
         pal_sound(wav.as_ptr(), wav.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::AppSettings;
+
+    #[test]
+    fn independent_levels_survive_save_and_obey_mute() {
+        let settings = AppSettings {
+            impact_volume: 0,
+            notification_volume: 42,
+            click_volume: 120,
+            ..AppSettings::default()
+        };
+        let mut saved: AppSettings =
+            serde_json::from_value(serde_json::to_value(settings).unwrap()).unwrap();
+        saved.clamp_fields();
+        assert_eq!(saved.click_volume, 100);
+        use SoundKind::*;
+        for (kind, expected) in [
+            (BounceSoft, 0), (BounceHard, 0), (SlimeStick, 0), (SlimePeel, 0),
+            (Notify, 42), (Reminder, 42), (BreakSoft, 42), (BreakEscalated, 42),
+            (Click, 100),
+        ] {
+            saved.sound_enabled = true;
+            saved.dnd = false;
+            assert_eq!(kind.volume(&saved), expected);
+            saved.dnd = true;
+            assert_eq!(kind.volume(&saved), 0);
+            saved.dnd = false;
+            saved.sound_enabled = false;
+            assert_eq!(kind.volume(&saved), 0);
+        }
+    }
+
+    #[test]
+    fn wav_gain_scales_the_final_samples() {
+        let tone = [Tone::fixed(440., 0., 0.1, Wave::Sine, 0.6)];
+        let peak = |volume| {
+            build_wav(&tone, volume)[44..].chunks_exact(2)
+                .map(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs())
+                .max().unwrap()
+        };
+        assert!(peak(100) > 0);
+        assert_eq!(peak(50), peak(100) / 2);
+        assert_eq!(peak(0), 0);
     }
 }

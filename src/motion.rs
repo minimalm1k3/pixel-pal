@@ -84,8 +84,6 @@ pub const EVENTS: &[(&str, &str, &str)] = &[
     ("idle", "Покой", "Idle"),
     ("typing", "Печать", "Typing"),
     ("music", "Музыка", "Music"),
-    ("cursorNear", "Курсор рядом", "Cursor near"),
-    ("startle", "Испуг", "Startle"),
     ("petting", "Поглаживание", "Petting"),
     ("drag", "Перетаскивание", "Dragging"),
     ("throw", "Бросок", "Throw"),
@@ -148,7 +146,6 @@ pub struct Profile {
     pub elasticity: f32,
     pub gravity: f32,
     pub breathing: f32,
-    pub cursor_curiosity: f32,
     pub parts: Vec<Part>,
     pub idle_gestures: Vec<String>,
     pub reactions: BTreeMap<String, Vec<String>>,
@@ -163,7 +160,6 @@ impl Default for Profile {
             elasticity: 0.4,
             gravity: 0.7,
             breathing: 0.5,
-            cursor_curiosity: 0.6,
             parts: vec![],
             idle_gestures: vec![],
             reactions: BTreeMap::new(),
@@ -209,7 +205,6 @@ impl Profile {
             &mut self.gravity,
             &mut self.elasticity,
             &mut self.breathing,
-            &mut self.cursor_curiosity,
         ] {
             if !(0.0..=1.0).contains(p) {
                 w.push(format!("0..1 ({p})"));
@@ -258,6 +253,10 @@ impl Profile {
             ok
         });
         self.reactions.retain(|k, _| {
+            // Accept older companion-skin/1 files without advertising retired triggers.
+            if matches!(k.as_str(), "cursorNear" | "startle") {
+                return false;
+            }
             let ok = EVENTS.iter().any(|e| e.0 == k);
             if !ok {
                 w.push(format!("reactions.{k}"))
@@ -296,9 +295,9 @@ impl Profile {
             .unwrap_or(match c.event {
                 "idle" | "sleep" => "",
                 "music" | "joy" | "celebrate" | "achievement" => "dance",
-                "cursorNear" | "reading" | "coding" => "lean",
+                "reading" | "coding" => "lean",
                 "throw" | "drag" | "wake" => "stretch",
-                "landing" | "return" | "startle" | "surprise" => "spring",
+                "landing" | "return" | "surprise" => "spring",
                 "typing" | "walk" | "gaming" => "step",
                 "petting" => "hug",
                 "inactive" | "nap" => "yawn",
@@ -440,11 +439,6 @@ impl Pose {
         let prep = (x / 0.15).min(1.);
         let jump = ((x - 0.15).max(0.) * (4. + p.gravity * 3.)).sin().max(0.);
         let contact = (1. - x / 0.18).max(0.);
-        let reach = if c.event == "cursorNear" {
-            p.cursor_curiosity * 1.3
-        } else {
-            1.
-        };
         match action {
             "float" => {
                 a.dy -= hit * (6. + 6. * v);
@@ -457,7 +451,7 @@ impl Pose {
                 a.tilt = 0.18 * d;
                 a.squash = 0.06 * v
             }
-            "lean" => a.tilt = d * (0.15 + 0.045 * v) * reach,
+            "lean" => a.tilt = d * (0.15 + 0.045 * v),
             "wave" => {
                 a.arms = 9. + 6. * v;
                 a.wave += 3.;
@@ -491,7 +485,7 @@ impl Pose {
             }
             "reach" | "point" => {
                 a.arms = 12. + 4. * u;
-                a.dx = 7. * d * reach;
+                a.dx = 7. * d;
                 a.tilt = 0.13 * d
             }
             "hug" => {
@@ -913,30 +907,11 @@ pub const LEVELS: [(f32, u64, u64); 4] = [(0.4, 45, 90), (0.7, 20, 45), (1., 10,
 fn after(now: Instant, min: u64, max: u64) -> Instant {
     now + Duration::from_millis(min * 1000 + rand_u64() % ((max - min) * 1000 + 1))
 }
-pub struct Trip {
-    pub home: i32,
-    pub target: i32,
-    pub start: Instant,
-    pub back: Instant,
-}
-impl Trip {
-    fn at(&self, now: Instant) -> (i32, bool) {
-        let sec = now.saturating_duration_since(self.start).as_secs_f32();
-        let ret = now.saturating_duration_since(self.back).as_secs_f32();
-        let f = (sec / 0.55).min(1.) - (ret / 0.55).min(1.);
-        (
-            self.home + ((self.target - self.home) as f32 * f * f * (3. - 2. * f)).round() as i32,
-            ret >= 0.55,
-        )
-    }
-}
 pub struct Runtime {
     pub anim: Animation,
-    pub trip: Option<Trip>,
-    next_trip: Instant,
-    near: bool,
     cursor: Option<(i32, i32)>,
     stroke: f32,
+    stroke_origin: (i32, i32),
     event: Option<(&'static str, Instant)>,
     next_idle: Instant,
     next_rare: Instant,
@@ -949,7 +924,6 @@ pub struct Runtime {
     inactive: bool,
     air: bool,
     edge: bool,
-    next_startle: Instant,
     pub double_blink: bool,
     start: Instant,
 }
@@ -957,11 +931,9 @@ impl Runtime {
     pub fn new(now: Instant) -> Self {
         Self {
             anim: Animation::default(),
-            trip: None,
-            next_trip: now,
-            near: false,
             cursor: None,
             stroke: 0.,
+            stroke_origin: (0, 0),
             event: None,
             next_idle: after(now, 10, 25),
             next_rare: after(now, 180, 480),
@@ -974,7 +946,6 @@ impl Runtime {
             inactive: false,
             air: false,
             edge: false,
-            next_startle: now,
             double_blink: false,
             start: now,
         }
@@ -989,7 +960,6 @@ impl Runtime {
             event,
             now + Duration::from_millis(match event {
                 "landing" => 620,
-                "startle" => 740,
                 "switch" => 850,
                 "rare" => 2500,
                 _ => 1500 + rand_u64() % 600,
@@ -1051,10 +1021,7 @@ impl Runtime {
             *c = Cue {
                 event,
                 variant: v,
-                dir: if matches!(
-                    event,
-                    "cursorNear" | "petting" | "throw" | "walk" | "startle"
-                ) {
+                dir: if matches!(event, "petting" | "throw" | "walk") {
                     dir
                 } else if rand_u64() % 2 == 0 {
                     1.
@@ -1075,7 +1042,7 @@ impl Runtime {
         } else {
             c.age = now.saturating_duration_since(self.start).as_secs_f32()
         }
-        if matches!(event, "cursorNear" | "petting" | "walk") {
+        if matches!(event, "petting" | "walk") {
             c.dir = dir
         }
         c.gain = gain;
@@ -1105,7 +1072,7 @@ impl Runtime {
 fn priority(e: &str) -> u8 {
     match e {
         "landing" => 5,
-        "petting" | "startle" | "cursorNear" => 4,
+        "petting" => 4,
         "wake" | "return" | "achievement" | "reminder" => 3,
         "gesture" | "rare" => 0,
         _ => 1,
@@ -1139,11 +1106,8 @@ impl CompanionState {
         idle: u64,
         now: Instant,
         dt: f32,
-    ) -> bool {
-        let before = self.win_x;
-        let (cx, cy, l, t, r, b) = self.pet_screen_bounds();
-        let width = (r - l).max(1);
-        let near = pos.0.abs_diff(cx) < width as u32 && pos.1.abs_diff(cy) < (b - t).max(1) as u32;
+    ) {
+        let (cx, _, l, t, r, b) = self.pet_screen_bounds();
         let body = (l..=r).contains(&pos.0) && (t..=b).contains(&pos.1);
         let (min, max, _, _) = self.drag_bounds(wa);
         let sleep = self.sleeping || self.settings.dnd;
@@ -1168,61 +1132,28 @@ impl CompanionState {
             m.level = level;
             m.next_idle = after(now, lo, hi)
         }
-        let dir = if pos.0 < cx { -1. } else { 1. };
         let manual = self.dragging || self.flying || self.gravity_dropping;
-        if manual {
-            m.trip = None
-        }
-        let allow = self.settings.motion_cursor && !manual && !sleep;
-        if allow && near && !m.near {
-            m.fire("cursorNear", now);
-            if !blocked && self.settings.motion_walk && now >= m.next_trip && rand_u64() % 100 < 15
-            {
-                let side = if rand_u64() % 2 == 0 { 1 } else { -1 };
-                let target = (before + side * width).clamp(min, max);
-                let target = if target == before {
-                    (before - side * width).clamp(min, max)
-                } else {
-                    target
-                };
-                m.trip = Some(Trip {
-                    home: before,
-                    target,
-                    start: now,
-                    back: after(now, 2, 5),
-                });
-                m.next_trip = now + Duration::from_secs(45);
-            }
-        }
-        if let Some(tr) = &m.trip {
-            let (x, done) = if blocked || !self.settings.motion_walk || !allow {
-                (tr.home, true)
-            } else {
-                tr.at(now)
-            };
-            self.win_x = x.clamp(min, max);
-            if done {
-                m.trip = None
-            }
-        }
+        let allow = self.settings.motion_petting && !manual && !sleep;
         if let Some(prev) = m.cursor.replace(pos) {
-            let dist = (pos.0 as f32 - prev.0 as f32).hypot(pos.1 as f32 - prev.1 as f32)
-                / self.dpi_scale.max(0.5);
-            if allow && near && dist > 65. && dist / dt > 1550. && now >= m.next_startle {
-                m.fire("startle", now);
-                m.next_startle = now + Duration::from_secs(3)
-            }
-            m.stroke = if allow && body && dist < 45. {
-                (m.stroke + dist - 35. * dt).max(0.)
-            } else {
-                0.
+            let distance = |p: (i32, i32)| {
+                (pos.0 as f32 - p.0 as f32).hypot(pos.1 as f32 - p.1 as f32)
+                    / self.dpi_scale.max(0.5)
             };
-            if m.stroke > 55. {
-                m.fire("petting", now);
-                m.stroke = 0.
+            let dist = distance(prev);
+            if allow && body && dist < 45. {
+                if m.stroke == 0. {
+                    m.stroke_origin = prev;
+                }
+                m.stroke = (m.stroke + dist - 35. * dt).max(0.);
+                // A straight pass across the pet is not a back-and-forth stroke.
+                if m.stroke > 55. && m.stroke > distance(m.stroke_origin) + 12. {
+                    m.fire("petting", now);
+                    m.stroke = 0.;
+                }
+            } else {
+                m.stroke = 0.;
             }
         }
-        m.near = near;
         if m.air && !self.flying {
             m.fire("landing", now)
         }
@@ -1234,7 +1165,7 @@ impl CompanionState {
         }
         m.asleep = sleep;
         m.inactive = idle >= 60000;
-        let edge = self.stuck_wall.is_some() || before <= min || before >= max;
+        let edge = self.stuck_wall.is_some() || self.win_x <= min || self.win_x >= max;
         if edge && !m.edge {
             m.fire("edge", now)
         }
@@ -1245,7 +1176,7 @@ impl CompanionState {
                 || manual
                 || ((quiet || blocked || self.idle_scene != IdleSceneKind::None)
                     && priority(k) == 0)
-                || (!allow && priority(k) == 4)
+                || (!allow && k == "petting")
         }) {
             m.event = None
         }
@@ -1272,7 +1203,6 @@ impl CompanionState {
             && !blocked
             && !manual
             && context == "idle"
-            && m.trip.is_none()
             && self.mood_until.is_none()
         {
             if now >= m.next_rare {
@@ -1286,25 +1216,18 @@ impl CompanionState {
         let event =
             if self.dragging {
                 "drag"
+            } else if self.parachute.glide() {
+                "idle"
             } else if self.flying {
                 "throw"
             } else if sleep {
                 "sleep"
             } else if self.file_drag_over {
                 "files"
-            } else if let Some((k, _)) = m
-                .event
-                .filter(|(k, _)| priority(k) > 0 && (*k != "cursorNear" || m.trip.is_none()))
-            {
+            } else if let Some((k, _)) = m.event.filter(|(k, _)| priority(k) > 0) {
                 k
             } else if self.bubbles.iter().any(|b| b.alarm().is_some()) || self.break_reminded {
                 "reminder"
-            } else if m.trip.as_ref().is_some_and(|tr| {
-                now.duration_since(tr.start).as_secs_f32() < 0.55 || now >= tr.back
-            }) {
-                "walk"
-            } else if m.event.is_some_and(|(k, _)| k == "cursorNear") {
-                "cursorNear"
             } else if self.mood_until.is_some()
                 && matches!(self.mood, CompanionMood::Happy | CompanionMood::Excited)
             {
@@ -1320,16 +1243,11 @@ impl CompanionState {
             } else {
                 "idle"
             };
-        let dir = if self.flying {
-            self.fly_vx.signum()
-        } else if let Some(tr) = &m.trip {
-            if now >= tr.back {
-                (tr.home - tr.target) as f32
-            } else {
-                (tr.target - tr.home) as f32
-            }
-        } else {
-            dir
+        let dir = match event {
+            "throw" => self.fly_vx,
+            "walk" => self.walk_dir as f32,
+            "petting" if pos.0 < cx => -1.,
+            _ => 1.,
         };
         let beat =
             (self.audio_bands[0] * 0.55 + self.audio_bands[1] * 0.3 + self.beat_bounce * 0.09)
@@ -1345,8 +1263,11 @@ impl CompanionState {
             beat,
             if quiet && !manual { gain * 0.35 } else { gain },
         );
+        if self.parachute.glide() {
+            // Suspend the entire skin (including its face and accessories) from the lines.
+            m.anim.pose.angle = -self.parachute.tilt();
+        }
         self.needs_redraw |= !self.is_desktop_hidden() || self.remote_hidden;
-        before != self.win_x
     }
 }
 
@@ -1362,7 +1283,7 @@ pub fn preview(st: &mut crate::skin_engine::RenderState, skin: &CompiledSkin, cu
             st.mood = CompanionMood::Happy;
             st.body_frame = "happy"
         }
-        "surprise" | "startle" => st.mood = CompanionMood::Surprised,
+        "surprise" => st.mood = CompanionMood::Surprised,
         "petting" => {
             st.mood = CompanionMood::Heart;
             st.blush_alpha = 0.8
@@ -1414,21 +1335,26 @@ mod tests {
         storage::{AchievementsData, AppSettings},
         win_monitor::MonitorRect,
     };
-    const IDS: [&str; 5] = [
-        "clawd",
-        "robo-cube",
-        "clippy",
-        "cyber-octopus",
-        "friendly-ghost",
-    ];
+    use crate::skins::builtin_ids;
     #[test]
     fn old_settings_skin_and_prompt() {
         let mut json = serde_json::to_value(AppSettings::default()).unwrap();
         json.as_object_mut()
             .unwrap()
             .retain(|k, _| !k.starts_with("motion"));
-        let s: AppSettings = serde_json::from_value(json).unwrap();
-        assert!(s.motion_auto && s.motion_walk && s.motion_cursor && s.motion_level == 2);
+        let s: AppSettings = serde_json::from_value(json.clone()).unwrap();
+        assert!(s.motion_auto && s.motion_petting && s.motion_level == 2);
+        json["motionWalk"] = true.into();
+        json["motionCursor"] = false.into();
+        let old_settings: AppSettings = serde_json::from_value(json).unwrap();
+        assert!(!old_settings.motion_petting);
+        assert!(serde_json::to_value(old_settings).unwrap().get("motionWalk").is_none());
+        let mut legacy: Profile = serde_json::from_str(
+            r#"{"cursorCuriosity":1,"reactions":{"cursorNear":["lean"],"startle":["bounce"],"petting":["glow"]}}"#,
+        ).unwrap();
+        assert!(legacy.check(&load_single_skin("clawd")).is_empty());
+        assert_eq!(legacy.reactions.len(), 1);
+        assert!(legacy.reactions.contains_key("petting"));
         let mut skin = (*load_single_skin("clawd")).clone();
         skin.motion = None;
         let old = validate_skin_json(&serde_json::to_string(&skin).unwrap());
@@ -1504,7 +1430,7 @@ mod tests {
         assert_eq!(pose.dx, 7.5);
     }
     #[test]
-    fn safe_trip_and_sleep() {
+    fn cursor_passes_keep_pet_in_place_and_strokes_still_work() {
         let now = Instant::now();
         for scale in [1., 1.5, 2.] {
             let (bus, _rx) = EventBus::new();
@@ -1525,41 +1451,38 @@ mod tests {
                 monitor: area,
             };
             let (min, max, _, _) = c.drag_bounds(wa);
-            c.win_x = min + 150;
+            c.win_x = (min + max) / 2;
             c.win_y = 400;
-            let home = c.win_x;
-            let trip = || Trip {
-                home,
-                target: max + 1,
-                start: now,
-                back: now + Duration::from_secs(3),
-            };
-            c.motion.trip = Some(trip());
-            c.motion_tick(wa, (1000, 0), 0, now + Duration::from_secs(1), 0.03);
-            assert_eq!(c.win_x, max);
-            c.motion_tick(wa, (1000, 0), 0, now + Duration::from_secs(4), 0.03);
-            assert!(c.motion.trip.is_none());
-            assert_eq!(c.win_x, home);
-            c.motion.trip = Some(trip());
-            c.dragging = true;
-            c.win_x = min;
-            c.motion_tick(wa, (1000, 0), 0, now, 0.03);
-            assert_eq!(c.win_x, min);
-            assert!(c.motion.trip.is_none());
-            c.dragging = false;
+            let home = (c.win_x, c.win_y);
+            let (cx, cy, l, _, r, _) = c.pet_screen_bounds();
+            let mut t = now;
+            for x in [l - 500, cx, r + 500, l - 500]
+                .into_iter()
+                .chain((l..=r).step_by(10))
+            {
+                t += Duration::from_millis(30);
+                c.motion_tick(wa, (x, cy), 0, t, 0.03);
+                assert_eq!((c.win_x, c.win_y), home);
+                assert_eq!(c.motion.anim.cue.event, "idle");
+            }
+            for dx in [-10, 10].into_iter().cycle().take(12) {
+                t += Duration::from_millis(30);
+                c.motion_tick(wa, (cx + dx, cy), 0, t, 0.03);
+            }
+            assert_eq!(c.motion.anim.cue.event, "petting");
+            assert_eq!((c.win_x, c.win_y), home);
             c.sleeping = true;
-            c.motion.fire("cursorNear", now);
-            c.motion_tick(wa, (1000, 0), 0, now, 0.03);
+            c.motion_tick(wa, (cx, cy), 0, t, 0.03);
             assert_eq!(c.motion.anim.cue.event, "sleep");
             c.sleeping = false;
-            c.motion_tick(wa, (1000, 0), 0, now, 0.03);
+            c.motion_tick(wa, (cx, cy), 0, t, 0.03);
             assert_eq!(c.motion.anim.cue.event, "wake");
         }
     }
     #[test]
     fn builtin_motion_coverage() {
         let mut stage = PixelStage::new();
-        for id in IDS {
+        for id in builtin_ids() {
             let skin = CompiledSkin::compile(load_single_skin(id));
             let mut p = skin.skin.motion.clone().unwrap();
             assert_eq!(p.check(&skin.skin), Vec::<String>::new(), "{id}");
@@ -1609,10 +1532,12 @@ mod tests {
         let mut file =
             std::io::BufWriter::new(std::fs::File::create("target/motion.rgba").unwrap());
         let mut stage = PixelStage::new();
-        let skins = IDS.map(|id| CompiledSkin::compile(load_single_skin(id)));
+        let skins: Vec<_> = builtin_ids()
+            .map(|id| CompiledSkin::compile(load_single_skin(id)))
+            .collect();
         for event in [
             "idle",
-            "cursorNear",
+            "hello",
             "typing",
             "music",
             "petting",
@@ -1624,7 +1549,7 @@ mod tests {
         ] {
             for i in 0..24 {
                 let age = i as f32 / 16.;
-                let mut row = vec![0; STAGE_W * STAGE_H * 4 * 5];
+                let mut row = vec![0; STAGE_W * STAGE_H * 4 * skins.len()];
                 for (j, skin) in skins.iter().enumerate() {
                     let mut st = RenderState {
                         vfx_time: age,
@@ -1647,7 +1572,7 @@ mod tests {
                         .chunks_exact(4 * STAGE_W)
                         .enumerate()
                     {
-                        let start = (y * 5 + j) * 4 * STAGE_W;
+                        let start = (y * skins.len() + j) * 4 * STAGE_W;
                         row[start..start + line.len()].copy_from_slice(line);
                     }
                 }

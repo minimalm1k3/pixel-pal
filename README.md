@@ -41,7 +41,7 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 
 - When you're idle, it plays little scenes: drinks coffee, chases a butterfly, juggles, reads, plays a handheld console or naps on a pillow.
 - It notices your habits: running off from work to YouTube, long late-night sessions, frantic window switching.
-- You can grab it and shake it until it gets dizzy, or throw it across the screen and watch it bounce.
+- You can grab it and shake it until it gets dizzy, or throw it across the screen and watch it bounce. With taskbar docking on, a high throw sometimes opens a parachute for a soft landing.
 - Poke it too often and it gets even. It might eat your cursor, run away, shrink, fake a blue screen or go on strike.
 - It earns multi-tier achievements across 10 branches (48 tiers) plus 12 secret achievements, unlocking 60 items and reactive auras across a 5-slot wardrobe (head, eyes, hand, back, aura) and friendship ranks with new idle scenes, click tricks, and a golden Hub title.
 
@@ -86,11 +86,11 @@ Requires Android 7.0+ and the same Wi-Fi network as your PC.
 
 ## Characters
 
-Pixel Pal comes with 5 characters: **Clawd**, **Robo-cube**, **Cyber Octopus**, **Friendly Ghost** and **Clippy**.
+Pixel Pal comes with all ten characters shown below — **Clawd**, **Robo Cube**, **Clippy**, **Cyber Octopus**, **Friendly Ghost**, **Capybara**, **Floppy**, **Owl**, **Slime** and **Toaster**. Choose one in **Settings → Skins & Accessories**.
 
 <div align="center">
 
-![Pixel Pal Built-in Skins](assets/skins.png)
+![Ten built-in Pixel Pal skins in action, from Clawd typing to Cyber Octopus juggling and Toaster celebrating](assets/skins-showcase.gif)
 
 </div>
 

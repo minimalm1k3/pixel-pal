@@ -144,11 +144,12 @@ impl DailyStatsStore {
         self.save();
     }
 
-    pub fn record_typing_session(&mut self, keys: u32, duration_ms: u64) -> (u32, bool) {
+    pub fn record_typing_session(&mut self, keys: u32, duration_ms: u64) -> Option<(u32, bool)> {
         self.roll_day_if_needed();
-        let cpm = cpm_of(keys as u64, duration_ms);
+        // N presses span N - 1 intervals from the first press to the last.
+        let cpm = cpm_of(keys.saturating_sub(1) as u64, duration_ms);
         if cpm == 0 || cpm > 1500 {
-            return (cpm, false);
+            return None;
         }
         let prev_best = self.data.top_typing.first().map(|r| r.cpm).unwrap_or(0);
         self.data.today.typing_sessions += 1;
@@ -169,7 +170,7 @@ impl DailyStatsStore {
         self.data.top_typing.truncate(TOP_TYPING);
         self.dirty = true;
         self.save();
-        (cpm, prev_best > 0 && cpm > prev_best)
+        Some((cpm, prev_best > 0 && cpm > prev_best))
     }
 
     pub fn is_summary_due(&mut self, enabled: bool, time_str: &str) -> bool {
@@ -209,7 +210,7 @@ pub fn cpm_of(keys: u64, duration_ms: u64) -> u32 {
 }
 
 pub fn avg_cpm(day: &DayStats) -> u32 {
-    cpm_of(day.typing_keys, day.typing_ms)
+    cpm_of(day.typing_keys.saturating_sub(day.typing_sessions as u64), day.typing_ms)
 }
 
 pub fn format_duration(sec: u64, lang: &str) -> String {
@@ -282,4 +283,19 @@ fn past_days_survive_rollover_and_reload() {
     assert_eq!(reloaded.data.history.len(), 800);
     assert_eq!(reloaded.data.history[799].date, (today - chrono::Duration::days(800)).to_string());
     assert_eq!(reloaded.data.history.iter().map(|d| d.work_sec).sum::<u64>(), 96000);
+}
+
+#[test]
+fn typing_average_uses_intervals_and_invalid_records_are_rejected() {
+    let day = DayStats {
+        typing_keys: 102,
+        typing_sessions: 2,
+        typing_ms: 20_000,
+        ..Default::default()
+    };
+    assert_eq!(avg_cpm(&day), 300);
+    let mut store = DailyStatsStore::from_data(DailyStatsData::default());
+    assert_eq!(store.record_typing_session(300, 10_000), None);
+    assert_eq!(store.data.today.typing_sessions, 0);
+    assert!(store.data.top_typing.is_empty());
 }

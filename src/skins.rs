@@ -146,7 +146,17 @@ const BUILTIN_SKIN_SOURCES: &[(&str, &str)] = &[
     ("clippy", include_str!("../skins/clippy.json")),
     ("cyber-octopus", include_str!("../skins/cyber-octopus.json")),
     ("friendly-ghost", include_str!("../skins/friendly-ghost.json")),
+    ("pal-capybara", include_str!("../skins/pal-capybara.json")),
+    ("pal-floppy", include_str!("../skins/pal-floppy.json")),
+    ("pal-owl", include_str!("../skins/pal-owl.json")),
+    ("pal-slime", include_str!("../skins/pal-slime.json")),
+    ("pal-toaster", include_str!("../skins/pal-toaster.json")),
 ];
+
+#[cfg(test)]
+pub(crate) fn builtin_ids() -> impl ExactSizeIterator<Item = &'static str> {
+    BUILTIN_SKIN_SOURCES.iter().map(|&(id, _)| id)
+}
 
 pub fn is_builtin_skin(id: &str) -> bool {
     BUILTIN_SKIN_SOURCES.iter().any(|&(bid, _)| bid == id)
@@ -569,11 +579,11 @@ Add a top-level "motion" object. This miniature example shows the syntax only. D
 referenced tail sprite in sprites and replace the example with your character's own design.
 "motion": {
   "style":"floating","personality":"playful","energy":0.7,"elasticity":0.9,
-  "gravity":0.15,"breathing":0.6,"cursorCuriosity":0.85,
+  "gravity":0.15,"breathing":0.6,
   "parts":[{"sprite":"tail","pivot":[12,0],"offset":[0,24],"layer":"behind","motion":"wave","amplitude":4,"periodMs":1800,"phase":20}],
   "idleGestures":["float","stretch","fade","peek","tailFlip"],
   "sequences":{"tailFlip":{"frames":["base","bounce","happy","idle2"],"frameMs":150,"repeats":2,"transitionMs":180}},
-  "reactions":{"music":["wave","float"],"cursorNear":["lean","peek"],"petting":["glow","tailFlip"],"throw":["trail"],"landing":["spring"]}
+  "reactions":{"music":["wave","float"],"petting":["glow","tailFlip"],"throw":["trail"],"landing":["spring"]}
 }
 Style (one): @styles
 Personality (one): @traits
@@ -600,7 +610,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn builtin_ids_are_reserved_for_both_import_paths() {
+        for id in builtin_ids() {
+            let copy = storage::custom_skin_id(id);
+            assert!(!is_builtin_skin(&copy));
+            assert_eq!(storage::custom_skin_id(&copy), copy);
+        }
+        for id in ["capybara", "floppy", "owl", "slime", "toaster"] {
+            assert_eq!(storage::custom_skin_id(id), id);
+        }
+    }
+
+    #[test]
     fn builtin_skins_are_valid() {
+        let ids = builtin_ids().collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(), BUILTIN_SKIN_SOURCES.len());
+        assert_eq!(ids.len(), 10);
         for &(id, src) in BUILTIN_SKIN_SOURCES {
             let res = validate_skin_json(src);
             assert!(res.valid, "{id}: {:?}", res.errors);

@@ -17,7 +17,7 @@ Like any web server, GitHub sees your IP address and the request's user agent (`
 
 The External Display feature is on by default and can be turned off in the settings. While it is on, the app announces itself on your local network so that the Android app can find it. The announcement includes your computer's name, the connection port the current character's name and whether a device is connected.
 
-After you pair a device with a QR code or PIN, the app sends it the character's picture, speech bubbles (which can include notification and reminder text), Pixel Hub data (including recent notifications and clipboard history) and sounds. This traffic goes directly between your devices and is not encrypted, so use it on a network you trust.
+After you pair a device with a QR code or PIN, the app sends it the character's picture, speech bubbles (which can include notification and reminder text), Pixel Hub data (including recent notifications and clipboard history) and sound effects with their volume levels. This traffic goes directly between your devices and is not encrypted, so use it on a network you trust.
 
 ## Data on your computer
 
@@ -27,7 +27,7 @@ On macOS, notification reactions and audio analysis are off by default. When ena
 
 Motion preferences and character animation profiles are stored locally. Reactions use existing activity signals and do not save cursor paths or keystrokes.
 
-On Windows, settings, custom characters, achievements, activity statistics, reminders and the optional memory are stored in `%APPDATA%\com.vaban.pixel-pal`. Memory is off until you enable it. Uninstalling the app does not delete this folder; you can delete it yourself.
+On Windows, settings (including separate volumes for impacts, notifications and clicks), custom characters, achievements, activity statistics, reminders and the optional memory are stored in `%APPDATA%\com.vaban.pixel-pal`. Memory is off until you enable it. Uninstalling the app does not delete this folder; you can delete it yourself.
 
 - **Typing:** the app notices that a key was pressed, not which one, and never records text.
 - **Notifications, media and active windows:** read on your computer so the character can react to them.
@@ -59,7 +59,7 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 
 Внешний экран включён по умолчанию, его можно отключить в настройках. Пока он включён, приложение объявляет о себе в локальной сети, чтобы его нашло приложение для Android. В объявлении есть имя компьютера, порт подключения, имя текущего персонажа и признак того, что устройство уже подключено.
 
-После подключения устройства по QR-коду или PIN на него передаются изображение персонажа, облачка (в них может быть текст уведомлений и напоминаний), данные Pixel Hub (включая последние уведомления и историю буфера обмена) и звуки. Данные идут напрямую между вашими устройствами и не шифруются, поэтому пользуйтесь этой функцией в сети, которой доверяете.
+После подключения устройства по QR-коду или PIN на него передаются изображение персонажа, облачка (в них может быть текст уведомлений и напоминаний), данные Pixel Hub (включая последние уведомления и историю буфера обмена) и звуковые эффекты с указанием громкости. Данные идут напрямую между вашими устройствами и не шифруются, поэтому пользуйтесь этой функцией в сети, которой доверяете.
 
 ## Данные на вашем компьютере
 
@@ -69,7 +69,7 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 
 Настройки движения и профили анимаций персонажей хранятся локально. Реакции используют уже доступные сигналы активности. Траектории курсора и нажатые клавиши не сохраняются.
 
-В Windows настройки, свои персонажи, достижения, статистика активности, напоминания и память хранятся в `%APPDATA%\com.vaban.pixel-pal`. Память выключена, пока вы её не включите. При удалении приложения эта папка остаётся, её можно удалить вручную.
+В Windows настройки (включая громкость ударов, уведомлений и кликов), свои персонажи, достижения, статистика активности, напоминания и память хранятся в `%APPDATA%\com.vaban.pixel-pal`. Память выключена, пока вы её не включите. При удалении приложения эта папка остаётся, её можно удалить вручную.
 
 - **Печать:** приложение замечает сам факт нажатия, но не знает, какая клавиша нажата, и не записывает текст.
 - **Уведомления, медиа и активные окна:** читаются на вашем компьютере, чтобы персонаж на них реагировал.

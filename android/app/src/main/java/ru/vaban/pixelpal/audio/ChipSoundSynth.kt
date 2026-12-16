@@ -37,13 +37,14 @@ object ChipSoundSynth {
 
     private val cache = HashMap<String, ShortArray>()
 
-    fun play(kind: String) {
+    fun play(kind: String, volume: Int = 100) {
+        if (volume <= 0) return
         scope.launch {
             try {
                 val pcm = synchronized(cache) {
                     cache.getOrPut(kind) { synthesizeForKind(kind) }
                 }
-                playPcm(pcm)
+                playPcm(pcm, volume.coerceAtMost(100) / 100f)
             } catch (_: Throwable) {
             }
         }
@@ -141,7 +142,7 @@ object ChipSoundSynth {
         return out
     }
 
-    private fun playPcm(pcm: ShortArray) {
+    private fun playPcm(pcm: ShortArray, gain: Float) {
         val byteLen = pcm.size * 2
         val attrs = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
@@ -161,6 +162,7 @@ object ChipSoundSynth {
         )
         try {
             track.write(pcm, 0, pcm.size)
+            track.setVolume(gain)
             track.play()
             val durMs = (pcm.size * 1000L) / SAMPLE_RATE + 60L
             Thread.sleep(durMs)

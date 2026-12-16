@@ -9,6 +9,9 @@ fn default_language() -> String {
 
 fn default_motion_level() -> u8 { 2 }
 
+fn default_volume() -> u32 {
+    100
+}
 fn default_true() -> bool {
     true
 }
@@ -165,10 +168,8 @@ pub struct AppSettings {
     pub motion_level: u8,
     #[serde(default = "default_true")]
     pub motion_auto: bool,
-    #[serde(default = "default_true")]
-    pub motion_walk: bool,
-    #[serde(default = "default_true")]
-    pub motion_cursor: bool,
+    #[serde(default = "default_true", alias = "motionCursor")]
+    pub motion_petting: bool,
     #[serde(default = "default_true")]
     pub hide_in_fullscreen: bool,
     #[serde(default)]
@@ -189,6 +190,12 @@ pub struct AppSettings {
     pub escalate_after_min: u32,
     #[serde(default = "default_true")]
     pub sound_enabled: bool,
+    #[serde(default = "default_volume")]
+    pub impact_volume: u32,
+    #[serde(default = "default_volume")]
+    pub notification_volume: u32,
+    #[serde(default = "default_volume")]
+    pub click_volume: u32,
     #[serde(default = "default_privileged_monitor")]
     pub notifications_enabled: bool,
     #[serde(default = "default_notif_dur")]
@@ -305,8 +312,7 @@ impl Default for AppSettings {
             follow_cursor: true,
             motion_level: default_motion_level(),
             motion_auto: true,
-            motion_walk: true,
-            motion_cursor: true,
+            motion_petting: true,
             hide_in_fullscreen: true,
             dock_to_taskbar: false,
             dnd: false,
@@ -317,6 +323,9 @@ impl Default for AppSettings {
             min_break_min: 2,
             escalate_after_min: 5,
             sound_enabled: true,
+            impact_volume: default_volume(),
+            notification_volume: default_volume(),
+            click_volume: default_volume(),
             notifications_enabled: default_privileged_monitor(),
             notification_duration_sec: 5,
             notification_group_sec: 4,
@@ -353,6 +362,9 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn clamp_fields(&mut self) {
+        self.impact_volume = self.impact_volume.min(100);
+        self.notification_volume = self.notification_volume.min(100);
+        self.click_volume = self.click_volume.min(100);
         self.scale = self.scale.clamp(0.5, 2.5);
         self.opacity = self.opacity.clamp(0.25, 1.0);
         self.radial_hover_delay_ms = self.radial_hover_delay_ms.min(1500);
@@ -559,8 +571,17 @@ pub fn list_custom_skins() -> Result<Vec<CustomSkinEntry>, String> {
     Ok(out)
 }
 
-pub fn save_custom_skin(id: &str, raw_json: &str) -> Result<String, String> {
+pub fn custom_skin_id(id: &str) -> String {
     let safe_id = sanitize_id(id);
+    if crate::skins::is_builtin_skin(&safe_id) {
+        format!("{safe_id}-custom")
+    } else {
+        safe_id
+    }
+}
+
+pub fn save_custom_skin(id: &str, raw_json: &str) -> Result<String, String> {
+    let safe_id = custom_skin_id(id);
     if safe_id.is_empty() {
         return Err("Пустой ID скина".to_string());
     }
@@ -658,7 +679,10 @@ pub fn write_local<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
 fn old_settings_keep_preferences_and_memory_opt_in() {
     let mut existing = serde_json::to_value(AppSettings::default()).unwrap();
     let map = existing.as_object_mut().unwrap();
-    for field in ["memory", "finder", "reminderHotkey", "sysMonitorDisks"] {
+    for field in [
+        "memory", "finder", "reminderHotkey", "sysMonitorDisks",
+        "impactVolume", "notificationVolume", "clickVolume",
+    ] {
         map.remove(field);
     }
     map.insert("activeSkinId".into(), "friendly-ghost".into());
@@ -666,6 +690,9 @@ fn old_settings_keep_preferences_and_memory_opt_in() {
     let mut settings: AppSettings = serde_json::from_value(existing).unwrap();
     settings.clamp_fields();
     assert_eq!(settings.active_skin_id, "friendly-ghost");
+    assert_eq!(settings.impact_volume, 100);
+    assert_eq!(settings.notification_volume, 100);
+    assert_eq!(settings.click_volume, 100);
     assert_eq!(settings.memory.consent, None);
     assert!(settings.finder.enabled);
     assert!(crate::screenshot::parse_hotkey(&settings.reminder_hotkey).is_some());

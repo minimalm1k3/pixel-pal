@@ -3,6 +3,7 @@ extern "C" {
     fn pal_string(key: i32) -> *mut c_char;
     fn free(ptr: *mut std::ffi::c_void);
     fn pal_count(kind: i32) -> u32;
+    fn pal_mods() -> u32;
     fn pal_scale_at(x: i32, y: i32) -> i32;
     fn pal_cursor_icon(kind: i32);
     fn pal_run();
@@ -36,16 +37,37 @@ pub fn local_ips() -> Vec<std::net::Ipv4Addr> {
         .filter_map(|s| s.parse().ok())
         .collect()
 }
-pub fn input_counts() -> (bool, u32, bool, bool) {
-    thread_local! {static PREV:std::cell::Cell<Option<(u32,u32,u32)>>=const{std::cell::Cell::new(None)}}
-    let keys = unsafe { pal_count(10) };
-    let primary_clicks = unsafe { pal_count(1).wrapping_add(pal_count(3)) };
-    let other_clicks = unsafe { pal_count(25) };
-    let (k, pc, oc) = PREV
-        .with(|p| p.replace(Some((keys, primary_clicks, other_clicks))))
-        .unwrap_or((keys, primary_clicks, other_clicks));
-    let delta = keys.wrapping_sub(k).min(100);
-    (delta > 0, delta, delta > 0 || other_clicks != oc, primary_clicks != pc)
+pub fn input_counts() -> (u32, bool, bool, bool) {
+    // macOS repeats keyDown while held. A physical stroke gives just one
+    // keyUp. Use aggregate system counters without installing an event tap.
+    #[derive(Clone, Copy)]
+    struct Counts {
+        down: u32,
+        up: u32,
+        primary: u32,
+        other: u32,
+        modified: bool,
+    }
+    thread_local! {
+        static PREV: std::cell::Cell<Option<Counts>> = const { std::cell::Cell::new(None) };
+    }
+    let now = unsafe {
+        Counts {
+            down: pal_count(10),
+            up: pal_count(11),
+            primary: pal_count(1).wrapping_add(pal_count(3)),
+            other: pal_count(25),
+            modified: pal_mods() & (4 | 8 | 16) != 0, // Control, Option, Command
+        }
+    };
+    let prev = PREV.with(|p| p.replace(Some(now))).unwrap_or(now);
+    let releases = now.up.wrapping_sub(prev.up);
+    (
+        if releases <= 32 { releases } else { 0 },
+        now.modified || prev.modified,
+        now.down != prev.down || now.other != prev.other,
+        now.primary != prev.primary,
+    )
 }
 pub fn run() {
     // Let the previous process release global shortcuts before registration.
@@ -438,11 +460,10 @@ impl Desktop {
                     r.pressed_action = None;
                     c.hovered_radial = false;
                     LayeredSurface::hide(2);
-                    c.motion.trip = None;
                     c.dragging = true;
                     c.drag_moved = false;
                     c.drag_dizzy_triggered = false;
-                    c.flying = false;
+                    c.cancel_flight();
                     c.gravity_dropping = false;
                     c.drag_start_cursor = p;
                     c.drag_start_win = (c.win_x, c.win_y);
@@ -779,6 +800,9 @@ extern "C" fn rust_start() -> bool {
 #[no_mangle]
 extern "C" fn rust_event(kind: i32, id: i32, delta: f32) {
     use crate::clip_slots;
+    if kind == 10 && (1001..=clip_slots::LAST).contains(&id) {
+        crate::activity::shortcut_input();
+    }
     if kind == 10 && (clip_slots::MENU..=clip_slots::LAST).contains(&id) {
         if settings_ui::capture_registered_shortcut(id) { return; }
         let info = APP.with(|cell| {

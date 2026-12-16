@@ -311,7 +311,7 @@ class PixelPalClient(private val prefs: DisplayPrefs) {
                 }
                 "sound" -> {
                     val kind = obj.optString("kind", "click")
-                    ChipSoundSynth.play(kind)
+                    ChipSoundSynth.play(kind, obj.optInt("volume", 100))
                 }
             }
         } catch (_: Throwable) {

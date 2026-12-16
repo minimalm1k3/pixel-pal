@@ -15,6 +15,7 @@ use crate::daily_stats::{
 use crate::events::{AppEvent, EventBus};
 use crate::i18n::{self, Lang};
 use crate::notifications::WinNotification;
+use crate::parachute::{Parachute, PAD_X, PAD_Y};
 use crate::remote_display::RemoteServerHandle;
 use crate::skin_engine::{
     render_skin, CompiledSkin, CompanionMood, EquippedSlots, IdleSceneKind, PixelStage,
@@ -505,6 +506,8 @@ pub struct CompanionState {
     pub fly_impact_until: Option<Instant>,
     pub last_bounce_sfx_at: Option<Instant>,
     pub flying: bool,
+    pub(crate) parachute: Parachute,
+    pub(crate) chute_layer: Option<PixelStage>,
     pub gravity_dropping: bool,
     pub drop_vy: f32,
     pub throws_until_slime: u32,
@@ -700,6 +703,8 @@ impl CompanionState {
             fly_impact_until: None,
             last_bounce_sfx_at: None,
             flying: false,
+            parachute: Parachute::Off,
+            chute_layer: None,
             gravity_dropping: false,
             drop_vy: 0.0,
             throws_until_slime: 6 + (i18n::rand_u64() % 2) as u32,
@@ -781,6 +786,7 @@ impl CompanionState {
             activity: ActivityPayload {
                 activity: "idle".to_string(),
                 is_typing: false,
+                typing_cpm: 0,
                 is_music: false,
                 is_watching: false,
                 is_cleaning: false,
@@ -875,36 +881,20 @@ impl CompanionState {
     }
 
     pub fn play_sfx(&self, kind: SoundKind) {
-        if !self.settings.sound_enabled || self.settings.dnd {
+        let volume = kind.volume(&self.settings);
+        if volume == 0 {
             return;
         }
-        let connected = self
-            .remote_handle
-            .as_ref()
-            .map(|r| r.is_connected())
-            .unwrap_or(false);
-        if connected {
-            match self.settings.remote_display_sound.as_str() {
-                "phone" => {
-                    if let Some(ref rh) = self.remote_handle {
-                        rh.push_sound(kind);
-                    }
-                    return;
-                }
-                "both" => {
-                    sound::play_sound(kind);
-                    if let Some(ref rh) = self.remote_handle {
-                        rh.push_sound(kind);
-                    }
-                    return;
-                }
-                _ => {
-                    sound::play_sound(kind);
-                    return;
-                }
+        if let Some(remote) = self.remote_handle.as_ref().filter(|r| r.is_connected()) {
+            let route = self.settings.remote_display_sound.as_str();
+            if matches!(route, "phone" | "both") {
+                remote.push_sound(kind, volume);
+            }
+            if route == "phone" {
+                return;
             }
         }
-        sound::play_sound(kind);
+        sound::play_sound(kind, volume);
     }
 
     fn play_bounce_sfx(&mut self, impact_speed: f32, now: Instant) {
@@ -1072,11 +1062,8 @@ impl CompanionState {
     }
 
     fn stick_to_wall(&mut self, wa: MonitorWorkArea, side: WallStickSide, now: Instant) {
-        self.flying = false;
+        self.cancel_flight();
         self.gravity_dropping = false;
-        self.fly_vx = 0.0;
-        self.fly_vy = 0.0;
-        self.fly_impact_until = None;
         self.throw_can_stick = false;
         self.throws_until_slime = 6 + (i18n::rand_u64() % 2) as u32;
         self.stuck_wall = Some(side);
@@ -1328,9 +1315,18 @@ impl CompanionState {
         }
     }
 
-    /// Launches exact v1.8.2 2D throw-bounce / gravity physics when docked to taskbar.
+    pub(crate) fn cancel_flight(&mut self) {
+        self.flying = false;
+        self.parachute = Parachute::Off;
+        self.fly_vx = 0.;
+        self.fly_vy = 0.;
+        self.fly_impact_until = None;
+    }
+
+    /// Launch a throw or gravity drop when docked to the taskbar.
     /// `init_vx` and `init_vy` are in physical pixels per second.
     pub fn launch_throw_or_drop(&mut self, wa: MonitorWorkArea, init_vx: f32, init_vy: f32) {
+        self.parachute = Parachute::Off;
         if !self.settings.dock_to_taskbar {
             self.flying = false;
             self.gravity_dropping = false;
@@ -1357,6 +1353,14 @@ impl CompanionState {
             if init_speed > 260.0 * d {
                 self.throws_until_slime = self.throws_until_slime.saturating_sub(1);
                 self.throw_can_stick = self.throws_until_slime == 0;
+                // Preserve an imminent slime hit before the canopy could inflate.
+                let projected_x = self.fly_x + self.fly_vx * 0.3;
+                let wall_hit = self.throw_can_stick
+                    && self.fly_vx.abs() > 220.0 * d
+                    && !(min_x as f32..=max_x as f32).contains(&projected_x);
+                if !wall_hit {
+                    self.parachute = Parachute::launch(init_speed, d, i18n::rand_u64());
+                }
             } else {
                 self.throw_can_stick = false;
             }
@@ -1379,9 +1383,6 @@ impl CompanionState {
         let lang = self.lang();
         match ev {
             AppEvent::SettingsUpdated(new_s) => {
-                if let Some(trip) = self.motion.trip.take() {
-                    self.win_x = trip.home;
-                }
                 let prev_dnd = self.settings.dnd;
                 let skin_changed = new_s.active_skin_id != self.settings.active_skin_id;
                 let scale_changed = (new_s.scale - self.settings.scale).abs() > 0.001;
@@ -1407,6 +1408,7 @@ impl CompanionState {
                     self.win_y = self.win_y.clamp(min_y, max_y);
                 }
                 if !self.settings.dock_to_taskbar {
+                    self.cancel_flight();
                     self.stuck_wall = None;
                     self.stuck_pull = 0.0;
                 }
@@ -1579,8 +1581,7 @@ impl CompanionState {
                 self.toggle_away_break();
             }
             AppEvent::ResetWindowPosition => {
-                self.motion.trip = None;
-                self.flying = false;
+                self.cancel_flight();
                 self.stuck_wall = None;
                 self.stuck_pull = 0.0;
                 self.win_x = wa.work.x + (wa.work.w - self.win_w) / 2;
@@ -1703,6 +1704,10 @@ impl CompanionState {
         let kind_changed = act.activity != prev_kind;
         if self.activity.app_name != act.app_name && !act.app_name.is_empty() {
             self.motion.fire("switch", Instant::now());
+        }
+        if act.is_typing {
+            self.last_typing_cpm = act.typing_cpm as f32;
+            self.last_typing_at = Some(now);
         }
         self.activity = act.clone();
         if kind_changed {
@@ -1868,9 +1873,9 @@ impl CompanionState {
     }
 
     fn on_typing_session(&mut self, ts: TypingSession) {
-        let (cpm, is_record) = self.daily_stats.record_typing_session(ts.keys, ts.duration_ms);
-        self.last_typing_cpm = cpm as f32;
-        self.last_typing_at = Some(Instant::now());
+        let Some((cpm, is_record)) = self.daily_stats.record_typing_session(ts.keys, ts.duration_ms) else {
+            return;
+        };
         let newly = achievements::record_typing(&mut self.achievements, ts.keys, cpm);
         self.handle_achievement_unlocks(newly);
         crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, Some(cpm)));
@@ -2269,7 +2274,7 @@ impl CompanionState {
     fn apply_dropped_skin(&mut self, id: &str, name: &str, raw: &str) {
         let lang = self.lang();
         // A built-in id always loads the built-in skin, so the dropped one needs its own.
-        let id = if is_builtin_skin(id) { format!("{id}-custom") } else { id.to_string() };
+        let id = storage::custom_skin_id(id);
         let overwritten = storage::read_custom_skin(&id).filter(|old| old != raw);
         // Only the latest drop can be undone.
         self.bubbles.retain(|b| !b.actions.iter().any(|a| a.id == "drop_skin_undo"));
@@ -2841,7 +2846,7 @@ impl CompanionState {
             && !self.dragging
             && !self.flying
             && self.stuck_wall.is_none()
-            && !has_live_act && !self.motion_busy() && self.motion.trip.is_none();
+            && !has_live_act && !self.motion_busy();
 
         self.scene_mood = None;
         self.scene_gaze = None;
@@ -3127,13 +3132,11 @@ impl CompanionState {
             self.needs_redraw = true;
         }
 
-        // 9. Exact v1.8.2 dt-based 2D throw-bounce physics & gravity docking (smooth float coords + impact VFX)
+        // 9. Throw physics and gravity docking.
+        self.parachute.fold(dt);
         if self.flying {
             if !self.settings.dock_to_taskbar {
-                self.flying = false;
-                self.fly_vx = 0.0;
-                self.fly_vy = 0.0;
-                self.fly_impact_until = None;
+                self.cancel_flight();
             } else {
                 let d = self.dpi_scale.max(1.0);
                 let phys_dt = dt.clamp(0.004, 0.04);
@@ -3143,10 +3146,18 @@ impl CompanionState {
                 let min_y = b_min_y as f32;
                 let floor_y = self.taskbar_dock_y(wa) as f32;
 
-                let gravity = 3800.0 * d;
-                let max_vy = 3400.0 * d;
-                self.fly_vy = (self.fly_vy + gravity * phys_dt).min(max_vy);
-                self.fly_vx *= 0.88_f32.powf(phys_dt);
+                let px = self.pet_stage_layout(self.win_w as f32, self.win_h as f32).px_scale;
+                let glide = self.parachute.advance(
+                    phys_dt, d, (self.fly_y - min_y) / px, floor_y - self.fly_y,
+                    &mut self.fly_vx, &mut self.fly_vy,
+                );
+                if glide {
+                    self.throw_can_stick = false;
+                    self.fly_impact_until = None;
+                } else {
+                    self.fly_vy = (self.fly_vy + 3800.0 * d * phys_dt).min(3400.0 * d);
+                    self.fly_vx *= 0.88_f32.powf(phys_dt);
+                }
                 self.fly_x += self.fly_vx * phys_dt;
                 self.fly_y += self.fly_vy * phys_dt;
 
@@ -3155,7 +3166,7 @@ impl CompanionState {
                 // Left / right monitor wall bounce (or slime-stick on every 6-7th throw)
                 if self.fly_x < min_x {
                     self.fly_x = min_x;
-                    if self.fly_vx.abs() > 220.0 * d {
+                    if !glide && self.fly_vx.abs() > 220.0 * d {
                         if self.throw_can_stick {
                             stuck_side = Some(WallStickSide::Left);
                         } else {
@@ -3172,7 +3183,7 @@ impl CompanionState {
                     }
                 } else if self.fly_x > max_x {
                     self.fly_x = max_x;
-                    if self.fly_vx.abs() > 220.0 * d {
+                    if !glide && self.fly_vx.abs() > 220.0 * d {
                         if self.throw_can_stick {
                             stuck_side = Some(WallStickSide::Right);
                         } else {
@@ -3220,7 +3231,11 @@ impl CompanionState {
                     if self.fly_y >= floor_y {
                         self.fly_y = floor_y;
                         on_floor = true;
-                        if self.fly_vy.abs() > 240.0 * d {
+                        if glide {
+                            self.parachute = Parachute::Folding { age: 0. };
+                            self.fly_vx = 0.;
+                            self.fly_vy = 0.;
+                        } else if self.fly_vy.abs() > 240.0 * d {
                             let impact_speed = self.fly_vy.abs();
                             self.fly_vy = -impact_speed * 0.56;
                             self.fly_vx *= 0.82;
@@ -3317,7 +3332,8 @@ impl CompanionState {
             self.on_one_second_tick(effective_idle_ms);
         }
 
-        self.motion_tick(wa, cursor_pos, effective_idle_ms, now, dt) || pos_changed
+        self.motion_tick(wa, cursor_pos, effective_idle_ms, now, dt);
+        pos_changed
     }
 
     pub fn note_companion_click_down(&mut self, now: Instant) {
@@ -3858,6 +3874,7 @@ impl CompanionState {
     }
 
     pub fn snap_to_taskbar(&mut self, wa: MonitorWorkArea) {
+        self.cancel_flight();
         self.win_y = self.taskbar_dock_y(wa);
         self.win_x = self
             .win_x
@@ -3865,7 +3882,7 @@ impl CompanionState {
     }
 
     pub fn save_position(&mut self) {
-        self.settings.pos_x = Some(self.motion.trip.as_ref().map_or(self.win_x, |trip| trip.home));
+        self.settings.pos_x = Some(self.win_x);
         self.settings.pos_y = Some(self.win_y);
         let _ = storage::save_settings(&self.settings);
     }
@@ -4482,8 +4499,6 @@ impl CompanionState {
             CompanionMood::Sad
         } else if self.motion.anim.cue.event == "petting" {
             CompanionMood::Heart
-        } else if self.motion.anim.cue.event == "startle" {
-            CompanionMood::Surprised
         } else if self.motion.anim.cue.event == "inactive" && self.motion.anim.cue.age < 1.5 {
             CompanionMood::Yawn
         } else if let Some(sm) = self.scene_mood {
@@ -4524,7 +4539,7 @@ impl CompanionState {
         } else {
             (eff_gx, eff_gy)
         };
-        let render_state = RenderState {
+        let mut render_state = RenderState {
             animation: Some(self.motion.anim),
             mood: eff_mood,
             blink_stage: if is_asleep && !self.file_drag_over { 0 } else { self.blink_stage },
@@ -4618,6 +4633,13 @@ impl CompanionState {
             wall_stick: self.stuck_wall.map(|side| (side, self.stuck_pull)),
         };
 
+        if self.parachute.visible() {
+            if render_state.equipped.back.as_deref() == Some("parachute") {
+                render_state.equipped.back = None;
+            }
+            render_state.fly_vel = None;
+            render_state.show_shadow = !self.flying;
+        }
         render_skin(&mut self.skin_stage, &self.compiled_skin, &render_state);
         if alarm || torch.is_some() {
             crate::cursor_finder::prop(
@@ -4626,6 +4648,16 @@ impl CompanionState {
                 !alarm && torch.is_some_and(|(_, left)| left),
                 vfx_time,
             )
+        }
+        if self.parachute.visible() {
+            let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
+            let work = self.last_wa.work;
+            let left = (self.win_x - work.x) as f32 + self.win_w as f32 * 0.5;
+            let layer = self.chute_layer.get_or_insert_with(|| {
+                PixelStage::with_size(STAGE_W + 2 * PAD_X, STAGE_H + PAD_Y)
+            });
+            self.parachute.compose(&mut self.skin_stage, layer,
+                left / lay.px_scale, (work.w as f32 - left) / lay.px_scale);
         }
         is_asleep
     }
@@ -4938,7 +4970,8 @@ impl CompanionState {
         let h = surf.height as f32;
         let now = Instant::now();
         let is_asleep = self.render_skin_stage();
-        self.skin_stage.to_pbgra32(&mut self.pbgra_buf);
+        let chute = self.chute_layer.as_ref().filter(|_| self.parachute.visible());
+        chute.unwrap_or(&self.skin_stage).to_pbgra32(&mut self.pbgra_buf);
 
         // Compute pet stage placement at bottom-center of main window
         let lay = self.pet_stage_layout(w, h);
@@ -4952,12 +4985,22 @@ impl CompanionState {
             achievements::equipped_in(&self.achievements, achievements::EquipSlot::Head),
             !is_asleep && (self.activity.is_music || self.activity.activity == "music" || self.activity.activity == "gaming"),
         ) as f32;
-        let head_top_px = (pet_y + head_top_v * px_scale).round();
+        let head_top_px = if chute.is_some() {
+            (pet_y - PAD_Y as f32 * px_scale).round()
+        } else {
+            (pet_y + head_top_v * px_scale).round()
+        };
 
         surf.begin_draw();
 
         // 1. Draw pet sprite (+ exact v1.8.2 `.pet-wrap.drop-target` cyan Gaussian glow & scale(1.05) on file hover!)
-        if self.drop_glow > 0.001 {
+        if let Some(layer) = chute {
+            let pad_x = (PAD_X as f32 * px_scale).round();
+            let pad_y = (PAD_Y as f32 * px_scale).round();
+            surf.draw_pbgra_nearest(layer.width as u32, layer.height as u32,
+                &self.pbgra_buf, pet_x - pad_x, pet_y - pad_y,
+                draw_w + 2. * pad_x, draw_h + pad_y, 1.);
+        } else if self.drop_glow > 0.001 {
             let gt = self.drop_glow * self.drop_glow * (3.0 - 2.0 * self.drop_glow);
             let scale_mul = 1.0 + 0.05 * gt;
             let eff_w = draw_w * scale_mul;
@@ -5021,7 +5064,7 @@ impl CompanionState {
         // Pet hit box (tight around actual sprite body)
         let body_l = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_left as f32 - 8.0) * px_scale;
         let body_r = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_right as f32 + 8.0) * px_scale;
-        let body_t = (head_top_px - 8.0).max(0.0);
+        let body_t = ((pet_y + head_top_v * px_scale).round() - 8.0).max(0.0);
         let body_b = (pet_y + draw_h).min(h);
         self.hit_zones.push(HitZone {
             rect: UiRect {
@@ -7122,6 +7165,7 @@ mod tests {
         comp.win_y = 400;
         comp.launch_throw_or_drop(wa, -1800.0, 0.0);
         assert!(comp.throw_can_stick, "6-7th throw must arm slime stick");
+        assert!(matches!(comp.parachute, Parachute::Off));
         for _ in 0..20 {
             comp.last_tick_at = Instant::now() - Duration::from_millis(20);
             comp.tick(wa, (500, 500), 0);
@@ -7351,6 +7395,7 @@ mod tests {
         comp.win_x = 1000;
         comp.win_y = 300;
         comp.launch_throw_or_drop(wa, 2400.0, -1400.0);
+        comp.parachute = Parachute::Off; // Exercise the regular bounce path deterministically.
         assert!(comp.flying, "Throw must start flying physics");
         for _ in 0..400 {
             comp.last_tick_at = Instant::now() - Duration::from_millis(16);
@@ -8094,8 +8139,10 @@ fn hub_open_suppresses_spontaneous_speech_and_stays_open() {
         work: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1032 },
     };
     comp.hub_open = true;
-    comp.last_easter_egg = Instant::now() - Duration::from_secs(3600);
-    comp.last_activity_remark = Instant::now() - Duration::from_secs(600);
+    // A freshly booted Windows machine may have less than an hour of uptime.
+    let now = Instant::now();
+    comp.last_easter_egg = now.checked_sub(Duration::from_secs(3600)).unwrap_or(now);
+    comp.last_activity_remark = now.checked_sub(Duration::from_secs(600)).unwrap_or(now);
 
     comp.handle_event(
         AppEvent::AudioBeat(crate::audio_beat::AudioBeatPayload {

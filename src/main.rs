@@ -10,6 +10,7 @@ mod audio_beat;
 mod companion;
 mod clip_slots;
 mod motion;
+mod parachute;
 mod cursor_finder;
 #[cfg_attr(target_os = "macos", path = "macos/d2d.rs")]
 mod d2d;
@@ -1548,6 +1549,7 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_HOTKEY => {
+            activity::shortcut_input();
             let id = wparam.0 as i32;
             if settings_ui::capture_registered_shortcut(id) {
                 return LRESULT(0);
@@ -1767,11 +1769,10 @@ unsafe extern "system" fn main_wnd_proc(
                         app.companion.note_companion_click_down(Instant::now());
                         app.hide_radial_immediate();
                         let cur = win_monitor::get_cursor_pos();
-                        app.companion.motion.trip = None;
                         app.companion.dragging = true;
                         app.companion.drag_moved = false;
                         app.companion.drag_dizzy_triggered = false;
-                        app.companion.flying = false;
+                        app.companion.cancel_flight();
                         app.companion.gravity_dropping = false;
                         app.companion.drag_start_cursor = cur;
                         app.companion.drag_start_win = (app.companion.win_x, app.companion.win_y);

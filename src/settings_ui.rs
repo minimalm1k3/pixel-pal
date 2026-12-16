@@ -3583,12 +3583,23 @@ impl SettingsWindow {
                 i18n::tr(lang, "Звуковые сигналы", "Sound effects"),
                 i18n::tr(
                     lang,
-                    "Сигнал при напоминании, уведомлениях и клике",
-                    "Play a subtle sound for reminders, notifications, and clicks",
+                    "Установите 0 %, чтобы отключить отдельный тип звука",
+                    "Set a volume to 0% to mute that type of sound",
                 ),
                 &mut self.settings.sound_enabled,
                 true,
             );
+            if self.settings.sound_enabled {
+                for (label, volume) in [
+                    (i18n::tr(lang, "Удары и отскоки", "Impacts and bounces"),
+                        &mut self.settings.impact_volume),
+                    (i18n::tr(lang, "Уведомления и напоминания", "Notifications and reminders"),
+                        &mut self.settings.notification_volume),
+                    (i18n::tr(lang, "Клики", "Clicks"), &mut self.settings.click_volume),
+                ] {
+                    changed |= tg_slider_row_u32(ui, pal, label, volume, 0..=100, "%");
+                }
+            }
         });
         if autostart_changed {
             let _ = crate::win_monitor::set_autostart(self.settings.autostart);
@@ -3723,13 +3734,9 @@ impl SettingsWindow {
                     i18n::tr(lang, "Более спокойные движения при работе, звонках и видео", "Gentler motion during work, calls and videos"),
                     &mut self.settings.motion_auto, true);
                 changed |= tg_switch_row(ui, pal,
-                    i18n::tr(lang, "Реагировать на приближение курсора", "React to the cursor"),
-                    i18n::tr(lang, "Жесты при наведении и поглаживании", "Gestures on approach and petting"),
-                    &mut self.settings.motion_cursor, true);
-                changed |= tg_switch_row(ui, pal,
-                    i18n::tr(lang, "Самостоятельные перемещения", "Short walks"),
-                    i18n::tr(lang, "Иногда отходить на ширину тела при приближении курсора и возвращаться", "Sometimes move one body width on approach and return"),
-                    &mut self.settings.motion_walk, self.settings.motion_cursor);
+                    i18n::tr(lang, "Реагировать на поглаживание", "React to petting"),
+                    i18n::tr(lang, "Проведи курсором по питомцу туда и обратно", "Move the pointer back and forth over your pet"),
+                    &mut self.settings.motion_petting, true);
                 self.search.anchor(ui, K::Dock);
                 changed |= tg_switch_row(
                     ui,
@@ -6141,6 +6148,7 @@ impl SettingsWindow {
         if matches!(vk, 0x10 | 0x11 | 0x12 | 0xA0..=0xA5 | 0x5B | 0x5C) {
             return true;
         }
+        crate::activity::shortcut_input();
         // Escape cancels recording and restores active hotkeys
         if vk == 0x1B {
             self.set_recording_hotkey(RecordingHotkey::None);

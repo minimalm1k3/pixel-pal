@@ -33,6 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub struct ActivityPayload {
     pub activity: String,
     pub is_typing: bool,
+    #[serde(skip)]
+    pub typing_cpm: u32,
     pub is_music: bool,
     pub is_watching: bool,
     pub is_cleaning: bool,
@@ -61,6 +63,9 @@ pub struct TypingSession {
 const TYPING_SESSION_GAP: Duration = Duration::from_millis(2500);
 /// Bursts shorter than this are ignored for speed stats.
 const TYPING_SESSION_MIN: Duration = Duration::from_secs(10);
+
+mod typing;
+pub use typing::shortcut_input;
 
 #[derive(Clone, Debug, Default)]
 struct MediaInfo {
@@ -126,13 +131,9 @@ pub fn primary_mouse_seq() -> u64 {
 }
 
 pub struct ActivityTracker {
-    prev_keys: Vec<bool>,
-    last_keypress: Option<Instant>,
-    typing_started_at: Option<Instant>,
-    session_start: Option<Instant>,
-    session_last: Option<Instant>,
-    session_keys: u32,
-    finished_session: Option<TypingSession>,
+    #[cfg(windows)]
+    prev_keys: [bool; TYPING_VKS.len()],
+    typing: typing::Meter,
     last_recycle_items: Option<i64>,
     cleaning_until: Option<Instant>,
     cached_media: MediaInfo,
@@ -144,28 +145,25 @@ pub struct ActivityTracker {
 
 impl ActivityTracker {
     pub fn new() -> Self {
+        #[cfg(windows)]
+        let mut prev_keys = [false; TYPING_VKS.len()];
         // Prime GetAsyncKeyState low-order "pressed since last call" bits once on startup.
         #[cfg(windows)]
         if !cfg!(test) {
             unsafe {
-                for &vk in TYPING_VKS
-                    .iter()
-                    .chain(EXPLICIT_NON_TYPING_VKS.iter())
-                    .chain(PRIMARY_MOUSE_VKS.iter())
-                {
+                for (down, &vk) in prev_keys.iter_mut().zip(TYPING_VKS) {
+                    *down = GetAsyncKeyState(vk) < 0;
+                }
+                for &vk in EXPLICIT_NON_TYPING_VKS.iter().chain(PRIMARY_MOUSE_VKS) {
                     let _ = GetAsyncKeyState(vk);
                 }
             }
         }
         let initial_items = query_recycle_bin_count();
         Self {
-            prev_keys: vec![false; TYPING_VKS.len()],
-            last_keypress: None,
-            typing_started_at: None,
-            session_start: None,
-            session_last: None,
-            session_keys: 0,
-            finished_session: None,
+            #[cfg(windows)]
+            prev_keys,
+            typing: typing::Meter::default(),
             last_recycle_items: initial_items,
             cleaning_until: None,
             cached_media: MediaInfo::default(),
@@ -179,84 +177,42 @@ impl ActivityTracker {
     /// Call every ~50ms to detect key press edges cleanly without hooks or keylogging.
     pub fn poll_keyboard(&mut self) {
         #[cfg(windows)]
-        let (pressed_now, presses, any_explicit, any_primary_mouse) = {
-        let mut pressed_now = false;
-        let mut presses: u32 = 0;
-        let mut any_explicit = false;
-        let mut any_primary_mouse = false;
-        unsafe {
-            for (idx, &vk) in TYPING_VKS.iter().enumerate() {
-                let state = GetAsyncKeyState(vk) as u16;
-                let is_down = (state & 0x8000) != 0;
-                if is_down || (state & 0x0001) != 0 {
-                    any_explicit = true;
+        let (presses, modified, any_explicit, any_primary_mouse) = {
+            let mut presses = 0;
+            let mut modified = false;
+            let mut explicit = false;
+            let mut primary = false;
+            unsafe {
+                for (down, &vk) in self.prev_keys.iter_mut().zip(TYPING_VKS) {
+                    let state = GetAsyncKeyState(vk) as u16;
+                    explicit |= state & 0x8001 != 0;
+                    presses += typing::press_edge(down, state);
                 }
-                if is_down && !self.prev_keys[idx] {
-                    pressed_now = true;
-                    presses += 1;
+                for &vk in EXPLICIT_NON_TYPING_VKS {
+                    let active = GetAsyncKeyState(vk) as u16 & 0x8001 != 0;
+                    explicit |= active;
+                    // Ctrl, Alt, Win. Shift alone is ordinary capitalized text.
+                    modified |= active && matches!(vk, 0x11 | 0x12 | 0x5B | 0x5C);
                 }
-                self.prev_keys[idx] = is_down;
-            }
-            for &vk in EXPLICIT_NON_TYPING_VKS {
-                let state = GetAsyncKeyState(vk) as u16;
-                if (state & 0x8001) != 0 {
-                    any_explicit = true;
+                for &vk in PRIMARY_MOUSE_VKS {
+                    primary |= GetAsyncKeyState(vk) as u16 & 0x8001 != 0;
                 }
             }
-            for &vk in PRIMARY_MOUSE_VKS {
-                let state = GetAsyncKeyState(vk) as u16;
-                if (state & 0x8001) != 0 {
-                    any_primary_mouse = true;
-                }
-            }
-        }
-        (pressed_now, presses, any_explicit, any_primary_mouse)
+            (presses, modified, explicit, primary)
         };
         #[cfg(target_os = "macos")]
-        let (pressed_now, presses, any_explicit, any_primary_mouse) = crate::macos::input_counts();
+        let (presses, modified, any_explicit, any_primary_mouse) = crate::macos::input_counts();
         if any_explicit {
             EXPLICIT_INPUT_SEQ.fetch_add(1, Ordering::Relaxed);
         }
         if any_primary_mouse {
             PRIMARY_MOUSE_SEQ.fetch_add(1, Ordering::Relaxed);
         }
-        let now = Instant::now();
-        // Close the speed-measurement session after a pause.
-        if let (Some(start), Some(last)) = (self.session_start, self.session_last) {
-            if now.duration_since(last) > TYPING_SESSION_GAP {
-                let dur = last.duration_since(start);
-                if dur >= TYPING_SESSION_MIN && self.session_keys >= 20 {
-                    self.finished_session = Some(TypingSession {
-                        keys: self.session_keys,
-                        duration_ms: dur.as_millis() as u64,
-                    });
-                }
-                self.session_start = None;
-                self.session_last = None;
-                self.session_keys = 0;
-            }
-        }
-        if pressed_now {
-            if self.session_start.is_none() {
-                self.session_start = Some(now);
-            }
-            self.session_last = Some(now);
-            self.session_keys = self.session_keys.saturating_add(presses);
-
-            let continuing = self
-                .last_keypress
-                .map(|prev| now.duration_since(prev) <= Duration::from_millis(1800))
-                .unwrap_or(false);
-            if !continuing || self.typing_started_at.is_none() {
-                self.typing_started_at = Some(now);
-            }
-            self.last_keypress = Some(now);
-        }
+        self.typing.poll(Instant::now(), presses, modified);
     }
 
-    /// Returns a typing burst that just ended (>=10s), if any.
     pub fn take_typing_session(&mut self) -> Option<TypingSession> {
-        self.finished_session.take()
+        self.typing.finished.take()
     }
 
     /// Evaluate current user activity snapshot (call every ~300-500ms).
@@ -294,19 +250,8 @@ impl ActivityTracker {
             self.cached_mic_in_call = is_call_mic_active();
         }
 
-        let recently_pressed = self
-            .last_keypress
-            .map(|t| now.duration_since(t) <= Duration::from_millis(1800))
-            .unwrap_or(false);
-        if !recently_pressed {
-            self.typing_started_at = None;
-        }
-        // Only trigger typing animation after 2+ seconds of sustained typing!
-        let is_typing = recently_pressed
-            && self
-                .typing_started_at
-                .map(|start| now.duration_since(start) >= Duration::from_secs(2))
-                .unwrap_or(false);
+        let typing_cpm = self.typing.live_cpm(now);
+        let is_typing = typing_cpm != 0;
 
         let is_cleaning = self
             .cleaning_until
@@ -372,6 +317,7 @@ impl ActivityTracker {
         ActivityPayload {
             activity: activity.to_string(),
             is_typing,
+            typing_cpm,
             is_music,
             is_watching,
             is_cleaning,

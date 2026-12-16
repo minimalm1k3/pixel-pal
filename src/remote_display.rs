@@ -547,7 +547,7 @@ impl RemoteServerHandle {
         }
     }
 
-    pub fn push_sound(&self, kind: SoundKind) {
+    pub fn push_sound(&self, kind: SoundKind, volume: u32) {
         if !self.is_connected() {
             return;
         }
@@ -560,7 +560,7 @@ impl RemoteServerHandle {
             SoundKind::BounceSoft | SoundKind::SlimePeel => "bounce_soft",
             SoundKind::BounceHard | SoundKind::SlimeStick => "bounce_hard",
         };
-        let msg = format!("{{\"type\":\"sound\",\"kind\":\"{kind_str}\"}}");
+        let msg = format!("{{\"type\":\"sound\",\"kind\":\"{kind_str}\",\"volume\":{volume}}}");
         if let Ok(mut ob) = self.outbox.lock() {
             if ob.pending_sounds.len() < 8 {
                 ob.pending_sounds.push_back(msg);

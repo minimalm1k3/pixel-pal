@@ -667,12 +667,16 @@ pub struct PixelStage {
 
 impl PixelStage {
     pub fn new() -> Self {
+        Self::with_size(STAGE_W, STAGE_H)
+    }
+
+    pub(crate) fn with_size(width: usize, height: usize) -> Self {
         Self {
             layer: Vec::new(),
-            width: STAGE_W,
-            height: STAGE_H,
-            pixels: vec![Rgba::TRANSPARENT; STAGE_W * STAGE_H],
-            clip_max_y: STAGE_H as i32,
+            width,
+            height,
+            pixels: vec![Rgba::TRANSPARENT; width * height],
+            clip_max_y: height as i32,
         }
     }
 
@@ -861,9 +865,9 @@ impl PixelStage {
         out
     }
 
-    /// Exports the 180x158 stage as premultiplied BGRA32 (PBGRA) for Direct2D IWICBitmap.
+    /// Exports this stage as premultiplied BGRA32 (PBGRA) for Direct2D IWICBitmap.
     pub fn to_pbgra32(&self, out: &mut Vec<u8>) {
-        out.resize(STAGE_W * STAGE_H * 4, 0);
+        out.resize(self.pixels.len() * 4, 0);
         for (i, px) in self.pixels.iter().enumerate() {
             let a = px.3 as u32;
             let o = i * 4;
@@ -3289,39 +3293,17 @@ fn draw_wall_slime_front(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::skins::{load_all_skins, validate_skin_json};
+    use crate::skins::{builtin_ids, load_single_skin};
 
-    fn load_10_audit_skins() -> Vec<(String, CompiledSkin)> {
-        let mut out = Vec::new();
-        for rec in load_all_skins() {
-            if rec.builtin {
-                out.push((rec.id.clone(), CompiledSkin::compile(rec.skin)));
-            }
-        }
-        let custom_dir = std::path::Path::new("custom-skins");
-        if let Ok(entries) = std::fs::read_dir(custom_dir) {
-            let mut paths: Vec<_> = entries
-                .flatten()
-                .map(|e| e.path())
-                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-                .collect();
-            paths.sort();
-            for p in paths {
-                if let Ok(raw) = std::fs::read_to_string(&p) {
-                    let res = validate_skin_json(&raw);
-                    assert!(res.valid, "custom skin {:?} invalid: {:?}", p, res.errors);
-                    let skin = Arc::new(res.skin.unwrap());
-                    out.push((skin.id.clone(), CompiledSkin::compile(skin)));
-                }
-            }
-        }
-        out
+    fn audit_skins() -> Vec<(String, CompiledSkin)> {
+        builtin_ids()
+            .map(|id| (id.to_owned(), CompiledSkin::compile(load_single_skin(id))))
+            .collect()
     }
 
     #[test]
     fn six_legacy_items_fit_all_10_skins_within_stage() {
-        let skins = load_10_audit_skins();
-        assert!(skins.len() >= 5, "expected built-in skins");
+        let skins = audit_skins();
         let items = ["crown", "night_cap", "halo", "top_hat", "gold_headphones", "deal_glasses"];
         let mut stage = PixelStage::new();
         for (sid, comp) in &skins {
@@ -3385,7 +3367,7 @@ mod tests {
 
     #[test]
     fn all_49_item_sprites_compile_and_render_on_all_10_skins() {
-        let skins = load_10_audit_skins();
+        let skins = audit_skins();
         let non_aura: Vec<_> = achievements::ITEMS
             .iter()
             .filter(|it| it.slot != EquipSlot::Aura)
