@@ -959,40 +959,6 @@ pub static DEFAULT_ACTIVITY_SPRITES: LazyLock<HashMap<&'static str, SpriteDef>> 
         );
 
         m.insert(
-            "propPillow",
-            make_sprite(
-                &[
-                    ("k", "propInk"),
-                    ("w", "propWhite"),
-                    ("p", "propPaper"),
-                    ("b", "propNightHi"),
-                    ("n", "propNight"),
-                ],
-                [46, 6],
-                &[(
-                    "on",
-                    pad_rows(
-                        &[
-                            "......kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk......",
-                            "...kkkwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwkkk...",
-                            "..kwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwk..",
-                            ".kwwbbbbwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwbbbbwwk.",
-                            "kwwbbnnbbwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwbbnnbbwwk",
-                            "kwwbbbbwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwwbbbbwwk",
-                            "kwwwwwwwwppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppwwwwwwwwwwk",
-                            "kwwwwppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppwwwwwwk",
-                            ".kwwppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppwwk.",
-                            "..kppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppk..",
-                            "...kkkppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppkkk...",
-                            "......kkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkkk......",
-                        ],
-                        92,
-                    ),
-                )],
-            ),
-        );
-
-        m.insert(
             "propHandheld",
             make_sprite(
                 &[

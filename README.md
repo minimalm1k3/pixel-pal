@@ -39,7 +39,7 @@ Pixel Pal sits on top of your windows, follows your cursor with its eyes and kee
 
 ### It has its own life
 
-- When you're idle, it plays little scenes: drinks coffee, chases a butterfly, juggles, reads, plays a handheld console or naps on a pillow.
+- When you're idle, it plays little scenes: drinks coffee, chases a butterfly, juggles, reads, plays a handheld console or takes a nap.
 - It notices your habits: running off from work to YouTube, long late-night sessions, frantic window switching.
 - You can grab it and shake it until it gets dizzy, or throw it across the screen and watch it bounce. With taskbar docking on, a high throw sometimes opens a parachute for a soft landing.
 - Poke it too often and it gets even. It might eat your cursor, run away, shrink, fake a blue screen or go on strike.

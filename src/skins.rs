@@ -522,7 +522,7 @@ Read my message and any attached images, then return ONE valid JSON file that dr
 ### How to work
 1. Return just one complete JSON object, preferably as a downloadable <id>.json.
 2. Pick sensible defaults when details are missing.
-3. **If you can run code (Python/JS)**, build the sprite matrices with code on a coarse grid (e.g. ~56x44 logical pixels scaled 2x2 to ~112x88) and programmatically verify BEFORE replying: equal row lengths in every frame, every non-"." character declared in "keys", all color names defined in "colors" as "#RRGGBB", anchors valid, every "eyeL" frame listed in "eyes.frames", and all 3 pupil sizes ("S", "M", "L") staying inside the eye when their center is anywhere in "box".
+3. **If you can run code (Python/JS)**, build the sprite matrices with code on a coarse grid (e.g. ~56x44 logical pixels scaled 2x2 to ~112x88) and programmatically verify BEFORE replying: equal row lengths in every frame, every non-"." character declared in "keys", all color names defined in "colors" as "#RRGGBB", anchors valid, every "eyeL" frame listed in "eyes.frames", all 17 eye frames and all 14 mouth frames present and visibly different from each other, and all 3 pupil sizes ("S", "M", "L") staying inside the eye when their center is anywhere in "box".
 4. If I paste validation errors back, fix only those and return the full valid JSON.
 
 ### Technical specification ("companion-skin/1")
@@ -532,13 +532,21 @@ Read my message and any attached images, then return ONE valid JSON file that dr
   - Required additional animation frames: "idle2" (breathing, alternates with "base"), "bounce", "happy", "sleep", "angry" (alternates with "bounce"). Keep the feet on the same row in every frame.
 - Eyes: "eyeL" (anchor at eye center) and "eyeR": { "mirror": "eyeL" }.
   - Default eye offsets are (-33, -7) and (+33, -7); customize via "layout": { "eyeOffset": [dx, dy], "mouthOffset": [0, my] }.
-  - Required eye frames: "open", "half", "shut". Recommended: "wide", "happy", "angry", "sad", "heart", "star", "glitch".
-  - Optional "frontL" + "frontR": { "mirror": "frontL" }: eyelids drawn over the pupils. Same size, anchor and frame names as "eyeL"; leave frames without eyelids fully transparent.
+  - Draw ALL 17 eye frames. Each one is a separate emotion, so each must look different; a missing frame falls back to a plain eye and the emotion is lost:
+    "open"; "half" (blink, tired); "shut"; "wide" (surprised: bigger eye); "happy" (upward arcs ^ ^); "star" (excited); "heart" (in love);
+    "angry" (eyelid slopes down to the nose); "sad" (eyelid slopes down to the outer side); "bored" (heavy flat eyelid over half of the eye);
+    "think" (one eyelid half-closed, the other eye fully open); "focus" (slightly angled upper eyelid plus a raised lower one); "suspicious" (narrow slit between two flat eyelids);
+    "lid30" (smug: relaxed eyelid over the top third); "sleepy" (closed, curved down); "spiral" (dizzy); "glitch" (broken screen stripes).
+  - "frontL" + "frontR": eyelids drawn over the pupils. Same size, anchor and frame names as "eyeL"; include EVERY frame name and leave the ones without eyelids fully transparent.
+    Draw eyelids here, not in "eyeL": "half", "angry", "sad", "bored", "think", "focus", "suspicious", "lid30" usually reuse the "open" eye plus an eyelid in the body color with a dark 2 px edge.
+    "frontR": { "mirror": "frontL" } is enough unless the eyes differ. For a raised eyebrow in "think", write "frontR" out in full: mirrored rows, mirrored anchor x, and a transparent "think".
 - Pupils: "pupil" sprite with 3 sizes: "S", "M", "L" (anchor at pupil center).
 - REQUIRED top-level "eyes" object. Without it the pet never blinks and its eyes never change with emotions. "eyes.frames" must list EVERY frame of "eyeL":
-  - open-eye frames: { "pupil": "auto", "box": [x0, y0, x1, y1] }, where "box" is the area the pupil CENTER may move in, in "eyeL" sprite pixels. Keep it small enough that the "L" pupil stays inside the eye (and below the eyelid for "half", "angry", "sad").
-  - frames without a pupil ("shut", "happy", "heart", "star", "glitch"): { "pupil": null }.
-- Mouth: "mouth" sprite with frames: "neutral" (required), "happy", "grin", "frown", "flat", "small", "o", "talkA", "talkB".
+  - open-eye frames: { "pupil": "auto", "box": [x0, y0, x1, y1] }, where "box" is the area the pupil CENTER may move in, in "eyeL" sprite pixels. Keep it small enough that the "L" pupil stays inside the eye and below the eyelid in every frame that has one.
+  - frames without a pupil ("shut", "happy", "heart", "star", "glitch", "spiral", "sleepy"): { "pupil": null }.
+- Mouth: one "mouth" sprite. Draw ALL 14 frames, each different: "neutral", "happy" (smile), "grin" (open, teeth), "o" (surprised), "frown" (angry), "sad" (wobbly or trembling), "flat" (bored),
+  "hmm" (crooked, thinking), "whistle" (small pursed, off-center), "dizzy" (wavy, tongue out), "yawn" (wide open, the largest), "asleep" (tiny relaxed), "talkA", "talkB" (two different talking shapes). "small" is an optional spare.
+- Pixel Pal itself draws tears, sweat, hearts, sparkles, blush, "Z" letters and the sleeping bubble. Do NOT draw them into the eyes, mouth or body. Do NOT draw a pillow or a bed: the pet sleeps on the ground.
 - Optional "attach" object to fine-tune accessory slot anchors (relative to head center `(0, 0)`, coordinates in `[-90, 90]`):
   `"attach": { "head": [0, -36], "hand": [52, 22], "back": [0, 4] }` (any field may be omitted; Pixel Pal computes defaults from the silhouette automatically).
 - If you draw "headphones", also add top-level "headphones": "headphones", otherwise they are never shown.
@@ -564,6 +572,9 @@ Read my message and any attached images, then return ONE valid JSON file that dr
       "open": { "pupil": "auto", "box": [9, 9, 11, 15] }, "wide": { "pupil": "auto", "box": [7, 9, 13, 15] },
       "half": { "pupil": "auto", "box": [9, 12, 11, 15] }, "angry": { "pupil": "auto", "box": [9, 11, 11, 15] },
       "sad": { "pupil": "auto", "box": [9, 11, 11, 15] }, "shut": { "pupil": null }, "happy": { "pupil": null },
+      "bored": { "pupil": "auto", "box": [9, 13, 11, 15] }, "think": { "pupil": "auto", "box": [9, 12, 11, 15] },
+      "focus": { "pupil": "auto", "box": [9, 13, 11, 13] }, "suspicious": { "pupil": "auto", "box": [9, 13, 11, 13] },
+      "lid30": { "pupil": "auto", "box": [9, 11, 11, 15] }, "sleepy": { "pupil": null }, "spiral": { "pupil": null },
       "heart": { "pupil": null }, "star": { "pupil": null }, "glitch": { "pupil": null }
     }
   }
@@ -590,6 +601,9 @@ Personality (one): @traits
 Numeric personality and physics values range from 0 to 1. Up to 16 parts in drawing order.
 pivot = sprite pixel, offset = pivot location relative to faceBase anchor (+x right, +y down).
 layer = behind or front. Part motion = rotate (degrees), slide, lift, wave (pixels) or pulse (opacity).
+The pet always stays upright when thrown: never draw an upside-down or rotated body frame.
+For a hard body (pot, box, device, stone) avoid moves that bend its bottom edge: wave, trail, dance, step, hug, curl, tuck,
+knot, tiptoe, flutter, creep, fold, ripple, sink, and the styles bouncy, floating and tentacled.
 Amplitude 0..32, periodMs 100..60000, phase in degrees -360..360. Stagger symmetric parts.
 Sequences use 1..64 existing faceBase frame names, frameMs 30..2000, repeats 1..16,
 transitionMs 100..300. Use distinct sequence names, never override built-in moves.
@@ -669,5 +683,9 @@ mod tests {
         let frames = eyes.frames.unwrap();
         assert_eq!(frames["open"].box_rect, Some([9, 9, 11, 15]));
         assert_eq!(frames["shut"].pupil, None);
+        assert_eq!(frames.len(), 17);
+        for name in frames.keys() {
+            assert!(SKIN_PROMPT.matches(&format!("\"{name}\"")).count() > 1, "{name}");
+        }
     }
 }

@@ -1969,7 +1969,6 @@ impl SettingsWindow {
         let mut blush_alpha = 0.0f32;
         let mut idle_scene = crate::skin_engine::IdleSceneKind::None;
         let mut butterfly_pos: Option<[i32; 2]> = None;
-        let mut show_pillow = false;
 
         match self.studio_mood {
             CompanionMood::Happy => {
@@ -2007,7 +2006,6 @@ impl SettingsWindow {
             CompanionMood::Sleepy => {
                 bob_y = ((t * 1.8).sin() * 1.0).round();
                 body_frame = "sleep";
-                show_pillow = true;
             }
             _ => {}
         }
@@ -2022,7 +2020,6 @@ impl SettingsWindow {
         st.idle_scene = idle_scene;
         st.scene_progress = (t * 0.2).fract();
         st.butterfly_pos = butterfly_pos;
-        st.show_pillow = show_pillow;
 
         let elapsed = t - self.studio_since;
         if elapsed >= 3. { self.studio_gesture = false; }

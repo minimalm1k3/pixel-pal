@@ -77,7 +77,7 @@ pub enum IdleSceneKind {
     WaveHello,
     ReadingChill,
     GamingHandheld,
-    NapPillow,
+    Nap,
     Fishing,
     Drawing,
     PaperPlane,
@@ -146,7 +146,6 @@ pub struct RenderState {
     pub petting_level: f32,
     pub vfx_time: f32,
     pub show_shadow: bool,
-    pub show_pillow: bool,
     pub docked_floor: bool,
     pub prefer_left: bool,
     pub activity: String,
@@ -199,7 +198,6 @@ impl Default for RenderState {
             petting_level: 0.0,
             vfx_time: 0.0,
             show_shadow: true,
-            show_pillow: false,
             docked_floor: false,
             prefer_left: false,
             activity: "idle".to_string(),
@@ -1477,10 +1475,9 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
 
     let scene = state.idle_scene;
     let scene_p = state.scene_progress.clamp(0.0, 1.0);
-    let draw_pillow = state.show_pillow || scene == IdleSceneKind::NapPillow;
 
     // 0. Ground shadow
-    if state.show_shadow && !draw_pillow && !state.docked_floor {
+    if state.show_shadow && !state.docked_floor {
         let lift_px = (-bob_y).max(0) as f32;
         let s_scale = (1.0 - lift_px * 0.025).max(0.6);
         let s_alpha = (0.22 - lift_px * 0.008).max(0.08);
@@ -1500,18 +1497,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         }
     }
 
-    // 0.5. Pillow & stroll dust puffs
-    if draw_pillow {
-        let pillow_sp = compiled.get_prop("propPillow");
-        let py = clamp_prop_y(
-            state.docked_floor,
-            foot_floor_y,
-            pillow_sp,
-            (base_body_bottom - 2).min(STAGE_H as i32 - 12),
-        );
-        stage.draw_sprite(pillow_sp, "on", STAGE_CX + walk_x, py, None, 1.0, 0.0, vfx_time);
-    }
-
+    // 0.5. Stroll dust puffs
     if scene == IdleSceneKind::Stroll && state.stroll_dir != 0 {
         let dust_phase = if ((vfx_time * 7.0) as i32) % 2 == 0 { "a" } else { "b" };
         let dust_x = cx - state.stroll_dir * (body_half_w.min(42) + 4);

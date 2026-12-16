@@ -2872,7 +2872,7 @@ impl CompanionState {
                     (IdleSceneKind::WaveHello, 4600),
                     (IdleSceneKind::ReadingChill, 6200),
                     (IdleSceneKind::GamingHandheld, 6000),
-                    (IdleSceneKind::NapPillow, 7200),
+                    (IdleSceneKind::Nap, 7200),
                 ];
                 const FRIEND_POOL: &[(IdleSceneKind, u64)] = &[
                     (IdleSceneKind::CoffeeBreak, 6400),
@@ -2882,7 +2882,7 @@ impl CompanionState {
                     (IdleSceneKind::WaveHello, 4600),
                     (IdleSceneKind::ReadingChill, 6200),
                     (IdleSceneKind::GamingHandheld, 6000),
-                    (IdleSceneKind::NapPillow, 7200),
+                    (IdleSceneKind::Nap, 7200),
                     (IdleSceneKind::Fishing, 6800),
                     (IdleSceneKind::Drawing, 6600),
                     (IdleSceneKind::PaperPlane, 5400),
@@ -3015,7 +3015,7 @@ impl CompanionState {
                             }
                         }
                     }
-                    IdleSceneKind::NapPillow => {
+                    IdleSceneKind::Nap => {
                         if p < 0.82 {
                             self.scene_mood = Some(CompanionMood::Sleepy);
                             self.scene_body_frame = Some("sleep");
@@ -4566,7 +4566,6 @@ impl CompanionState {
             petting_level: if self.motion.anim.cue.event == "petting" { 1.0 } else { 0.0 },
             vfx_time,
             show_shadow: !self.dragging && self.stuck_wall.is_none(),
-            show_pillow: (is_asleep || self.idle_scene == IdleSceneKind::NapPillow) && self.stuck_wall.is_none(),
             docked_floor: self.settings.dock_to_taskbar
                 && !self.dragging
                 && !self.flying

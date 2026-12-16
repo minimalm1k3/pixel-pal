@@ -112,7 +112,7 @@ pub const EVENTS: &[(&str, &str, &str)] = &[
     ("butterfly", "Бабочка", "Butterfly"),
     ("juggle", "Жонглирование", "Juggle"),
     ("hello", "Приветствие", "Hello"),
-    ("nap", "Подушка", "Pillow"),
+    ("nap", "Дремота", "Nap"),
     ("fish", "Рыбалка", "Fishing"),
     ("draw", "Рисование", "Drawing"),
     ("plane", "Самолётик", "Paper plane"),
@@ -130,7 +130,7 @@ pub fn scene(s: IdleSceneKind) -> &'static str {
         WaveHello => "hello",
         ReadingChill => "reading",
         GamingHandheld => "gaming",
-        NapPillow => "nap",
+        Nap => "nap",
         Fishing => "fish",
         Drawing => "draw",
         PaperPlane => "plane",
@@ -516,13 +516,7 @@ impl Pose {
                 a.squash = 0.14;
                 a.tilt = 0.21 * v
             }
-            "spin" => {
-                a.angle = if c.event == "throw" {
-                    phase * d
-                } else {
-                    0.32 * v
-                }
-            }
+            "spin" => a.angle = 0.32 * v,
             "pulse" => {
                 a.glow = 0.45 + 0.45 * v;
                 a.squash = 0.065 * u
@@ -531,7 +525,8 @@ impl Pose {
             "heart" => a.heart = 1.,
             "spark" => {
                 a.spark = 1.;
-                a.angle = phase * d
+                // Pets stay upright when thrown.
+                a.angle = if c.event == "throw" { 0. } else { phase * d }
             }
             "heat" => {
                 a.hot = 0.5 + 0.3 * v;
@@ -633,9 +628,6 @@ impl Pose {
         }
         let mut out = Self::default();
         out.smooth(a, g.min(1.5));
-        if matches!(action, "spark" | "spin") && c.event == "throw" {
-            out.angle = a.angle
-        }
         out
     }
 }
@@ -851,7 +843,7 @@ impl Animation {
         }
     }
     // Inverse nearest-neighbour mapping keeps face, headwear and equipment registered.
-    // The background buffer retains the floor shadow, pillow and particles.
+    // The background buffer retains the floor shadow and particles.
     pub fn composite(
         &self,
         stage: &mut PixelStage,
@@ -1060,12 +1052,7 @@ impl Runtime {
             .sequences
             .get(p.action(c))
             .map_or(180., |s| s.transition_ms as f32);
-        if event != "throw" {
-            self.anim.pose.angle = (self.anim.pose.angle + TAU * 0.5).rem_euclid(TAU) - TAU * 0.5
-        }
-        if event == "throw" && target.angle.abs() > 0.5 {
-            self.anim.pose.angle = target.angle
-        }
+        self.anim.pose.angle = (self.anim.pose.angle + TAU * 0.5).rem_euclid(TAU) - TAU * 0.5;
         self.anim.pose.smooth(target, 1. - (-dt * 3000. / ms).exp());
     }
 }
@@ -1312,7 +1299,7 @@ pub fn preview(st: &mut crate::skin_engine::RenderState, skin: &CompiledSkin, cu
         "hello" => st.idle_scene = WaveHello,
         "reading" => st.idle_scene = ReadingChill,
         "gaming" => st.idle_scene = GamingHandheld,
-        "nap" => st.idle_scene = NapPillow,
+        "nap" => st.idle_scene = Nap,
         "fish" => st.idle_scene = Fishing,
         "draw" => st.idle_scene = Drawing,
         "plane" => st.idle_scene = PaperPlane,
@@ -1336,6 +1323,23 @@ mod tests {
         win_monitor::MonitorRect,
     };
     use crate::skins::builtin_ids;
+    #[test]
+    fn throws_never_flip() {
+        for id in builtin_ids() {
+            let mut p = load_single_skin(id).motion.clone().unwrap();
+            for action in MOVES {
+                p.reactions.insert("throw".into(), vec![(*action).into()]);
+                for i in 0..80 {
+                    for dir in [-1., 1.] {
+                        let age = i as f32 * 0.05;
+                        let cue = Cue { event: "throw", age, dir, speed: 1., gain: 1., ..Default::default() };
+                        let pose = Pose::sample(&p, cue, age);
+                        assert!(pose.angle.abs() < 0.8, "{id} {action}: {}", pose.angle);
+                    }
+                }
+            }
+        }
+    }
     #[test]
     fn old_settings_skin_and_prompt() {
         let mut json = serde_json::to_value(AppSettings::default()).unwrap();
