@@ -98,7 +98,7 @@ $gradle = (Get-ChildItem "$env:USERPROFILE\.gradle\wrapper\dists\*\*\*\bin\gradl
 
 ### Release process
 
-- Major/minor releases (`vX.Y.0`) use fantasy villain codenames (e.g. `Pixel Pal v2.3.0 — Саурон`); patch releases use `Pixel Pal vX.Y.Z`.
+- Major/minor releases (`vX.Y.0`) use fantasy villain codenames, with the release title in English (e.g. `Pixel Pal v2.3.0 — Sauron`); patch releases use `Pixel Pal vX.Y.Z`.
 - Windows and macOS release files come from GitHub Actions (`build.yml`).
 
 1. Bump versions (see "Version alignment"), run the validation above, commit `Release vX.Y.Z: ...` and push `main`. Wait for the `Build` workflow to pass.
