@@ -221,15 +221,13 @@ impl Desktop {
         })
     }
     fn hide_radial(&mut self) {
-        self.radial.progress = 0.;
-        self.radial.hovered_action = None;
-        self.radial.pressed_action = None;
+        self.radial.reset();
         self.pet.hovered_radial = false;
+        self.pet.radial_bridge = false;
         LayeredSurface::hide(2);
     }
     fn area(&self) -> MonitorWorkArea {
-        let c = &self.pet;
-        win_monitor::area(c.win_x + c.win_w / 2, c.win_y + c.win_h / 2)
+        self.pet.pet_work_area()
     }
     fn open(&mut self, tab: Option<&str>, files: Option<file_actions::DropMenu>) {
         if tab == Some("quick") {
@@ -437,7 +435,7 @@ impl Desktop {
             .rev()
             .find(|z| {
                 z.rect
-                    .contains((p.0 - c.win_x) as f32, (p.1 - c.win_y) as f32)
+                    .contains((p.0 - c.main_surface_x()) as f32, (p.1 - c.win_y) as f32)
             })
             .map(|z| z.action.clone())
     }
@@ -455,10 +453,9 @@ impl Desktop {
             1 => match hit {
                 Some(HitAction::PetBody) => {
                     c.note_companion_click_down(Instant::now());
-                    r.progress = 0.;
-                    r.hovered_action = None;
-                    r.pressed_action = None;
+                    r.reset();
                     c.hovered_radial = false;
+                    c.radial_bridge = false;
                     LayeredSurface::hide(2);
                     c.dragging = true;
                     c.drag_moved = false;
@@ -517,10 +514,9 @@ impl Desktop {
                     c.radial_suppressed = true;
                     c.set_hovered_pet(false);
                     c.hovered_radial = false;
+                    c.radial_bridge = false;
                     c.hover_leave_at = None;
-                    r.progress = 0.;
-                    r.hovered_action = None;
-                    r.pressed_action = None;
+                    r.reset();
                     LayeredSurface::hide(2);
                     c.on_pet_poke(wa)
                 }
@@ -532,10 +528,9 @@ impl Desktop {
                 c.note_companion_right_click_up(Instant::now());
                 c.hub_open = !c.hub_open;
                 if c.hub_open {
-                    r.progress = 0.;
-                    r.hovered_action = None;
-                    r.pressed_action = None;
+                    r.reset();
                     c.hovered_radial = false;
+                    c.radial_bridge = false;
                     LayeredSurface::hide(2);
                     c.bubbles.retain(|b| b.is_break);
                     c.hub_scroll = 0.;
@@ -591,7 +586,7 @@ impl Desktop {
         );
         c.cursor_local = hit
             .as_ref()
-            .map(|_| ((p.0 - c.win_x) as f32, (p.1 - c.win_y) as f32));
+            .map(|_| ((p.0 - c.main_surface_x()) as f32, (p.1 - c.win_y) as f32));
         c.set_bubble_hovered(matches!(
             hit,
             Some(
@@ -606,6 +601,7 @@ impl Desktop {
             .hit_test((p.0 - r.win_x) as f32, (p.1 - r.win_y) as f32)
             .filter(|_| r.progress > 0.1);
         c.hovered_radial = r.hovered_action.is_some();
+        c.update_radial_bridge(r, p);
         if !over {
             c.radial_suppressed = false
         }
@@ -657,7 +653,8 @@ impl Desktop {
             s.pos_y = c.settings.pos_y;
         }
         let hidden = c.is_desktop_hidden();
-        let scale = scale_at(c.win_x + c.win_w / 2, c.win_y + c.win_h / 2);
+        let (cx, cy, ..) = c.pet_screen_bounds();
+        let scale = scale_at(cx, cy);
         let scale_changed = self.main.sync_scale(&self.ctx, scale)
             | self.hud.sync_scale(&self.ctx, scale)
             | self.menu.sync_scale(&self.ctx, scale);
@@ -676,7 +673,7 @@ impl Desktop {
             if redraw
                 && self
                     .main
-                    .resize_scaled(&self.ctx, c.win_w, c.win_h, scale)
+                    .resize_scaled(&self.ctx, c.win_w, c.main_surface_height(), scale)
                     .is_ok()
             {
                 c.render_main(&self.ctx, &mut self.main);
@@ -685,7 +682,7 @@ impl Desktop {
             if redraw || interactive != self.interactive {
                 self.interactive = interactive;
                 self.main
-                    .present(0, c.win_x, c.win_y, c.settings.opacity as f32, interactive);
+                    .present(0, c.main_surface_x(), c.win_y, c.settings.opacity as f32, interactive);
             }
             if interactive || c.hovered_radial {
                 let cursor_kind = if c.hovered_radial {
@@ -694,7 +691,7 @@ impl Desktop {
                     match hit {
                         Some(HitAction::HubResize(HubResizeDir::N)) => 3,
                         Some(HitAction::HubResize(
-                            HubResizeDir::W | HubResizeDir::E | HubResizeDir::NW | HubResizeDir::NE | HubResizeDir::SW,
+                            HubResizeDir::W | HubResizeDir::E | HubResizeDir::NW | HubResizeDir::NE | HubResizeDir::SW | HubResizeDir::SE,
                         )) => 4,
                         Some(
                             HitAction::BubbleClose(_)
@@ -909,7 +906,7 @@ extern "C" fn rust_interval() -> u32 {
             .and_then(|state| {
                 state.as_ref().map(|app| {
                     app.pet
-                        .frame_interval(app.finder.fast(), app.radial.progress)
+                        .frame_interval(app.finder.fast(), &app.radial)
                 })
             })
             .unwrap_or(55)

@@ -23,6 +23,14 @@ pub enum RadialAction {
     Reminder,
 }
 
+const ACTIONS: [RadialAction; 5] = [
+    RadialAction::AwayBreak,
+    RadialAction::Reminder,
+    RadialAction::Screenshot,
+    RadialAction::ToggleMonitor,
+    RadialAction::ToggleDock,
+];
+
 #[derive(Clone, Copy, Debug)]
 pub struct RadialHit {
     pub cx: f32,
@@ -36,6 +44,7 @@ pub struct RadialMenuState {
     pub side: RadialSide,
     pub side_locked: bool,
     pub hovered_action: Option<RadialAction>,
+    pub hover_progress: [f32; ACTIONS.len()],
     pub pressed_action: Option<RadialAction>,
     pub win_x: i32,
     pub win_y: i32,
@@ -51,6 +60,7 @@ impl Default for RadialMenuState {
             side: RadialSide::Top,
             side_locked: false,
             hovered_action: None,
+            hover_progress: [0.0; ACTIONS.len()],
             pressed_action: None,
             win_x: 0,
             win_y: 0,
@@ -99,6 +109,26 @@ impl RadialMenuState {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.progress = 0.0;
+        self.side_locked = false;
+        self.hovered_action = None;
+        self.hover_progress.fill(0.0);
+        self.pressed_action = None;
+        self.hits.clear();
+    }
+
+    pub fn hover_animating(&self) -> bool {
+        ACTIONS.iter().zip(self.hover_progress).any(|(&action, t)| {
+            if self.hovered_action == Some(action) { t < 1.0 } else { t > 0.0 }
+        })
+    }
+
+    fn hover_scale(&self, index: usize) -> f32 {
+        let t = self.hover_progress[index];
+        1.0 + 0.15 * t * t * (3.0 - 2.0 * t)
+    }
+
     /// Steps smooth 160ms open/close animation; returns true while visually animating or visible.
     pub fn step(&mut self, active: bool, dt: f32) -> bool {
         let target = if active { 1.0 } else { 0.0 };
@@ -110,11 +140,13 @@ impl RadialMenuState {
             self.progress = (self.progress - dt * speed).max(0.0);
         }
         if self.progress <= 0.001 {
-            self.progress = 0.0;
-            self.side_locked = false;
-            self.hovered_action = None;
-            self.pressed_action = None;
-            self.hits.clear();
+            self.reset();
+        } else {
+            // Separate progress per button lets the old and new highlights cross-fade.
+            for (&action, t) in ACTIONS.iter().zip(&mut self.hover_progress) {
+                let direction = if self.hovered_action == Some(action) { 1.0 } else { -1.0 };
+                *t = (*t + direction * dt / 0.16).clamp(0.0, 1.0);
+            }
         }
         (self.progress - prev).abs() > 0.0005 || self.progress > 0.001
     }
@@ -131,6 +163,37 @@ impl RadialMenuState {
             }
         }
         None
+    }
+
+    /// Keep an already open menu visible across transparent gaps. This is separate
+    /// from hit_test so the gaps are neither clickable nor highlighted.
+    pub fn keeps_open(
+        &self,
+        cursor: (i32, i32),
+        pet: (i32, i32, i32, i32, i32, i32),
+        dpi: f32,
+    ) -> bool {
+        if self.progress <= 0.001 || self.hits.is_empty() {
+            return false;
+        }
+        let (cx, cy, left, top, right, bottom) = pet;
+        let (x, y) = ((cursor.0 - self.win_x) as f32, (cursor.1 - self.win_y) as f32);
+        let (px, py) = ((cx - self.win_x) as f32, (cy - self.win_y) as f32);
+        let padding = 10.0 * dpi.max(1.0);
+        // Approximate the convex hull of the padded circles and the pet's midline
+        // with 16 supporting lines. Use the actual animated, screen-clamped centres.
+        (0..16).all(|i| {
+            let (ny, nx) = (i as f32 * std::f32::consts::TAU / 16.0).sin_cos();
+            let half_span = match self.side {
+                RadialSide::Top | RadialSide::Bottom => nx.abs() * (right - left) as f32 * 0.5,
+                RadialSide::Left | RadialSide::Right => ny.abs() * (bottom - top) as f32 * 0.5,
+            };
+            let pet_edge = px * nx + py * ny + half_span;
+            let edge = self.hits.iter().fold(pet_edge, |edge, h| {
+                edge.max(h.cx * nx + h.cy * ny + h.radius)
+            });
+            x * nx + y * ny <= edge + padding
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -208,13 +271,6 @@ impl RadialMenuState {
             RadialSide::Bottom => [60., 30., 0., -30., -60.], // Keep left-to-right order visually
             _ => [-60., -30., 0., 30., 60.],
         };
-        let actions = [
-            RadialAction::AwayBreak,
-            RadialAction::Reminder,
-            RadialAction::Screenshot,
-            RadialAction::ToggleMonitor,
-            RadialAction::ToggleDock,
-        ];
 
         // Compute work-area bounds in window-local coordinates so buttons never clip onto the taskbar
         let min_local_x = ((wa.work.x - self.win_x) as f32 + btn_r_base + 6.0 * d)
@@ -228,7 +284,7 @@ impl RadialMenuState {
 
         let mut hovered_tip: Option<(f32, f32, String)> = None;
 
-        for (i, &action) in actions.iter().enumerate() {
+        for (i, &action) in ACTIONS.iter().enumerate() {
             // Subtle staggered wave pop-out
             let stagger = (i as f32) * 0.10;
             let t = ((self.progress - stagger) / (1.0 - stagger * 0.85)).clamp(0.0, 1.0);
@@ -274,7 +330,7 @@ impl RadialMenuState {
             let by = (origin_y + (target_y - origin_y) * pop).clamp(min_local_y, max_local_y);
 
             let is_hov = self.hovered_action == Some(action);
-            let r = btn_r_base * (0.65 + 0.35 * ease) * if is_hov { 1.11 } else { 1.0 };
+            let r = btn_r_base * (0.65 + 0.35 * ease) * self.hover_scale(i);
 
             let (fill, border_col, icon_col) = match action {
                 RadialAction::Reminder => (
@@ -493,6 +549,32 @@ fn draw_radial_icon(
             surf.fill_rounded_rect(saucer_x, saucer_y, saucer_w, saucer_h, saucer_h * 0.5, col);
         }
     }
+}
+
+#[test]
+fn hover_grows_and_shrinks_smoothly_even_when_switching_buttons() {
+    let mut menu = RadialMenuState::default();
+    menu.step(true, 0.2);
+    menu.hovered_action = Some(ACTIONS[0]);
+    assert!(menu.hover_animating());
+    menu.step(true, 0.08);
+    let half = menu.hover_scale(0);
+    assert!(half > 1.0 && half < 1.15);
+    menu.step(true, 0.08);
+    assert!((menu.hover_scale(0) - 1.15).abs() < 0.001);
+    assert!(!menu.hover_animating());
+    menu.hovered_action = Some(ACTIONS[1]);
+    menu.step(true, 0.08);
+    assert_eq!(menu.hover_scale(0), half);
+    assert_eq!(menu.hover_scale(1), half);
+    menu.hovered_action = None;
+    menu.step(true, 0.08);
+    assert!(!menu.hover_animating());
+    assert_eq!(menu.hover_scale(1), 1.0);
+    menu.hovered_action = Some(ACTIONS[2]);
+    menu.step(true, 0.1);
+    menu.reset();
+    assert_eq!(menu.hover_scale(2), 1.0);
 }
 
 #[test]

@@ -697,13 +697,10 @@ impl AppRuntime {
             self.hud_visible = false;
             self.companion.hud_needs_redraw = false;
         }
-        self.companion.last_wa = win_monitor::get_monitor_work_area_for_point(
-            self.companion.win_x + self.companion.win_w / 2,
-            self.companion.win_y + self.companion.win_h / 2,
-        );
+        self.companion.last_wa = self.companion.pet_work_area();
         if self
             .main_surf
-            .resize_if_needed(&self.d2d, self.companion.win_w, self.companion.win_h)
+            .resize_if_needed(&self.d2d, self.companion.win_w, self.companion.main_surface_height())
             .is_err()
         {
             return;
@@ -712,7 +709,7 @@ impl AppRuntime {
         let alpha = (self.companion.settings.opacity.clamp(0.25, 1.0) * 255.0).round() as u8;
         let _ = self.main_surf.present_layered(
             self.main_hwnd,
-            self.companion.win_x,
+            self.companion.main_surface_x(),
             self.companion.win_y,
             alpha,
         );
@@ -776,10 +773,7 @@ impl AppRuntime {
             return;
         }
 
-        let wa = win_monitor::get_monitor_work_area_for_point(
-            self.companion.win_x + self.companion.win_w / 2,
-            self.companion.win_y + self.companion.win_h / 2,
-        );
+        let wa = self.companion.pet_work_area();
         // First render with previous below flag to know exact dimensions
         if let Ok((hw, hh)) =
             self.companion
@@ -807,11 +801,8 @@ impl AppRuntime {
     fn hide_radial_immediate(&mut self) {
         self.radial_mouse_tracked = false;
         self.companion.hovered_radial = false;
-        self.radial.pressed_action = None;
-        self.radial.progress = 0.0;
-        self.radial.side_locked = false;
-        self.radial.hovered_action = None;
-        self.radial.hits.clear();
+        self.companion.radial_bridge = false;
+        self.radial.reset();
         if self.radial_visible {
             unsafe {
                 let _ = ShowWindow(self.radial_hwnd, SW_HIDE);
@@ -889,7 +880,7 @@ impl AppRuntime {
     }
 
     fn adjust_timer_rate(&mut self) {
-        let desired_ms = self.companion.frame_interval(self.finder.fast(), self.radial.progress);
+        let desired_ms = self.companion.frame_interval(self.finder.fast(), &self.radial);
         if desired_ms != self.timer_ms {
             self.timer_ms = desired_ms;
             unsafe {
@@ -1073,7 +1064,7 @@ impl AppRuntime {
                 }
                 AppEvent::SettingsUpdated(ref s) => {
                     self.remote.set_enabled(s.remote_display_enabled);
-                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                    let wa = self.companion.pet_work_area();
                     self.companion.handle_event(ev, wa);
                     self.sync_remote_visibility();
                     self.push_remote_snapshot(true, true);
@@ -1383,6 +1374,7 @@ unsafe extern "system" fn radial_wnd_proc(
                         if hit != app.radial.hovered_action {
                             app.radial.hovered_action = hit;
                             app.update_radial();
+                            app.adjust_timer_rate();
                         }
                     }
                 }
@@ -1473,13 +1465,11 @@ unsafe extern "system" fn radial_wnd_proc(
                                 app.update_radial();
                             }
                             radial_menu::RadialAction::ToggleDock => {
-                                app.companion.settings.dock_to_taskbar =
-                                    !app.companion.settings.dock_to_taskbar;
+                                let mut settings = app.companion.settings.clone();
+                                settings.dock_to_taskbar = !settings.dock_to_taskbar;
+                                let wa = app.companion.pet_work_area();
+                                app.companion.handle_event(AppEvent::SettingsUpdated(settings), wa);
                                 if app.companion.settings.dock_to_taskbar {
-                                    let wa = win_monitor::get_monitor_work_area_for_hwnd(
-                                        app.main_hwnd,
-                                    );
-                                    app.companion.snap_to_taskbar(wa);
                                     app.radial.side_locked = false;
                                 } else {
                                     app.companion.save_position();
@@ -1494,6 +1484,7 @@ unsafe extern "system" fn radial_wnd_proc(
                                 app.present_main();
                                 app.update_hud();
                                 app.update_radial();
+                                app.adjust_timer_rate();
                             }
                             radial_menu::RadialAction::AwayBreak => {
                                 app.companion.radial_suppressed = true;
@@ -1621,10 +1612,7 @@ unsafe extern "system" fn main_wnd_proc(
                             }
                         }
 
-                        let wa = win_monitor::get_monitor_work_area_for_point(
-                            app.companion.win_x + app.companion.win_w / 2,
-                            app.companion.win_y + app.companion.win_h / 2,
-                        );
+                        let wa = app.companion.pet_work_area();
                         let cursor = win_monitor::get_cursor_pos();
                         let idle_ms = win_monitor::get_idle_ms();
                         let c = &mut app.companion;
@@ -1638,6 +1626,7 @@ unsafe extern "system" fn main_wnd_proc(
                             c.found_cursor(cursor);
                         }
                         let invite_pending = c.settings.memory.consent.is_none();
+                        c.update_radial_bridge(&app.radial, cursor);
                         let moved = c.tick(wa, cursor, idle_ms);
                         if invite_pending && c.settings.memory.consent == Some(false) {
                             app.shared_settings.lock().unwrap().memory.consent = Some(false);
@@ -1698,7 +1687,7 @@ unsafe extern "system" fn main_wnd_proc(
                     let cur_id = match &app.last_hovered_action {
                         Some(HitAction::HubResize(HubResizeDir::N)) => IDC_SIZENS,
                         Some(HitAction::HubResize(HubResizeDir::W | HubResizeDir::E)) => IDC_SIZEWE,
-                        Some(HitAction::HubResize(HubResizeDir::NW)) => IDC_SIZENWSE,
+                        Some(HitAction::HubResize(HubResizeDir::NW | HubResizeDir::SE)) => IDC_SIZENWSE,
                         Some(HitAction::HubResize(HubResizeDir::NE | HubResizeDir::SW)) => IDC_SIZENESW,
                         Some(
                             HitAction::BubbleClose(_)
@@ -1831,11 +1820,8 @@ unsafe extern "system" fn main_wnd_proc(
                     .find(|z| z.rect.contains(lx, ly))
                     .map(|z| z.action.clone());
 
-                let over_pet = app
-                    .companion
-                    .hit_zones
-                    .iter()
-                    .any(|z| matches!(z.action, HitAction::PetBody) && z.rect.contains(lx, ly));
+                // A bubble below the pet can overlap the stage's transparent foot padding.
+                let over_pet = matches!(top_hit, Some(HitAction::PetBody));
                 let over_mp = app
                     .companion
                     .hit_zones
@@ -1971,10 +1957,7 @@ unsafe extern "system" fn main_wnd_proc(
                     return;
                 }
                 app.companion.dragging = false;
-                let wa = win_monitor::get_monitor_work_area_for_point(
-                    app.companion.win_x + app.companion.win_w / 2,
-                    app.companion.win_y + app.companion.win_h / 2,
-                );
+                let wa = app.companion.pet_work_area();
 
                 if !app.companion.drag_moved {
                     app.companion.note_companion_click_up(Instant::now());

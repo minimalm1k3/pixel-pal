@@ -46,6 +46,7 @@ pub enum HubResizeDir {
     NW,
     NE,
     SW,
+    SE,
 }
 
 const IDLE_FILTER_ARM_MS: u64 = 2500;
@@ -419,6 +420,12 @@ pub struct BubbleState {
     pub is_break: bool,
 }
 
+enum BubbleAnchor {
+    Pet { head: f32, feet: f32 },
+    Above(f32),
+    Below(f32),
+}
+
 impl BubbleState {
     pub fn is_away_countdown(&self) -> bool {
         self.actions.iter().any(|a| a.id == "away_cancel")
@@ -478,6 +485,7 @@ pub struct CompanionState {
     pub radial_delay_fired: bool,
     pub hovered_ui: bool,
     pub hovered_radial: bool,
+    pub radial_bridge: bool,
     pub radial_suppressed: bool,
     pub hover_leave_at: Option<Instant>,
     pub pending_achievement_notices: Vec<UnlockNotice>,
@@ -675,6 +683,7 @@ impl CompanionState {
             radial_delay_fired: false,
             hovered_ui: false,
             hovered_radial: false,
+            radial_bridge: false,
             radial_suppressed: false,
             hover_leave_at: None,
             pending_achievement_notices: Vec::new(),
@@ -881,6 +890,9 @@ impl CompanionState {
     }
 
     pub fn play_sfx(&self, kind: SoundKind) {
+        if self.activity.is_in_call {
+            return;
+        }
         let volume = kind.volume(&self.settings);
         if volume == 0 {
             return;
@@ -973,9 +985,22 @@ impl CompanionState {
         }
     }
 
+    // Transparent pixels receive no mouse messages. Sample the global cursor on
+    // each frame without changing the native button hover or click targets.
+    pub fn update_radial_bridge(&mut self, menu: &crate::radial_menu::RadialMenuState, cursor: (i32, i32)) {
+        let inside = menu.progress > 0.001
+            && !self.is_desktop_hidden()
+            && menu.keeps_open(cursor, self.pet_screen_bounds(), self.dpi_scale);
+        if self.radial_bridge != inside {
+            self.radial_bridge = inside;
+            self.needs_redraw = true;
+            self.hud_needs_redraw = true;
+        }
+    }
+
     /// True when the hover semi-radial quick-action menu should be open around the pet.
     pub fn is_radial_active(&self) -> bool {
-        let hover_ok = if self.hovered_radial {
+        let hover_ok = if self.hovered_radial || self.radial_bridge {
             true
         } else if self.hovered_pet {
             self.settings.radial_hover_delay_ms == 0
@@ -1082,6 +1107,12 @@ impl CompanionState {
         self.hud_needs_redraw = true;
     }
 
+    // At a monitor edge, most of the transparent canvas may be on another display.
+    pub fn pet_work_area(&self) -> MonitorWorkArea {
+        let (x, y, ..) = self.pet_screen_bounds();
+        crate::win_monitor::get_monitor_work_area_for_point(x, y)
+    }
+
     /// Returns `(cx, cy, left, top, right, bottom)` of the pet's opaque body in physical screen coordinates.
     pub fn pet_screen_bounds(&self) -> (i32, i32, i32, i32, i32, i32) {
         let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
@@ -1186,10 +1217,15 @@ impl CompanionState {
         self.hub_open || crate::settings_ui::popup_open() || crate::clip_slots::menu_open()
     }
 
+    /// Automatic reactions share this rule. Explicit actions (e.g. file confirmations) still work.
+    pub(crate) fn can_speak(&self) -> bool {
+        !self.settings.dnd && !self.activity.is_in_call && !self.is_menu_open()
+    }
+
     pub fn is_mini_player_visible(&self) -> bool {
         !self.hub_open
             && !self.has_visible_bubbles()
-            && (self.hovered_pet || self.hovered_ui || self.hovered_radial)
+            && (self.hovered_pet || self.hovered_ui || self.hovered_radial || self.radial_bridge)
             && self.settings.mini_player_enabled
             && self.activity.has_media_session
             && !self.sleeping
@@ -1211,7 +1247,7 @@ impl CompanionState {
     }
 
     fn trigger_startup_greeting(&mut self) {
-        if self.greeted || self.settings.dnd || self.is_menu_open() {
+        if self.greeted || !self.can_speak() {
             return;
         }
         self.greeted = true;
@@ -1338,7 +1374,7 @@ impl CompanionState {
         let drop_dist = docked_y - self.win_y;
         let init_speed = init_vx.hypot(init_vy);
 
-        if drop_dist > 10 || init_speed > 120.0 * d {
+        if drop_dist > 0 || init_speed > 120.0 * d {
             self.fly_x = self.win_x.clamp(min_x, max_x) as f32;
             self.fly_y = self.win_y.min(docked_y) as f32;
             self.fly_vx = init_vx.clamp(-3200.0 * d, 3200.0 * d);
@@ -1370,10 +1406,10 @@ impl CompanionState {
                 self.set_mood(CompanionMood::Surprised, 2200);
             }
         } else {
-            self.flying = false;
+            self.cancel_flight();
             self.gravity_dropping = false;
             self.win_x = self.win_x.clamp(min_x, max_x);
-            self.snap_to_taskbar(wa);
+            self.win_y = docked_y;
             self.save_position();
         }
     }
@@ -1448,7 +1484,7 @@ impl CompanionState {
                     self.beat_bounce = 5.0;
                     self.last_beat_time = now;
                 }
-                if ab.spike && !self.settings.dnd && self.bubbles.is_empty() && !self.is_menu_open() {
+                if ab.spike && self.can_speak() && self.bubbles.is_empty() {
                     self.set_mood(CompanionMood::Surprised, 2200);
                     self.show_bubble(BubbleState {
                         badge: i18n::tr(lang, "Ой!", "Whoa!").to_string(),
@@ -1484,7 +1520,7 @@ impl CompanionState {
             AppEvent::WatcherDone(wd) => {
                 let newly = achievements::record_watch_completed(&mut self.achievements, &local_date_key());
                 self.handle_achievement_unlocks(newly);
-                if wd.kind == "download" && !self.settings.dnd && !self.is_menu_open() {
+                if wd.kind == "download" && self.can_speak() {
                     self.set_mood(CompanionMood::Excited, 4500);
                     self.play_sfx(SoundKind::Notify);
                     let text = match lang {
@@ -1654,7 +1690,7 @@ impl CompanionState {
             }
             AppEvent::UpdateAvailable(info) => {
                 self.pending_update = Some(info.clone());
-                if !self.settings.dnd && !self.is_menu_open() {
+                if self.can_speak() {
                     self.set_mood(CompanionMood::Excited, 5000);
                     self.show_bubble(BubbleState {
                         badge: i18n::tr(lang, "Обновление", "Update").to_string(),
@@ -1721,26 +1757,22 @@ impl CompanionState {
             self.handle_achievement_unlocks(newly);
         }
 
-        // Call start / end reaction
-        if act.is_in_call && !prev_call && !self.settings.dnd && !self.is_menu_open() {
-            self.set_mood(CompanionMood::Focus, 3500);
-            self.show_bubble(BubbleState {
-                badge: i18n::tr(lang, "Созвон", "On Call").to_string(),
-                title: String::new(),
-                text: i18n::pick_lang(lang, i18n::CALL_JOIN_RU, i18n::CALL_JOIN_EN).to_string(),
-                color_swatch: None,
-                accent_border: None,
-                actions: Vec::new(),
-                copyable_text: None,
-                click_notif: None,
-                click_open_settings_tab: None,
-                click_open_hub_tab: None,
-                expires_at: Some(now + Duration::from_secs(5)),
-                is_break: false,
-            });
-            self.last_activity_remark = now;
-            return;
-        } else if !act.is_in_call && prev_call && !self.settings.dnd && !self.is_menu_open() {
+        if act.is_in_call && !prev_call {
+            // Stop even a loud-sound reaction that arrived just before call detection.
+            self.set_bubble_hovered(false);
+            self.bubbles.retain(|b| !b.actions.is_empty() && b.alarm().is_none() && !b.is_break);
+            self.copied_bubble = None;
+            self.talk_until = None;
+            self.talk_phase = 0;
+            // Keep counting active work so a due break can be shown after hangup.
+            self.break_reminded = false;
+            self.break_escalated = false;
+            self.break_reminded_at = None;
+            self.hud_needs_redraw = true;
+            if !self.settings.dnd && !self.is_menu_open() {
+                self.set_mood(CompanionMood::Focus, 3500);
+            }
+        } else if !act.is_in_call && prev_call && self.can_speak() {
             self.set_mood(CompanionMood::Happy, 3500);
             self.show_bubble(BubbleState {
                 badge: i18n::tr(lang, "Созвон", "On Call").to_string(),
@@ -1760,13 +1792,7 @@ impl CompanionState {
             return;
         }
 
-        if !kind_changed
-            || self.settings.dnd
-            || self.sleeping
-            || self.is_menu_open()
-            || !self.bubbles.is_empty()
-            || act.is_in_call
-        {
+        if !kind_changed || !self.can_speak() || self.sleeping || !self.bubbles.is_empty() {
             self.needs_redraw = true;
             return;
         }
@@ -1879,7 +1905,7 @@ impl CompanionState {
         let newly = achievements::record_typing(&mut self.achievements, ts.keys, cpm);
         self.handle_achievement_unlocks(newly);
         crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, Some(cpm)));
-        if is_record && !self.settings.dnd && self.bubbles.is_empty() && !self.is_menu_open() {
+        if is_record && self.can_speak() && self.bubbles.is_empty() {
             let lang = self.lang();
             self.set_mood(CompanionMood::Excited, 4500);
             self.play_sfx(SoundKind::Notify);
@@ -1929,6 +1955,11 @@ impl CompanionState {
         });
         while self.notif_history.len() > 40 {
             self.notif_history.pop_back();
+        }
+
+        if self.activity.is_in_call {
+            self.needs_redraw = true;
+            return;
         }
 
         let now = Instant::now();
@@ -1989,7 +2020,7 @@ impl CompanionState {
     }
 
     fn on_clipboard_reaction(&mut self, cr: ClipboardReactionPayload) {
-        if self.settings.dnd || self.sleeping || self.is_menu_open() {
+        if !self.can_speak() || self.sleeping {
             return;
         }
         let now = Instant::now();
@@ -2172,7 +2203,7 @@ impl CompanionState {
     }
 
     fn on_system_event(&mut self, se: SystemEventPayload) {
-        if self.settings.dnd || self.is_menu_open() {
+        if !self.can_speak() {
             return;
         }
         let now = Instant::now();
@@ -2496,13 +2527,11 @@ impl CompanionState {
                 self.pending_achievement_notices.push(n);
             }
         }
-        if !self.settings.dnd {
-            self.flush_pending_achievements();
-        }
+        self.flush_pending_achievements();
     }
 
     pub fn flush_pending_achievements(&mut self) {
-        if self.settings.dnd || self.is_menu_open() || self.pending_achievement_notices.is_empty() {
+        if self.pending_achievement_notices.is_empty() || !self.can_speak() {
             return;
         }
         let notices = std::mem::take(&mut self.pending_achievement_notices);
@@ -3392,7 +3421,7 @@ impl CompanionState {
         if self.is_desktop_hidden() {
             return false;
         }
-        let lx = (cursor_pos.0 - self.win_x) as f32;
+        let lx = (cursor_pos.0 - self.main_surface_x()) as f32;
         let ly = (cursor_pos.1 - self.win_y) as f32;
         self.hit_zones
             .iter()
@@ -3403,7 +3432,7 @@ impl CompanionState {
         if !self.hub_open || self.is_desktop_hidden() {
             return false;
         }
-        let lx = (cursor_pos.0 - self.win_x) as f32;
+        let lx = (cursor_pos.0 - self.main_surface_x()) as f32;
         let ly = (cursor_pos.1 - self.win_y) as f32;
         if let Some(hub) = self.hub_rect {
             let pad = 6.0 * self.dpi_scale.max(1.0);
@@ -3422,8 +3451,11 @@ impl CompanionState {
             {
                 let bx0 = pet.x;
                 let bx1 = pet.x + pet.w;
-                let by0 = hub.y + hub.h;
-                let by1 = pet.y;
+                let (by0, by1) = if hub.y > pet.y {
+                    (pet.y + pet.h, hub.y)
+                } else {
+                    (hub.y + hub.h, pet.y)
+                };
                 if lx >= bx0 && lx <= bx1 && ly >= by0 && ly <= by1 {
                     return true;
                 }
@@ -3641,7 +3673,7 @@ impl CompanionState {
                     crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, None));
                     let newly = achievements::record_break_taken(&mut self.achievements, &local_date_key());
                     self.handle_achievement_unlocks(newly);
-                    if !self.settings.dnd && !self.is_menu_open() {
+                    if self.can_speak() {
                         self.set_mood(CompanionMood::Happy, 4000);
                         self.play_sfx(SoundKind::Click);
                         self.show_bubble(BubbleState {
@@ -3663,10 +3695,10 @@ impl CompanionState {
                     // Returned before K minutes -> grumble & do NOT reset global work timer!
                     let was_reminded = self.break_reminded;
                     let was_escalated = self.break_escalated;
-                    if was_reminded && !self.settings.dnd && !self.is_menu_open() {
+                    if was_reminded && self.can_speak() {
                         self.show_break_bubble(was_escalated);
                     }
-                    if !self.settings.dnd && !self.is_menu_open() {
+                    if self.can_speak() {
                         self.set_mood(CompanionMood::Angry, 4000);
                         self.shake_until = Some(now + Duration::from_millis(260));
                         self.play_sfx(SoundKind::BreakSoft);
@@ -3704,7 +3736,7 @@ impl CompanionState {
                 crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, None));
                 let newly = achievements::record_break_taken(&mut self.achievements, &local_date_key());
                 self.handle_achievement_unlocks(newly);
-                if !self.settings.dnd && !self.is_menu_open() {
+                if self.can_speak() {
                     let lang = self.lang();
                     self.set_mood(CompanionMood::Happy, 4000);
                     self.show_bubble(BubbleState {
@@ -3729,8 +3761,7 @@ impl CompanionState {
                 && idle_sec < 2
                 && self.prev_idle_sec >= 20
                 && self.prev_idle_sec < idle_reset_sec
-                && !self.settings.dnd
-                && !self.is_menu_open()
+                && self.can_speak()
                 && now.duration_since(self.last_short_break_grumble) >= Duration::from_secs(90)
             {
                 self.last_short_break_grumble = now;
@@ -3762,11 +3793,11 @@ impl CompanionState {
                 let snoozed = self.snooze_until.map(|t| now < t).unwrap_or(false);
                 if !self.break_reminded
                     && !snoozed
-                    && !self.is_menu_open()
+                    && self.can_speak()
                     && self.active_work_sec >= break_interval_sec
                 {
                     self.show_break_bubble(false);
-                } else if self.break_reminded && !self.break_escalated && !self.is_menu_open() {
+                } else if self.break_reminded && !self.break_escalated && self.can_speak() {
                     if let Some(rem_at) = self.break_reminded_at {
                         if now.duration_since(rem_at) >= Duration::from_secs(escalate_sec) {
                             self.show_break_bubble(true);
@@ -3780,13 +3811,10 @@ impl CompanionState {
             self.needs_redraw = true;
         }
 
-        if !self.settings.dnd && !self.is_menu_open() && !self.pending_achievement_notices.is_empty() {
-            self.flush_pending_achievements();
-        }
+        self.flush_pending_achievements();
 
         // Daily summary check
-        if !self.settings.dnd
-            && !self.is_menu_open()
+        if self.can_speak()
             && self.bubbles.is_empty()
             && self
                 .daily_stats
@@ -3834,9 +3862,8 @@ impl CompanionState {
         }
 
         // Occasional witty thought (every ~18 min when idle)
-        if !self.settings.dnd
+        if self.can_speak()
             && !self.sleeping
-            && !self.is_menu_open()
             && self.bubbles.is_empty()
             && now.duration_since(self.last_easter_egg) >= Duration::from_secs(18 * 60)
         {
@@ -4961,12 +4988,39 @@ impl CompanionState {
         .to_string()
     }
 
+    /// Bring the transparent canvas inside the work area while the Hub is open.
+    /// win_x stays anchored to the pet for movement, physics and saved position.
+    pub fn main_surface_x(&self) -> i32 {
+        let work = self.last_wa.work;
+        if self.hub_open && work.w > 0 {
+            self.win_x.clamp(work.x, (work.x + work.w - self.win_w).max(work.x))
+        } else {
+            self.win_x
+        }
+    }
+
+    /// Near the ceiling the space reserved above the pet is offscreen. Extend only
+    /// the drawing surface, keeping the pet, drag bounds and saved position fixed.
+    pub fn main_surface_height(&self) -> i32 {
+        let work = self.last_wa.work;
+        if !(self.hub_open || self.has_visible_bubbles()) || self.win_y >= work.y {
+            return self.win_h;
+        }
+        let room = work.y + work.h - self.win_y - self.win_h;
+        let extra = if self.hub_open {
+            (self.win_h as f32 * 0.66).min(480.0 * self.dpi_scale) + 20.0 * self.dpi_scale
+        } else {
+            (BASE_MAIN_H - PET_BASE_H) * self.dpi_scale
+        }.ceil() as i32;
+        self.win_h + room.clamp(0, extra)
+    }
+
     /// Renders the complete `main` companion window (pet + bubble OR Pixel Hub + mini-player)
     /// into `surf` and populates `self.hit_zones`.
     pub fn render_main(&mut self, ctx: &D2dContext, surf: &mut LayeredSurface) {
         self.hit_zones.clear();
         let w = surf.width as f32;
-        let h = surf.height as f32;
+        let h = self.win_h as f32;
         let now = Instant::now();
         let is_asleep = self.render_skin_stage();
         let chute = self.chute_layer.as_ref().filter(|_| self.parachute.visible());
@@ -4977,7 +5031,8 @@ impl CompanionState {
         let px_scale = lay.px_scale;
         let draw_w = lay.draw_w;
         let draw_h = lay.draw_h;
-        let pet_x = lay.pet_x;
+        let offset_x = (self.win_x - self.main_surface_x()) as f32;
+        let pet_x = lay.pet_x + offset_x;
         let pet_y = lay.pet_y;
 
         let head_top_v = self.compiled_skin.head_top_virtual_y(
@@ -5050,7 +5105,7 @@ impl CompanionState {
                     let p = (now.duration_since(pt.born).as_secs_f32() / 1.3).clamp(0.0, 1.0);
                     let alpha = if p < 0.2 { p / 0.2 } else { 1.0 - (p - 0.2) / 0.8 };
                     let rise = (6.0 - 40.0 * p) * d;
-                    let px = w * 0.5 + pt.x_offset * draw_w - 16.0 * d;
+                    let px = w * 0.5 + offset_x + pt.x_offset * draw_w - 16.0 * d;
                     let py = head_top_px + rise - 12.0 * d;
                     let sh_col = ColorF { r: 0.0, g: 0.0, b: 0.0, a: alpha * 0.55 };
                     let fg_col = ColorF { a: pt.color.a * alpha, ..pt.color };
@@ -5085,13 +5140,14 @@ impl CompanionState {
 
         self.hub_rect = None;
 
-        // 2. Draw either Pixel Hub OR Stacked Speech Bubbles OR Hover Mini-Player above head
+        // 2. Draw Pixel Hub, stacked speech bubbles or the hover mini-player.
         if self.hub_open {
             self.draw_pixel_hub(
                 ctx,
                 surf,
                 w,
                 head_top_px,
+                (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round(),
                 card_bg,
                 card_border,
                 card_shadow,
@@ -5110,29 +5166,25 @@ impl CompanionState {
                 .collect();
 
             if !visible_bubbles.is_empty() {
-                let d = self.dpi_scale;
-                let stack_gap = (8.0 * d).round();
-                let mut cur_anchor_bottom = head_top_px;
-                for (vis_pos, (orig_idx, b)) in visible_bubbles.iter().enumerate() {
-                    let show_tail = vis_pos == 0;
-                    if let Some(card_top_y) = self.draw_speech_bubble(
+                let mut anchor = BubbleAnchor::Pet {
+                    head: head_top_px,
+                    feet: (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round(),
+                };
+                for (orig_idx, b) in &visible_bubbles {
+                    if let Some(next) = self.draw_speech_bubble(
                         ctx,
                         surf,
                         *orig_idx,
                         b,
                         w,
-                        cur_anchor_bottom,
-                        show_tail,
+                        anchor,
                         card_bg,
                         b.accent_border.unwrap_or(card_border),
                         text_primary,
                         text_muted,
                         accent,
                     ) {
-                        cur_anchor_bottom = card_top_y - stack_gap;
-                        if cur_anchor_bottom <= self.overlay_min_y() + 44.0 * d {
-                            break;
-                        }
+                        anchor = next;
                     } else {
                         break;
                     }
@@ -5166,10 +5218,10 @@ impl CompanionState {
         (mon_top - self.win_y as f32 + 8.0 * d).max(6.0 * d)
     }
 
-    /// Computes horizontal shift & visible width limit so overlays NEVER clip off screen edges
-    /// (exact match to companion.ts `updateOverlayPlacement`).
+    /// Center the overlay on the pet, limited by both the work area and the native surface.
     fn overlay_x_and_max_w(&self, win_w: f32, box_w: f32) -> (f32, f32) {
         let d = self.dpi_scale;
+        let origin = self.main_surface_x() as f32;
         let margin = (10.0 * d).round();
         let pad_win = (8.0 * d).round();
         let mon_left = self.last_wa.work.x as f32;
@@ -5178,23 +5230,15 @@ impl CompanionState {
         } else {
             self.win_x as f32 + win_w
         };
-        let visible_left = (self.win_x as f32 + pad_win).max(mon_left + margin);
-        let visible_right = (self.win_x as f32 + win_w - pad_win).min(mon_right - margin);
+        let visible_left = (origin + pad_win).max(mon_left + margin);
+        let visible_right = (origin + win_w - pad_win).min(mon_right - margin);
         let max_vis_w = (visible_right - visible_left).max(180.0 * d);
 
         let w = box_w.min(win_w - pad_win * 2.0);
         let centered_x = (win_w - w) * 0.5;
         let screen_left = self.win_x as f32 + centered_x;
-        let screen_right = screen_left + w;
-        let mut shift = 0.0f32;
-        if screen_right > mon_right - margin {
-            shift = (mon_right - margin) - screen_right;
-        } else if screen_left < mon_left + margin {
-            shift = (mon_left + margin) - screen_left;
-        }
-        let max_shift = ((win_w - w) * 0.5 - pad_win).max(0.0);
-        shift = shift.clamp(-max_shift, max_shift);
-        ((centered_x + shift).round(), max_vis_w)
+        let left = screen_left.clamp(visible_left, (visible_right - w).max(visible_left));
+        ((left - origin).min(win_w - pad_win - w).round(), max_vis_w)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5205,14 +5249,13 @@ impl CompanionState {
         bubble_idx: usize,
         b: &BubbleState,
         win_w: f32,
-        anchor_bottom_px: f32,
-        show_tail: bool,
+        anchor: BubbleAnchor,
         bg: ColorF,
         border: ColorF,
         text_primary: ColorF,
         text_muted: ColorF,
         accent: ColorF,
-    ) -> Option<f32> {
+    ) -> Option<BubbleAnchor> {
         let d = self.dpi_scale;
         let base_fs = (self.settings.bubble_font_size.clamp(10, 22) as f32) * d;
         let font_sz = base_fs * 0.94;
@@ -5266,15 +5309,26 @@ impl CompanionState {
         };
 
         let min_y = self.overlay_min_y();
-        let bottom_gap = if show_tail { 6.0 * d } else { 0.0 };
-        let avail_h = anchor_bottom_px - bottom_gap - min_y;
-        let natural_h = (pad_t + header_h + header_gap + title_h + body_h + actions_h + pad_b).round();
-        if !show_tail && avail_h < natural_h.min(64.0 * d) {
+        let max_y = surf.height as f32 - 6.0 * d;
+        let card_h = (pad_t + header_h + header_gap + title_h + body_h + actions_h + pad_b).round();
+        let show_tail = matches!(anchor, BubbleAnchor::Pet { .. });
+        let (card_y, below) = match anchor {
+            BubbleAnchor::Pet { head, feet } => {
+                let above = (head - 6.0 * d - card_h).round();
+                if above < min_y {
+                    ((feet + 10.0 * d).round(), true)
+                } else {
+                    (above, false)
+                }
+            }
+            BubbleAnchor::Above(bottom) => (bottom - card_h, false),
+            BubbleAnchor::Below(top) => (top, true),
+        };
+        // Never shrink just the frame while drawing its text and controls at full height.
+        if card_y < min_y || card_y + card_h > max_y {
             return None;
         }
-        let card_h = natural_h.min(avail_h.max(52.0 * d)).round();
         let (card_x, _) = self.overlay_x_and_max_w(win_w, card_w);
-        let card_y = (anchor_bottom_px - bottom_gap - card_h).max(min_y).round();
         let card_rect = UiRect {
             x: card_x,
             y: card_y,
@@ -5331,7 +5385,7 @@ impl CompanionState {
             eff_border,
             no_shadow,
             if show_tail { Some(win_w * 0.5) } else { None },
-            false,
+            below,
             d,
         );
 
@@ -5553,7 +5607,12 @@ impl CompanionState {
                 bx += bw + gap;
             }
         }
-        Some(card_y)
+        let gap = (8.0 * d).round();
+        Some(if below {
+            BubbleAnchor::Below(card_y + card_h + gap)
+        } else {
+            BubbleAnchor::Above(card_y - gap)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5563,6 +5622,7 @@ impl CompanionState {
         surf: &mut LayeredSurface,
         win_w: f32,
         head_top_px: f32,
+        feet_px: f32,
         bg: ColorF,
         border: ColorF,
         shadow: ColorF,
@@ -5677,10 +5737,16 @@ impl CompanionState {
 
         let chrome_h = pad_y * 2.0 + name_bar_h + (6.0 * d).round() + header_h + gap * 2.0 + footer_total_h;
         let min_h = (chrome_h + 48.0 * d).max(180.0 * d);
-        let avail_h = (head_top_px - min_y - 6.0 * d).max(min_h);
-        let max_h = (head_top_px - 14.0 * d).min(avail_h).max(min_h);
+        let above = head_top_px - min_y - 6.0 * d;
+        let below = surf.height as f32 - feet_px - 18.0 * d;
+        let open_below = below > above && above < 480.0 * d;
+        let max_h = (if open_below { below } else { above }).max(min_h);
         let card_h = desired_h.clamp(min_h, max_h).round();
-        let card_y = (head_top_px - card_h - 6.0 * d).max(min_y).round();
+        let card_y = if open_below {
+            (feet_px + 10.0 * d).round()
+        } else {
+            (head_top_px - card_h - 6.0 * d).max(min_y).round()
+        };
 
         let card_rect = UiRect {
             x: card_x,
@@ -5704,8 +5770,8 @@ impl CompanionState {
             bg,
             card_border,
             shadow,
-            Some(win_w * 0.5),
-            false,
+            Some(win_w * 0.5 + (self.win_x - self.main_surface_x()) as f32),
+            open_below,
             d,
         );
 
@@ -6538,23 +6604,29 @@ impl CompanionState {
             surf.fill_rect(sb_x, thumb_y.round(), sb_w, thumb_h.round(), ColorF::rgb(51, 65, 85)); // #334155
         }
 
-        // --- 4. Bottom-left pixel L-grip (.hub-resize--sw::after) & all 6 resize handles ---
-        let sw_rect = UiRect {
-            x: card_x - 5.0 * d,
+        // Put the corner grip on the side with room to expand.
+        let grip_right = self.win_x < self.main_surface_x();
+        let grip_dir = if grip_right { HubResizeDir::SE } else { HubResizeDir::SW };
+        let grip_rect = UiRect {
+            x: if grip_right { card_x + card_w - 11.0 * d } else { card_x - 5.0 * d },
             y: card_y + card_h - 11.0 * d,
             w: 16.0 * d,
             h: 16.0 * d,
         };
-        let sw_hov = self.is_hovered(sw_rect) || self.hub_resizing == Some(HubResizeDir::SW);
-        let grip_col = if sw_hov {
+        let grip_col = if self.is_hovered(grip_rect) || self.hub_resizing == Some(grip_dir) {
             ColorF::rgb(255, 255, 255)
         } else {
             ColorF::rgba(125, 211, 252, 199) // #7dd3fc @ 0.78
         };
         let grip_sz = (7.0 * d).round();
-        let gx = (card_x + 3.0 * d).round();
+        let gx = if grip_right {
+            (card_x + card_w - 3.0 * d - grip_sz).round()
+        } else {
+            (card_x + 3.0 * d).round()
+        };
         let gy = (card_y + card_h - 3.0 * d - grip_sz).round();
-        surf.fill_rect(gx, gy, b2, grip_sz, grip_col);
+        let stem_x = if grip_right { gx + grip_sz - b2 } else { gx };
+        surf.fill_rect(stem_x, gy, b2, grip_sz, grip_col);
         surf.fill_rect(gx, gy + grip_sz - b2, grip_sz, b2, grip_col);
 
         // Push 6 resize edge/corner zones (topmost priority for edge dragging)
@@ -6581,8 +6653,8 @@ impl CompanionState {
             action: HitAction::HubResize(HubResizeDir::NE),
         });
         self.hit_zones.push(HitZone {
-            rect: sw_rect,
-            action: HitAction::HubResize(HubResizeDir::SW),
+            rect: grip_rect,
+            action: HitAction::HubResize(grip_dir),
         });
     }
 
@@ -7128,6 +7200,43 @@ mod tests {
     }
 
     #[test]
+    fn enabling_taskbar_mode_drops_from_current_position_and_can_be_interrupted() {
+        let (bus, _rx) = EventBus::new();
+        let settings = AppSettings { dock_to_taskbar: false, sound_enabled: false, ..Default::default() };
+        let mut c = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+        let area = MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+        let wa = MonitorWorkArea { work: area, monitor: area };
+        c.win_x = c.drag_bounds(wa).1;
+        let floor = c.taskbar_dock_y(wa);
+        c.win_y = floor - 400;
+        let x = c.win_x;
+        let toggle = |c: &mut CompanionState| {
+            let mut s = c.settings.clone();
+            s.dock_to_taskbar = !s.dock_to_taskbar;
+            c.handle_event(AppEvent::SettingsUpdated(s), wa);
+        };
+        toggle(&mut c);
+        assert!(c.flying);
+        assert_eq!(c.win_y, floor - 400);
+        c.last_tick_at = Instant::now() - Duration::from_millis(32);
+        c.tick(wa, (50, 50), 0);
+        assert!(c.win_y > floor - 400 && c.win_y < floor);
+        toggle(&mut c);
+        assert!(!c.flying);
+        let paused = c.win_y;
+        c.tick(wa, (50, 50), 0);
+        assert_eq!(c.win_y, paused);
+        toggle(&mut c);
+        for _ in 0..250 {
+            c.last_tick_at = Instant::now() - Duration::from_millis(16);
+            c.tick(wa, (50, 50), 0);
+            if !c.flying { break; }
+        }
+        assert!(!c.flying);
+        assert_eq!((c.win_x, c.win_y), (x, floor));
+    }
+
+    #[test]
     fn throw_does_not_spawn_bubbles_and_slime_sticks_every_6_to_7_throws() {
         let (bus, _rx) = EventBus::new();
         let mut settings = AppSettings::default();
@@ -7322,6 +7431,162 @@ mod tests {
     }
 
     #[test]
+    fn hub_expands_inward_at_both_screen_edges_without_moving_the_pet() {
+        #[cfg(windows)]
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let ctx = D2dContext::new().unwrap();
+        let area = MonitorRect { x: -1920, y: 0, w: 1920, h: 1040 };
+        let wa = MonitorWorkArea { monitor: area, work: area };
+        for (wall, dir, dx) in [
+            (WallStickSide::Right, HubResizeDir::SW, -150),
+            (WallStickSide::Left, HubResizeDir::SE, 150),
+        ] {
+            let (bus, _rx) = EventBus::new();
+            let settings = AppSettings { scale: 1.0, hub_width: Some(280), ..Default::default() };
+            let mut c = CompanionState::new(bus, settings, AchievementsData::default(), 1.25);
+            c.last_wa = wa;
+            c.win_y = c.taskbar_dock_y(wa);
+            c.win_x = c.wall_stick_anchor(wa, wall).0;
+            let pet = c.pet_screen_bounds();
+            c.hub_open = true;
+            let mut surf = LayeredSurface::new(&ctx, c.win_w, c.main_surface_height()).unwrap();
+            c.render_main(&ctx, &mut surf);
+            surf.end_draw_to_dib().unwrap();
+            let initial = c.hub_rect.unwrap();
+            let grip = c.hit_zones.iter().find(|z| z.action == HitAction::HubResize(dir)).unwrap().rect;
+            let start = (c.main_surface_x() + (grip.x + grip.w / 2.) as i32, c.win_y + (grip.y + grip.h / 2.) as i32);
+            assert!(c.is_cursor_in_hub_or_bridge(start));
+            c.hub_resizing = Some(dir);
+            c.hub_resize_start_cursor = start;
+            c.hub_resize_start_size = (280, (initial.h / c.dpi_scale).round() as u32);
+            assert!(c.pointer_motion((start.0 + dx, start.1)));
+            c.render_main(&ctx, &mut surf);
+            surf.end_draw_to_dib().unwrap();
+            let enlarged = c.hub_rect.unwrap();
+            assert_eq!(enlarged.w, initial.w + dx.abs() as f32);
+            let left = c.main_surface_x() as f32 + enlarged.x;
+            assert!(left >= area.x as f32 && left + enlarged.w <= 0.0);
+            assert_eq!(pet, c.pet_screen_bounds());
+            assert!(c.is_cursor_on_companion_body((pet.0, pet.1)));
+            assert!(c.is_cursor_in_hub_or_bridge((start.0 + dx, start.1)));
+            if let Some(dir) = std::env::var_os("PIXEL_PAL_RENDER_DIR") {
+                save_pbgra_png(&std::path::PathBuf::from(dir).join(format!("hub-{wall:?}.png")), &surf);
+            }
+            c.hub_resizing = None;
+            c.win_y = c.wall_stick_anchor(wa, WallStickSide::Top).1;
+            let mut surf = LayeredSurface::new(&ctx, c.win_w, c.main_surface_height()).unwrap();
+            c.render_main(&ctx, &mut surf);
+            surf.end_draw_to_dib().unwrap();
+            let below = c.hub_rect.unwrap();
+            assert_eq!(below.w, enlarged.w);
+            assert!(c.win_y as f32 + below.y > c.pet_screen_bounds().5 as f32);
+            assert!(below.y + below.h < surf.height as f32);
+        }
+    }
+
+    #[test]
+    fn radial_gaps_keep_the_menu_open_without_activating_buttons() {
+        use crate::radial_menu::{RadialMenuState, RadialSide};
+        #[cfg(windows)]
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let ctx = D2dContext::new().unwrap();
+        let mut surf = LayeredSurface::new(&ctx, 260, 260).unwrap();
+        let area = MonitorRect { x: -1920, y: 0, w: 1920, h: 1080 };
+        let wa = MonitorWorkArea { monitor: area, work: area };
+        let (bus, _rx) = EventBus::new();
+        let mut comp = CompanionState::new(bus, AppSettings::default(), AchievementsData::default(), 1.25);
+        comp.win_x = -1200;
+        comp.win_y = 150;
+        let bounds = comp.pet_screen_bounds();
+        for side in [RadialSide::Top, RadialSide::Bottom, RadialSide::Left, RadialSide::Right] {
+            let mut menu = RadialMenuState { side, side_locked: true, progress: 1.0, ..Default::default() };
+            menu.render(&ctx, &mut surf, bounds, wa, 1.25, Lang::Ru, false, false, false, false).unwrap();
+            surf.end_draw_to_dib().unwrap();
+            let center = ((bounds.0 - menu.win_x) as f32, (bounds.1 - menu.win_y) as f32);
+            let screen = |x: f32, y: f32| (menu.win_x + x.round() as i32, menu.win_y + y.round() as i32);
+            for h in &menu.hits {
+                for step in 0..=10 {
+                    let t = step as f32 / 10.0;
+                    let p = screen(center.0 + (h.cx - center.0) * t, center.1 + (h.cy - center.1) * t);
+                    assert!(menu.keeps_open(p, bounds, 1.25), "{side:?} gap at {p:?}");
+                }
+            }
+            for pair in menu.hits.windows(2) {
+                let gap = screen((pair[0].cx + pair[1].cx) * 0.5, (pair[0].cy + pair[1].cy) * 0.5);
+                assert!(menu.keeps_open(gap, bounds, 1.25));
+            }
+            // The first button is in the nearest column for both side layouts.
+            let h = menu.hits[0];
+            let gap = ((center.0 + h.cx) * 0.5, (center.1 + h.cy) * 0.5);
+            assert_eq!(menu.hit_test(gap.0, gap.1), None);
+            let p = screen(gap.0, gap.1);
+            comp.set_hovered_pet(true);
+            comp.hover_leave_at = Some(Instant::now());
+            comp.update_radial_bridge(&menu, p);
+            comp.tick(wa, p, 0);
+            assert!(!comp.hovered_pet);
+            assert!(comp.is_radial_active());
+            comp.update_radial_bridge(&menu, (menu.win_x, menu.win_y));
+            assert!(!comp.is_radial_active());
+            menu.step(false, 0.2);
+            comp.update_radial_bridge(&menu, p);
+            assert!(!comp.is_radial_active(), "the gap alone must not open a closed menu");
+        }
+    }
+
+    #[test]
+    fn ceiling_bubbles_keep_full_height_and_stack_downwards() {
+        #[cfg(windows)]
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let ctx = D2dContext::new().unwrap();
+        let area = MonitorRect { x: 0, y: -1440, w: 2560, h: 1440 };
+        for (scale, dpi, font) in [(0.5, 1.0, 13), (1.0, 1.25, 13), (1.5, 1.5, 22)] {
+            let (bus, _rx) = EventBus::new();
+            let settings = AppSettings { scale, bubble_font_size: font, ..Default::default() };
+            let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), dpi);
+            comp.last_wa = MonitorWorkArea { monitor: area, work: area };
+            comp.win_x = 500;
+            comp.win_y = area.y + 250;
+            comp.clear_bubble();
+            comp.show_bubble(BubbleState::personal("Вторая реплика".into()));
+            let mut chat = BubbleState::personal("Надеюсь, это не рабочее совещание в пятницу вечером.".into());
+            chat.badge = "Чатик".into();
+            comp.show_bubble(chat);
+            let mut surf = LayeredSurface::new(&ctx, comp.win_w, comp.main_surface_height()).unwrap();
+            comp.render_main(&ctx, &mut surf);
+            surf.end_draw_to_dib().unwrap();
+            let rect = |c: &CompanionState, action| c.hit_zones.iter().find(|z| z.action == action).unwrap().rect;
+            let normal = rect(&comp, HitAction::BubbleArea(0));
+            comp.stuck_wall = Some(WallStickSide::Top);
+            (comp.win_x, comp.win_y) = comp.wall_stick_anchor(comp.last_wa, WallStickSide::Top);
+            let feet = comp.pet_screen_bounds().5;
+            let mut surf = LayeredSurface::new(&ctx, comp.win_w, comp.main_surface_height()).unwrap();
+            comp.render_main(&ctx, &mut surf);
+            surf.end_draw_to_dib().unwrap();
+            let first = rect(&comp, HitAction::BubbleArea(0));
+            let second = rect(&comp, HitAction::BubbleArea(1));
+            assert_eq!(first.h, normal.h);
+            assert!(comp.win_y as f32 + first.y > feet as f32);
+            assert!(second.y > first.y + first.h);
+            assert!(second.y + second.h <= surf.height as f32);
+            assert!(comp.win_y as f32 + second.y + second.h <= (area.y + area.h) as f32);
+            for action in [HitAction::BubbleClose(0), HitAction::BubbleCopy(0)] {
+                let button = rect(&comp, action);
+                assert!(button.y >= first.y && button.y + button.h <= first.y + first.h);
+            }
+            if let Some(dir) = std::env::var_os("PIXEL_PAL_RENDER_DIR") {
+                save_pbgra_png(&std::path::PathBuf::from(dir).join(format!("ceiling-{dpi}.png")), &surf);
+            }
+        }
+    }
+
+    #[test]
     fn verifies_drop_glow_dnd_sleep_and_overlay_screen_clamping() {
         #[cfg(windows)]
         unsafe {
@@ -7348,7 +7613,7 @@ mod tests {
         let _ = surf.end_draw_to_dib();
         let hr = comp.hub_rect.expect("hub_rect must be set");
         let screen_top = comp.win_y as f32 + hr.y;
-        let screen_right = comp.win_x as f32 + hr.x + hr.w;
+        let screen_right = comp.main_surface_x() as f32 + hr.x + hr.w;
         assert!(screen_top >= 0.0, "Hub clipped off top of monitor: screen_top={screen_top}");
         assert!(screen_right <= 2560.0, "Hub clipped off right of monitor: screen_right={screen_right}");
 
@@ -8124,6 +8389,38 @@ fn hub_stats_tab_does_not_panic_at_small_scale_top_edge_hidpi() {
     let bw_small = measure_bubble_w(0.5);
     let bw_normal = measure_bubble_w(1.0);
     assert_eq!(bw_small, bw_normal, "bubble width must not shrink when pet scale is 0.5");
+}
+
+#[test]
+fn calls_silence_spontaneous_speech_until_hangup() {
+    let (bus, _rx) = EventBus::new();
+    let settings = AppSettings { notifications_enabled: true, sound_enabled: false, ..Default::default() };
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+    let area = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 };
+    let wa = MonitorWorkArea { monitor: area, work: area };
+    let spike = || AppEvent::AudioBeat(crate::audio_beat::AudioBeatPayload {
+        bands: [0.8; 5], level: 0.9, bass: 0.0, beat: false, spike: true,
+    });
+    comp.clear_bubble();
+    comp.handle_event(spike(), wa);
+    assert_eq!(comp.bubbles.len(), 1);
+    let mut activity = comp.activity.clone();
+    activity.is_in_call = true;
+    comp.handle_event(AppEvent::ActivityChanged(activity.clone()), wa);
+    assert!(comp.bubbles.is_empty(), "joining a call should stop ongoing chatter");
+    comp.handle_event(spike(), wa);
+    comp.handle_event(AppEvent::SystemEvent(SystemEventPayload {
+        kind: "audio_device_in".into(), detail: String::new(),
+    }), wa);
+    comp.handle_event(AppEvent::TriggerTestNotification, wa);
+    assert!(comp.bubbles.is_empty());
+    assert!(comp.talk_until.is_none());
+    assert_eq!(comp.notif_history.len(), 1);
+    activity.is_in_call = false;
+    comp.handle_event(AppEvent::ActivityChanged(activity), wa);
+    comp.clear_bubble();
+    comp.handle_event(spike(), wa);
+    assert_eq!(comp.bubbles.len(), 1);
 }
 
 #[test]

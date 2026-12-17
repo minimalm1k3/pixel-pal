@@ -33,6 +33,10 @@ impl CompanionState {
                     next_w -= dx;
                     next_h += dy;
                 }
+                HubResizeDir::SE => {
+                    next_w += dx;
+                    next_h += dy;
+                }
             }
             let max_w = ((self.win_w as f32 / d) * 0.96).floor().clamp(236.0, 680.0);
             let max_h = ((self.win_h as f32 / d) * 0.66).floor().clamp(180.0, 480.0);
@@ -178,7 +182,7 @@ impl CompanionState {
         if !self.drag_dizzy_triggered
             && moved_dist > 180.0
             && !self.flying
-            && !self.settings.dnd
+            && self.can_speak()
             && now.duration_since(self.last_drag_remark) >= Duration::from_secs(45)
         {
             self.last_drag_remark = now;

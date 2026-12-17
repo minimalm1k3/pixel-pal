@@ -70,11 +70,12 @@ pub fn spawn_activity_monitor(bus: EventBus) {
 }
 
 impl CompanionState {
-    pub fn frame_interval(&self, finder_fast: bool, radial_progress: f32) -> u32 {
+    pub fn frame_interval(&self, finder_fast: bool, radial: &crate::radial_menu::RadialMenuState) -> u32 {
         let glow_anim = self.file_drag_over || (self.drop_glow > 0.001 && self.drop_glow < 0.999);
         let radial_pending = self.hovered_pet && !self.is_radial_active() && self.hover_pet_since.is_some();
-        let radial_anim = (self.is_radial_active() && radial_progress < 0.999)
-            || (!self.is_radial_active() && radial_progress > 0.001)
+        let radial_anim = (self.is_radial_active() && radial.progress < 0.999)
+            || (!self.is_radial_active() && radial.progress > 0.001)
+            || radial.hover_animating()
             || radial_pending;
         let desired_ms = if self.flying {
             10

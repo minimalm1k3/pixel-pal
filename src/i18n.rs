@@ -607,19 +607,6 @@ pub const AUDIO_SPIKE_EN: &[&str] = &[
     "Easy on the volume! Made me jump!",
 ];
 
-pub const CALL_JOIN_RU: &[&str] = &[
-    "Тсс, ты на созвоне! Делаю вид, что я серьёзный ассистент.",
-    "О, созвон! Проверь микрофон — «меня слышно?» классика жанра.",
-    "Надел гарнитуру, сижу тихо. Ты кивай с умным видом!",
-    "«Экран видно?» — готов спорить, эта фраза прозвучит в ближайшую минуту.",
-];
-pub const CALL_JOIN_EN: &[&str] = &[
-    "Shhh, you're on a call! Pretending to be a very serious assistant.",
-    "Call time! Classic check: 'Can everyone hear me?'",
-    "Headset on, staying quiet. Just nod wisely!",
-    "'Can you see my screen?' — betting that line happens in 30 seconds.",
-];
-
 pub const CALL_END_RU: &[&str] = &[
     "Созвон закончился! Признайся, это же можно было решить одним сообщением?",
     "Фух, отстрелялись! Снимаю гарнитуру, выдыхаем.",
