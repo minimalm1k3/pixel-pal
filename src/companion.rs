@@ -277,6 +277,14 @@ pub enum SessionTimerState {
     Resting(u64),
 }
 
+const BREAK_SNOOZE_MIN: u32 = 10;
+
+#[derive(Clone, Copy)]
+struct BreakSnooze {
+    until: Instant,
+    target_min: u32,
+}
+
 fn format_clock_hms(sec: u64) -> String {
     let h = sec / 3600;
     let m = (sec % 3600) / 60;
@@ -589,7 +597,7 @@ pub struct CompanionState {
     pub break_reminded: bool,
     pub break_escalated: bool,
     pub break_reminded_at: Option<Instant>,
-    pub snooze_until: Option<Instant>,
+    break_snooze: Option<BreakSnooze>,
     pub away_started_at: Option<Instant>,
     pub last_short_break_grumble: Instant,
     pub sleeping: bool,
@@ -785,7 +793,7 @@ impl CompanionState {
             break_reminded: false,
             break_escalated: false,
             break_reminded_at: None,
-            snooze_until: None,
+            break_snooze: None,
             away_started_at: None,
             last_short_break_grumble: now - Duration::from_secs(120),
             sleeping: false,
@@ -964,7 +972,9 @@ impl CompanionState {
     }
 
     pub fn has_visible_bubbles(&self) -> bool {
-        if self.is_radial_active() {
+        if self.rest_timer_seconds(Instant::now()).is_some() {
+            true
+        } else if self.is_radial_active() {
             self.bubbles.iter().any(|b| b.is_break || b.alarm().is_some())
         } else {
             !self.bubbles.is_empty()
@@ -1593,7 +1603,7 @@ impl CompanionState {
                 self.break_reminded = false;
                 self.break_escalated = false;
                 self.break_reminded_at = None;
-                self.snooze_until = None;
+                self.break_snooze = None;
                 self.away_started_at = None;
                 self.bubbles.retain(|b| !b.is_break && !b.is_away_countdown());
                 self.set_mood(CompanionMood::Happy, 2500);
@@ -2453,6 +2463,10 @@ impl CompanionState {
         });
     }
 
+    fn break_target_min(&self) -> u32 {
+        self.break_snooze.map_or(self.settings.break_interval_min, |s| s.target_min)
+    }
+
     pub fn show_break_bubble(&mut self, escalated: bool) {
         let lang = self.lang();
         self.break_reminded = true;
@@ -2460,11 +2474,10 @@ impl CompanionState {
         if self.break_reminded_at.is_none() {
             self.break_reminded_at = Some(Instant::now());
         }
-        let mins = self.settings.break_interval_min;
         let text = if escalated {
             i18n::pick_lang(lang, i18n::BREAK_ESCALATED_RU, i18n::BREAK_ESCALATED_EN).to_string()
         } else {
-            i18n::break_soft_phrase(lang, mins)
+            i18n::break_soft_phrase(lang, self.break_target_min())
         };
         self.set_mood(
             if escalated {
@@ -3473,11 +3486,23 @@ impl CompanionState {
             if elapsed >= grace {
                 return SessionTimerState::Resting(elapsed.saturating_sub(grace));
             }
+            return SessionTimerState::Working(self.active_work_sec);
         }
         if self.idle_sec >= crate::daily_stats::ACTIVE_IDLE_LIMIT_SEC {
             SessionTimerState::Resting(self.idle_sec)
         } else {
             SessionTimerState::Working(self.active_work_sec)
+        }
+    }
+
+    // A live status, independent of expiring speech, hover pauses and notification indices.
+    fn rest_timer_seconds(&self, now: Instant) -> Option<u64> {
+        if self.settings.dnd || self.activity.is_in_call || self.bubbles.iter().any(BubbleState::is_away_countdown) {
+            return None;
+        }
+        match self.session_timer_state(now) {
+            SessionTimerState::Resting(sec) => Some(sec),
+            SessionTimerState::Working(_) => None,
         }
     }
 
@@ -3513,21 +3538,6 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
                 expires_at: None,
-                is_break: false,
-            });
-        } else {
-            self.show_bubble(BubbleState {
-                badge: i18n::tr(lang, "Перерыв", "Break").to_string(),
-                title: String::new(),
-                text: i18n::format_away_start(0, lang),
-                color_swatch: None,
-                accent_border: Some(ColorF::rgb(74, 222, 128)),
-                actions: Vec::new(),
-                copyable_text: None,
-                click_notif: None,
-                click_open_settings_tab: None,
-                click_open_hub_tab: None,
-                expires_at: Some(now + Duration::from_secs(3)),
                 is_break: false,
             });
         }
@@ -3577,6 +3587,7 @@ impl CompanionState {
         let grace_sec = self.settings.away_grace_sec as u64;
         let now = Instant::now();
         let idle_sec = idle_ms / 1000;
+        let was_resting = self.rest_timer_seconds(now).is_some();
         self.idle_sec = idle_sec;
 
         let in_away_post_grace = self
@@ -3657,8 +3668,11 @@ impl CompanionState {
                     self.hud_needs_redraw = true;
                 }
             }
-            // After N seconds grace period, idle break timer starts; check for first PC interaction
-            if elapsed >= grace_sec && idle_ms < 1500 {
+            // Only input after the countdown ends counts as a return. With zero
+            // grace the click that started the break can still be under 1.5s old.
+            let rest_elapsed = now.duration_since(away_start).saturating_sub(Duration::from_secs(grace_sec));
+            // Allow for coarse OS input timestamps relative to Instant.
+            if idle_ms < 1500 && Duration::from_millis(idle_ms + 50) < rest_elapsed {
                 let away_idle_sec = elapsed.saturating_sub(grace_sec);
                 self.away_started_at = None;
                 let lang = self.lang();
@@ -3667,7 +3681,7 @@ impl CompanionState {
                     self.break_reminded = false;
                     self.break_escalated = false;
                     self.break_reminded_at = None;
-                    self.snooze_until = None;
+                    self.break_snooze = None;
                     self.bubbles.retain(|b| !b.is_break);
                     self.daily_stats.record_break();
                     crate::memory::STORE.with_borrow_mut(|m| m.record(&self.settings.memory, None));
@@ -3729,7 +3743,7 @@ impl CompanionState {
             self.break_reminded = false;
             self.break_escalated = false;
             self.break_reminded_at = None;
-            self.snooze_until = None;
+            self.break_snooze = None;
             self.bubbles.retain(|b| !b.is_break);
             if was_reminded {
                 self.daily_stats.record_break();
@@ -3790,7 +3804,7 @@ impl CompanionState {
 
             if idle_sec < 60 && !self.settings.dnd {
                 self.active_work_sec += 1;
-                let snoozed = self.snooze_until.map(|t| now < t).unwrap_or(false);
+                let snoozed = self.break_snooze.is_some_and(|s| now < s.until);
                 if !self.break_reminded
                     && !snoozed
                     && self.can_speak()
@@ -3807,6 +3821,11 @@ impl CompanionState {
             }
         }
         self.prev_idle_sec = idle_sec;
+        let resting = self.rest_timer_seconds(now).is_some();
+        if resting || was_resting {
+            self.needs_redraw = true;
+            self.hud_needs_redraw = true;
+        }
         if self.hub_open {
             self.needs_redraw = true;
         }
@@ -4312,12 +4331,20 @@ impl CompanionState {
                     self.toggle_away_break();
                 }
                 "break_snooze" => {
+                    if !self.bubbles.get(b_idx).is_some_and(|b| b.is_break) {
+                        return;
+                    }
+                    self.clear_bubble_at(b_idx);
                     achievements::record_break_snoozed(&mut self.achievements);
                     let _ = storage::save_achievements(&self.achievements);
                     self.break_reminded = false;
                     self.break_escalated = false;
                     self.break_reminded_at = None;
-                    self.snooze_until = Some(now + Duration::from_secs(10 * 60));
+                    // The deadline uses wall time. Active work ticks can pause or drift.
+                    self.break_snooze = Some(BreakSnooze {
+                        until: now + Duration::from_secs(u64::from(BREAK_SNOOZE_MIN) * 60),
+                        target_min: self.break_target_min().saturating_add(BREAK_SNOOZE_MIN),
+                    });
                     self.set_mood(CompanionMood::Smug, 3000);
                     self.show_bubble(BubbleState {
                         badge: i18n::tr(lang, "+10 мин", "+10 min").to_string(),
@@ -4724,7 +4751,7 @@ impl CompanionState {
             .clone()
             .unwrap_or_else(|| "#50a8eb".to_string());
 
-        let bubbles: Vec<serde_json::Value> = self
+        let mut bubbles: Vec<serde_json::Value> = self
             .bubbles
             .iter()
             .enumerate()
@@ -4777,6 +4804,19 @@ impl CompanionState {
                 })
             })
             .collect();
+
+        if let Some(sec) = self.rest_timer_seconds(now) {
+            // The timer is read-only. Keep its index outside the speech stack so
+            // a close request from an older display cannot dismiss a notification.
+            bubbles.push(serde_json::json!({
+                "index": i32::MAX,
+                "style": "rest",
+                "text": i18n::format_rest_timer(lang, &format_clock_hms(sec)),
+                "accentBorder": "#4ade80",
+                "actions": [],
+                "clickable": false
+            }));
+        }
 
         let hud_rows: Vec<serde_json::Value> = if self.settings.sys_monitor_enabled
             && has_any_enabled_metric(&self.settings.sys_monitor_metrics)
@@ -4975,7 +5015,7 @@ impl CompanionState {
                 "restText": format_duration(today.rest_sec, lang_str),
                 "breaks": today.breaks,
                 "activeWorkMin": self.active_work_sec / 60,
-                "breakIntervalMin": self.settings.break_interval_min,
+                "breakIntervalMin": self.break_target_min(),
                 "history": history,
             },
             "typing": {
@@ -5165,11 +5205,15 @@ impl CompanionState {
                 .map(|(i, b)| (i, b.clone()))
                 .collect();
 
-            if !visible_bubbles.is_empty() {
-                let mut anchor = BubbleAnchor::Pet {
-                    head: head_top_px,
-                    feet: (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round(),
-                };
+            let rest = self.rest_timer_seconds(now);
+            if rest.is_some() || !visible_bubbles.is_empty() {
+                let feet = (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round();
+                let mut anchor = BubbleAnchor::Pet { head: head_top_px, feet };
+                if let Some(sec) = rest {
+                    if let Some(next) = self.draw_rest_timer(ctx, surf, head_top_px, feet, sec) {
+                        anchor = next;
+                    }
+                }
                 for (orig_idx, b) in &visible_bubbles {
                     if let Some(next) = self.draw_speech_bubble(
                         ctx,
@@ -5239,6 +5283,38 @@ impl CompanionState {
         let screen_left = self.win_x as f32 + centered_x;
         let left = screen_left.clamp(visible_left, (visible_right - w).max(visible_left));
         ((left - origin).min(win_w - pad_win - w).round(), max_vis_w)
+    }
+
+    fn draw_rest_timer(
+        &self,
+        ctx: &D2dContext,
+        surf: &mut LayeredSurface,
+        head: f32,
+        feet: f32,
+        sec: u64,
+    ) -> Option<BubbleAnchor> {
+        let d = self.dpi_scale;
+        let fs = self.settings.bubble_font_size.clamp(10, 22) as f32 * d;
+        let fmt = ctx.make_text_format("Consolas", fs, true, false, TextAlign::Center, true, false).ok()?;
+        let text = i18n::format_rest_timer(self.lang(), &format_clock_hms(sec));
+        let win_w = surf.width as f32;
+        let h = (fs * 1.4 + 16.0 * d).round();
+        let w = (ctx.measure_text(&text, &fmt, win_w, h).0 + 26.0 * d).ceil();
+        let (x, _) = self.overlay_x_and_max_w(win_w, w);
+        let above = (head - 6.0 * d - h).round();
+        let below = above < self.overlay_min_y();
+        let y = if below { (feet + 10.0 * d).round() } else { above };
+        if y + h > surf.height as f32 - 6.0 * d {
+            return None;
+        }
+        let green = ColorF::rgb(74, 222, 128);
+        surf.draw_pixel_card(
+            x, y, w, h, ColorF::rgb(16, 22, 36), green, ColorF::rgba(0, 0, 0, 0),
+            Some(win_w * 0.5), below, d,
+        );
+        surf.draw_text(&text, &fmt, x, y, w, h, green);
+        let gap = (8.0 * d).round();
+        Some(if below { BubbleAnchor::Below(y + h + gap) } else { BubbleAnchor::Above(y - gap) })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7200,6 +7276,100 @@ mod tests {
     }
 
     #[test]
+    fn rest_timer_follows_the_hub_without_creating_speech() {
+        let (bus, _rx) = EventBus::new();
+        let settings = AppSettings {
+            away_grace_sec: 0,
+            language: "ru".into(),
+            sound_enabled: false,
+            ..Default::default()
+        };
+        let mut c = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+        c.clear_bubble();
+        c.talk_until = None;
+        let remote_timer = |c: &CompanionState| {
+            let state: serde_json::Value = serde_json::from_str(&c.build_remote_state_json()).unwrap();
+            let timers: Vec<_> = state["bubbles"].as_array().unwrap().iter()
+                .filter(|b| b["style"] == "rest").collect();
+            assert!(timers.len() <= 1);
+            timers.first().map(|b| b["text"].as_str().unwrap().to_owned())
+        };
+        c.start_away_break();
+        assert_eq!(remote_timer(&c).as_deref(), Some("Отдых: 00:00"));
+        c.away_started_at = Some(Instant::now() - Duration::from_secs(1));
+        c.on_one_second_tick(995);
+        assert_eq!(remote_timer(&c).as_deref(), Some("Отдых: 00:01"));
+        c.away_started_at = Some(Instant::now() - Duration::from_secs(65));
+        c.needs_redraw = false;
+        c.on_one_second_tick(65_000);
+        assert!(c.needs_redraw && c.sleeping && c.has_visible_bubbles());
+        assert!(c.talk_until.is_none());
+        assert_eq!(remote_timer(&c).as_deref(), Some("Отдых: 01:05"));
+        c.activity.is_in_call = true;
+        assert!(remote_timer(&c).is_none());
+        c.activity.is_in_call = false;
+        c.settings.dnd = true;
+        assert!(remote_timer(&c).is_none());
+        c.settings.dnd = false;
+        c.on_one_second_tick(100);
+        assert!(remote_timer(&c).is_none());
+        c.settings.language = "en".into();
+        c.on_one_second_tick(59_000);
+        assert!(remote_timer(&c).is_none());
+        c.on_one_second_tick(60_000);
+        assert_eq!(remote_timer(&c).as_deref(), Some("Rest: 01:00"));
+        c.on_one_second_tick(3_661_000);
+        assert_eq!(remote_timer(&c).as_deref(), Some("Rest: 1:01:01"));
+        c.on_one_second_tick(0);
+        assert!(remote_timer(&c).is_none());
+    }
+
+    #[test]
+    fn break_snooze_adds_ten_minutes_each_time_until_rest_or_reset() {
+        for language in ["ru", "en"] {
+            let (bus, _rx) = EventBus::new();
+            let settings = AppSettings {
+                language: language.into(),
+                sound_enabled: false,
+                break_interval_min: 45,
+                ..Default::default()
+            };
+            let mut c = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+            c.clear_bubble();
+            c.active_work_sec = 45 * 60 - 1;
+            c.on_one_second_tick(0);
+            for minutes in [45, 55, 65] {
+                let idx = c.bubbles.iter().position(|b| b.is_break).unwrap();
+                let message = &c.bubbles[idx].text;
+                assert!(message.contains(&format!("{minutes} ")), "{message}");
+                let work = c.active_work_sec;
+                c.handle_hit_action(HitAction::BubbleAction(idx, "break_snooze".into()));
+                assert_eq!(c.settings.break_interval_min, 45);
+                assert_eq!(c.active_work_sec, work);
+                assert!(!c.bubbles.iter().any(|b| b.is_break));
+                let hub: serde_json::Value = serde_json::from_str(&c.build_remote_hub_json()).unwrap();
+                assert_eq!(hub["stats"]["breakIntervalMin"], minutes + 10);
+                c.on_one_second_tick(0);
+                assert!(!c.bubbles.iter().any(|b| b.is_break));
+                // Simulate the deadline without assuming exactly 600 one-second ticks.
+                c.break_snooze.as_mut().unwrap().until = Instant::now();
+                c.active_work_sec += 590;
+                c.on_one_second_tick(0);
+            }
+            c.on_one_second_tick(c.settings.idle_reset_min.max(1) as u64 * 60_000);
+            assert_eq!(c.active_work_sec, 0);
+            c.active_work_sec = 45 * 60 - 1;
+            c.on_one_second_tick(0);
+            let idx = c.bubbles.iter().position(|b| b.is_break).unwrap();
+            assert!(c.bubbles[idx].text.contains("45 "));
+            c.handle_hit_action(HitAction::BubbleAction(idx, "break_snooze".into()));
+            c.handle_event(AppEvent::ResetBreakTimer, MonitorWorkArea::default());
+            let hub: serde_json::Value = serde_json::from_str(&c.build_remote_hub_json()).unwrap();
+            assert_eq!(hub["stats"]["breakIntervalMin"], 45);
+        }
+    }
+
+    #[test]
     fn enabling_taskbar_mode_drops_from_current_position_and_can_be_interrupted() {
         let (bus, _rx) = EventBus::new();
         let settings = AppSettings { dock_to_taskbar: false, sound_enabled: false, ..Default::default() };
@@ -7804,6 +7974,7 @@ mod tests {
         comp.on_one_second_tick(100);
         assert!(comp.away_started_at.is_some(), "Input inside N-sec grace must not end away break");
         assert!(comp.bubbles.iter().any(|b| b.is_away_countdown() && b.title == "00:05"), "Live countdown must tick down to 00:05");
+        assert!(comp.rest_timer_seconds(Instant::now()).is_none());
         assert_eq!(comp.active_work_sec, 1800, "Work timer stays paused during away break");
 
         // 9a2. Once N-sec finishes while user is idle, countdown bubble auto-clears and idle timer runs
@@ -7811,6 +7982,7 @@ mod tests {
         comp.on_one_second_tick(5000);
         assert!(comp.away_started_at.is_some(), "Idle after grace keeps away break running");
         assert!(!comp.bubbles.iter().any(|b| b.is_away_countdown()), "Countdown bubble clears once N-sec expires");
+        assert_eq!(comp.rest_timer_seconds(Instant::now()), Some(1));
 
         // 9b. Returning after 20s grace + 45s idle (< 2 min minimum) -> grumble, work timer NOT reset!
         comp.away_started_at = Some(Instant::now() - Duration::from_secs(20 + 45));
@@ -7870,8 +8042,16 @@ mod tests {
         comp.render_main(&d2d, &mut surf);
         let _ = surf.end_draw_to_dib();
         save_pbgra_png(&dump_dir.join("verify_hub_rest.png"), &surf);
+        comp.hub_open = false;
+        comp.on_one_second_tick(155_000);
+        comp.bubbles.clear();
+        comp.particles.clear();
+        comp.render_main(&d2d, &mut surf);
+        surf.end_draw_to_dib().unwrap();
+        save_pbgra_png(&dump_dir.join("verify_rest_timer.png"), &surf);
 
         // 11. Visual dumps of wall-stick slime (left wall, stretched pull, top ceiling)
+        comp.sleeping = false;
         comp.hub_open = false;
         comp.idle_sec = 0;
         comp.mood = CompanionMood::Neutral;

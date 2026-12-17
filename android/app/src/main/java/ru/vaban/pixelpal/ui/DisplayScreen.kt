@@ -822,7 +822,16 @@ private fun PixelBubbleStack(
             ) {
                 Column(modifier = Modifier.fillMaxWidth()) {
                     val hasHeader = b.badge.isNotBlank() || b.title.isNotBlank()
-                    if (hasHeader) {
+                    if (b.style == "rest") {
+                        Text(
+                            text = b.text,
+                            color = palette.good,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.align(Alignment.CenterHorizontally),
+                        )
+                    } else if (hasHeader) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             modifier = Modifier.fillMaxWidth(),

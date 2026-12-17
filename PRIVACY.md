@@ -17,7 +17,7 @@ Like any web server, GitHub sees your IP address and the request's user agent (`
 
 The External Display feature is on by default and can be turned off in the settings. While it is on, the app announces itself on your local network so that the Android app can find it. The announcement includes your computer's name, the connection port the current character's name and whether a device is connected.
 
-After you pair a device with a QR code or PIN, the app sends it the character's picture, speech bubbles (which can include notification and reminder text), Pixel Hub data (including recent notifications and clipboard history) and sound effects with their volume levels. This traffic goes directly between your devices and is not encrypted, so use it on a network you trust.
+After you pair a device with a QR code or PIN, the app sends it the character's picture, speech bubbles (which can include notification and reminder text and elapsed break time), Pixel Hub data (including recent notifications and clipboard history) and sound effects with their volume levels. This traffic goes directly between your devices and is not encrypted, so use it on a network you trust.
 
 ## Data on your computer
 
@@ -59,7 +59,7 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 
 Внешний экран включён по умолчанию, его можно отключить в настройках. Пока он включён, приложение объявляет о себе в локальной сети, чтобы его нашло приложение для Android. В объявлении есть имя компьютера, порт подключения, имя текущего персонажа и признак того, что устройство уже подключено.
 
-После подключения устройства по QR-коду или PIN на него передаются изображение персонажа, облачка (в них может быть текст уведомлений и напоминаний), данные Pixel Hub (включая последние уведомления и историю буфера обмена) и звуковые эффекты с указанием громкости. Данные идут напрямую между вашими устройствами и не шифруются, поэтому пользуйтесь этой функцией в сети, которой доверяете.
+После подключения устройства по QR-коду или PIN на него передаются изображение персонажа, облачка (в них могут быть текст уведомлений и напоминаний и длительность текущего отдыха), данные Pixel Hub (включая последние уведомления и историю буфера обмена) и звуковые эффекты с указанием громкости. Данные идут напрямую между вашими устройствами и не шифруются, поэтому пользуйтесь этой функцией в сети, которой доверяете.
 
 ## Данные на вашем компьютере
 

@@ -92,7 +92,7 @@ data class RemoteBubble(
     val badge: String,
     val title: String,
     val text: String,
-    val style: String, // "normal" | "escalated" | "achievement" | "bsod"
+    val style: String, // "normal" | "escalated" | "achievement" | "bsod" | "rest"
     val colorSwatch: String?,
     val accentBorder: String?,
     val actions: List<BubbleAction>,

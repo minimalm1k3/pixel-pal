@@ -162,14 +162,8 @@ pub fn format_away_countdown(rem_sec: u64, lang: Lang) -> String {
     }
 }
 
-pub fn format_away_start(grace_sec: u32, lang: Lang) -> String {
-    if grace_sec == 0 {
-        return match lang {
-            Lang::Ru => "Понял, жду! Отсчёт отдыха уже пошёл — до следующего взаимодействия с ПК.".to_string(),
-            Lang::En => "Got it! Break timer is running — I'll wait until your next input.".to_string(),
-        };
-    }
-    format_away_countdown(grace_sec as u64, lang)
+pub fn format_rest_timer(lang: Lang, clock: &str) -> String {
+    format!("{} {clock}", tr(lang, "Отдых:", "Rest:"))
 }
 
 pub fn format_short_sec(sec: u64, lang: Lang) -> String {
