@@ -842,36 +842,32 @@ impl Animation {
             }
         }
     }
-    // Inverse nearest-neighbour mapping keeps face, headwear and equipment registered.
-    // The background buffer retains the floor shadow and particles.
+    // Keep pixel art 1:1 crisp: translate by whole pixels without affine stretching/shearing.
+    // The background buffer retains the floor shadow, wall slime, and particles.
     pub fn composite(
         &self,
         stage: &mut PixelStage,
-        skin: &CompiledSkin,
-        cx: i32,
-        cy: i32,
+        _skin: &CompiledSkin,
+        _cx: i32,
+        _cy: i32,
         _time: f32,
     ) {
         let a = self.pose;
-        let (sn, cs) = a.angle.sin_cos();
-        let floor = skin.rel_bottom.max(1) as f32;
-        let sx = 1. / (1. + a.squash * 0.45);
-        let sy = 1. / (1. - a.squash);
+        let ox = (a.dx + a.tilt * 8.0).round() as i32;
+        let oy = (a.dy + a.squash * 4.0).round() as i32;
         let opacity = (1. - a.fade).clamp(0.06, 1.);
-        for y in 0..STAGE_H {
-            let dy = y as f32 - cy as f32 - a.dy;
-
-            let shift = a.dx - a.tilt * dy;
-            for x in 0..STAGE_W {
-                let dx = x as f32 - cx as f32 - shift;
-                let xx = (dx * cs + dy * sn) * sx;
-                let yy = floor + ((dy * cs - dx * sn) - floor) * sy;
-                let ix = cx + xx.round() as i32;
-                let iy = cy + yy.round() as i32;
-                if !(0..STAGE_W as i32).contains(&ix) || !(0..STAGE_H as i32).contains(&iy) {
+        for y in 0..STAGE_H as i32 {
+            let iy = y - oy;
+            if !(0..STAGE_H as i32).contains(&iy) {
+                continue;
+            }
+            let row_off = iy as usize * STAGE_W;
+            for x in 0..STAGE_W as i32 {
+                let ix = x - ox;
+                if !(0..STAGE_W as i32).contains(&ix) {
                     continue;
                 }
-                let mut col = stage.layer[iy as usize * STAGE_W + ix as usize];
+                let mut col = stage.layer[row_off + ix as usize];
                 if col.3 == 0 {
                     continue;
                 }
@@ -883,13 +879,13 @@ impl Animation {
                 if a.trail > 0.02 {
                     for j in [1, 2] {
                         stage.blend_px(
-                            x as i32 - j * 9 * self.cue.dir as i32,
-                            y as i32 + j * 3,
+                            x - j * 9 * self.cue.dir as i32,
+                            y + j * 3,
                             col.with_alpha(a.trail / (j + 1) as f32),
                         )
                     }
                 }
-                stage.blend_px(x as i32, y as i32, col.with_alpha(opacity))
+                stage.blend_px(x, y, col.with_alpha(opacity))
             }
         }
     }
@@ -1250,7 +1246,14 @@ impl CompanionState {
             beat,
             if quiet && !manual { gain * 0.35 } else { gain },
         );
-        if self.parachute.glide() {
+        if self.stuck_wall.is_some() {
+            // Keep the stuck pet firmly anchored to its slime pad.
+            m.anim.pose.dx = 0.;
+            m.anim.pose.dy = 0.;
+            m.anim.pose.tilt = 0.;
+            m.anim.pose.squash = 0.;
+            m.anim.pose.angle = 0.;
+        } else if self.parachute.glide() {
             // Suspend the entire skin (including its face and accessories) from the lines.
             m.anim.pose.angle = -self.parachute.tilt();
         }

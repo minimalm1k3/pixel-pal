@@ -1546,6 +1546,24 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         draw_aura_back(stage, compiled, state, aura_id, cx, cy, body_left, body_top, body_right, body_bottom);
     }
 
+    let wall_body_left = STAGE_CX + compiled.rel_left;
+    let wall_body_right = STAGE_CX + compiled.rel_right;
+    let wall_body_top = STAGE_CY + compiled.rel_top;
+    let wall_body_bottom = STAGE_CY + compiled.rel_bottom;
+
+    if let Some((stick_side, stick_pull)) = state.wall_stick {
+        draw_wall_slime_back(
+            stage,
+            stick_side,
+            stick_pull,
+            wall_body_left,
+            wall_body_right,
+            wall_body_top,
+            wall_body_bottom,
+            vfx_time,
+        );
+    }
+
     if let Some(anim) = state.animation {
         stage.layer.resize(STAGE_W * STAGE_H, Rgba::TRANSPARENT);
         std::mem::swap(&mut stage.layer, &mut stage.pixels);
@@ -1613,19 +1631,6 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     let mouth_y = cy + compiled.mouth_offset[1];
     let body_top = cy + compiled.rel_top;
     let body_bottom = cy + compiled.rel_bottom;
-
-    if let Some((stick_side, stick_pull)) = state.wall_stick {
-        draw_wall_slime_back(
-            stage,
-            stick_side,
-            stick_pull,
-            body_left,
-            body_right,
-            body_top,
-            body_bottom,
-            vfx_time,
-        );
-    }
 
     if glitch_level > 0.12 && face_base.is_some() {
         let rgb_off = (3.0 * glitch_level).round().max(2.0) as i32;
@@ -1844,19 +1849,6 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         pick_mouth_frame(mouth, state.mood, state.talk_phase)
     };
     stage.draw_sprite(mouth, mouth_frame, mouth_x, mouth_y, None, body_alpha, 0.0, vfx_time);
-
-    if let Some((stick_side, stick_pull)) = state.wall_stick {
-        draw_wall_slime_front(
-            stage,
-            stick_side,
-            stick_pull,
-            body_left,
-            body_right,
-            body_top,
-            body_bottom,
-            vfx_time,
-        );
-    }
 
     // 4. Reactive eyewear (activity glasses override Eyes slot)
     let frame_key = if state.anim_frame % 2 == 0 { "a" } else { "b" };
@@ -2544,6 +2536,19 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     if let Some(anim) = state.animation {
         std::mem::swap(&mut stage.layer, &mut stage.pixels);
         anim.composite(stage, compiled, cx, cy, vfx_time);
+    }
+
+    if let Some((stick_side, stick_pull)) = state.wall_stick {
+        draw_wall_slime_front(
+            stage,
+            stick_side,
+            stick_pull,
+            wall_body_left,
+            wall_body_right,
+            wall_body_top,
+            wall_body_bottom,
+            vfx_time,
+        );
     }
 
     // 7. 5-bar pixel equalizer when audio is playing

@@ -2,7 +2,7 @@ Unicode true
 !include "MUI2.nsh"
 
 !ifndef VERSION
-  !define VERSION "2.6.5"
+  !define VERSION "2.6.6"
 !endif
 
 Name "Pixel Pal ${VERSION}"
