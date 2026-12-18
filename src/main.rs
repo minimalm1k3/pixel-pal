@@ -277,10 +277,12 @@ impl IDropTarget_Impl for CompanionDropTarget_Impl {
         }
         if ok {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.companion.set_file_drag_over(true);
-                    app.adjust_timer_rate();
-                    app.present_main();
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.companion.set_file_drag_over(true);
+                        app.adjust_timer_rate();
+                        app.present_main();
+                    }
                 }
             });
         }
@@ -301,11 +303,13 @@ impl IDropTarget_Impl for CompanionDropTarget_Impl {
         }
         if ok {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    if !app.companion.file_drag_over {
-                        app.companion.set_file_drag_over(true);
-                        app.adjust_timer_rate();
-                        app.present_main();
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        if !app.companion.file_drag_over {
+                            app.companion.set_file_drag_over(true);
+                            app.adjust_timer_rate();
+                            app.present_main();
+                        }
                     }
                 }
             });
@@ -316,10 +320,12 @@ impl IDropTarget_Impl for CompanionDropTarget_Impl {
     fn DragLeave(&self) -> windows::core::Result<()> {
         self.has_files.set(false);
         APP.with(|cell| {
-            if let Some(app) = cell.borrow_mut().as_mut() {
-                app.companion.set_file_drag_over(false);
-                app.adjust_timer_rate();
-                app.present_main();
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(app) = guard.as_mut() {
+                    app.companion.set_file_drag_over(false);
+                    app.adjust_timer_rate();
+                    app.present_main();
+                }
             }
         });
         Ok(())
@@ -340,14 +346,16 @@ impl IDropTarget_Impl for CompanionDropTarget_Impl {
             }
         }
         APP.with(|cell| {
-            if let Some(app) = cell.borrow_mut().as_mut() {
-                app.companion.set_file_drag_over(false);
-                app.adjust_timer_rate();
-                if !paths.is_empty() {
-                    app.companion.bus.send(AppEvent::FilesDropped(paths));
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(app) = guard.as_mut() {
+                    app.companion.set_file_drag_over(false);
+                    app.adjust_timer_rate();
+                    if !paths.is_empty() {
+                        app.companion.bus.send(AppEvent::FilesDropped(paths));
+                    }
+                    app.present_main();
+                    app.update_hud();
                 }
-                app.present_main();
-                app.update_hud();
             }
         });
         Ok(())
@@ -1668,11 +1676,13 @@ unsafe extern "system" fn main_wnd_proc(
         WM_KEYDOWN => {
             if wparam.0 as u16 == VK_ESCAPE.0 {
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        if app.companion.hub_open {
-                            app.companion.hub_open = false;
-                            app.present_main();
-                            app.update_hud();
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            if app.companion.hub_open {
+                                app.companion.hub_open = false;
+                                app.present_main();
+                                app.update_hud();
+                            }
                         }
                     }
                 });
@@ -1723,7 +1733,9 @@ unsafe extern "system" fn main_wnd_proc(
             let lx = loword_i16(lparam.0);
             let ly = hiword_i16(lparam.0);
             APP.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return;
+                };
                 let Some(app) = guard.as_mut() else {
                     return;
                 };
@@ -1788,7 +1800,9 @@ unsafe extern "system" fn main_wnd_proc(
             let lx = loword_i16(lparam.0);
             let ly = hiword_i16(lparam.0);
             APP.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return;
+                };
                 let Some(app) = guard.as_mut() else {
                     return;
                 };
@@ -1908,7 +1922,10 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_MOUSELEAVE => {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return;
+                };
+                if let Some(app) = guard.as_mut() {
                     app.mouse_tracked = false;
                     app.companion.cursor_local = None;
                     if !app.companion.dragging {
@@ -1941,7 +1958,9 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONUP => {
             let _ = ReleaseCapture();
             APP.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return;
+                };
                 let Some(app) = guard.as_mut() else {
                     return;
                 };
@@ -1982,24 +2001,28 @@ unsafe extern "system" fn main_wnd_proc(
         }
         WM_RBUTTONDOWN => {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.companion.note_companion_click_down(Instant::now());
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.companion.note_companion_click_down(Instant::now());
+                    }
                 }
             });
             return LRESULT(0);
         }
         WM_RBUTTONUP => {
             APP.with(|cell| {
-                if let Some(app) = cell.borrow_mut().as_mut() {
-                    app.companion.note_companion_right_click_up(Instant::now());
-                    app.companion.hub_open = !app.companion.hub_open;
-                    if app.companion.hub_open {
-                        app.hide_radial_immediate();
-                        app.companion.bubbles.retain(|b| b.is_break);
-                        app.companion.hub_scroll = 0.0;
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.companion.note_companion_right_click_up(Instant::now());
+                        app.companion.hub_open = !app.companion.hub_open;
+                        if app.companion.hub_open {
+                            app.hide_radial_immediate();
+                            app.companion.bubbles.retain(|b| b.is_break);
+                            app.companion.hub_scroll = 0.0;
+                        }
+                        app.present_main();
+                        app.update_hud();
                     }
-                    app.present_main();
-                    app.update_hud();
                 }
             });
             return LRESULT(0);
@@ -2008,7 +2031,9 @@ unsafe extern "system" fn main_wnd_proc(
             let delta = ((wparam.0 >> 16) as u16) as i16;
             let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
             APP.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else {
+                    return;
+                };
                 let Some(app) = guard.as_mut() else {
                     return;
                 };
@@ -2062,10 +2087,12 @@ unsafe extern "system" fn main_wnd_proc(
             DragFinish(hdrop);
             if !paths.is_empty() {
                 APP.with(|cell| {
-                    if let Some(app) = cell.borrow_mut().as_mut() {
-                        app.companion.bus.send(AppEvent::FilesDropped(paths));
-                        app.present_main();
-                        app.update_hud();
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            app.companion.bus.send(AppEvent::FilesDropped(paths));
+                            app.present_main();
+                            app.update_hud();
+                        }
                     }
                 });
             }

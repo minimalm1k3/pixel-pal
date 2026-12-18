@@ -54,18 +54,23 @@ pub fn activate_notification(
     launch_args: &str,
     _activation_type: &str,
 ) -> Result<bool, String> {
-    let url = launch_args.trim();
-    if url.starts_with("https://") || url.starts_with("http://") {
-        let mut cmd = std::process::Command::new("/usr/bin/open");
-        if !name.trim().is_empty() {
-            cmd.args(["-a", name.trim()]);
+    let id_owned = id.to_string();
+    let name_owned = name.to_string();
+    let url = launch_args.trim().to_string();
+    std::thread::spawn(move || {
+        if url.starts_with("https://") || url.starts_with("http://") {
+            let mut cmd = std::process::Command::new("/usr/bin/open");
+            if !name_owned.trim().is_empty() {
+                cmd.args(["-a", name_owned.trim()]);
+            }
+            cmd.arg(&url);
+            if cmd.status().map(|s| s.success()).unwrap_or(false) {
+                return;
+            }
         }
-        cmd.arg(url);
-        if cmd.status().map(|s| s.success()).unwrap_or(false) {
-            return Ok(true);
-        }
-    }
-    activate_notification_app(id, name)
+        let _ = activate_notification_app(&id_owned, &name_owned);
+    });
+    Ok(true)
 }
 
 pub fn activate_notification_app(id: &str, name: &str) -> Result<bool, String> {

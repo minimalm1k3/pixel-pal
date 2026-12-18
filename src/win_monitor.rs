@@ -907,8 +907,8 @@ fn shell_open_target(target: &str) -> bool {
 }
 
 /// Activate a Windows toast notification like clicking it in the native Action Center.
-/// Runs COM activation on a short background worker so the UI thread never blocks on
-/// out-of-process activators (e.g. Chrome's `notification_helper.exe`).
+/// Runs all COM and `ShellExecuteW` activation on a short background worker so the UI thread
+/// never blocks or pumps nested STA messages while `APP` is borrowed.
 pub fn activate_notification(
     primary_id: &str,
     app_name: &str,
@@ -919,41 +919,41 @@ pub fn activate_notification(
         let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
 
-    // Protocol activation (e.g. nvidiaapp://..., custom URI schemes)
-    if activation_type.eq_ignore_ascii_case("protocol") && !launch_args.trim().is_empty() {
-        if shell_open_target(launch_args.trim()) {
-            return Ok(true);
-        }
-    }
-
     let primary_owned = primary_id.trim().to_string();
     let app_owned = app_name.to_string();
     let launch_owned = launch_args.to_string();
+    let is_protocol = activation_type.eq_ignore_ascii_case("protocol");
 
-    if !launch_owned.is_empty() && !primary_owned.is_empty() {
-        std::thread::spawn(move || {
-            let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+    std::thread::spawn(move || {
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
 
-            let activated = try_activate_toast_com(&primary_owned, &launch_owned)
+        let mut activated = false;
+
+        // Protocol activation (e.g. nvidiaapp://..., custom URI schemes)
+        if is_protocol && !launch_owned.trim().is_empty() {
+            activated = shell_open_target(launch_owned.trim());
+        }
+
+        if !activated && !launch_owned.is_empty() && !primary_owned.is_empty() {
+            activated = try_activate_toast_com(&primary_owned, &launch_owned)
                 || try_activate_uwp_with_args(&primary_owned, &launch_owned)
                 || extract_launch_url(&launch_owned)
                     .map(|url| shell_open_target(&url))
                     .unwrap_or(false);
+        }
 
-            if com_ok {
-                unsafe {
-                    CoUninitialize();
-                }
+        if !activated {
+            let _ = activate_notification_app(&primary_owned, &app_owned);
+        }
+
+        if com_ok {
+            unsafe {
+                CoUninitialize();
             }
+        }
+    });
 
-            if !activated {
-                let _ = activate_notification_app(&primary_owned, &app_owned);
-            }
-        });
-        return Ok(true);
-    }
-
-    activate_notification_app(primary_id, app_name)
+    Ok(true)
 }
 
 /// Bring the application that sent a Windows notification to the foreground.
@@ -1059,19 +1059,20 @@ pub fn windows_keyboard_settings_uri() -> &'static str {
 /// Opens the Windows Settings Keyboard page via `ms-settings:` so the user can toggle
 /// "Use the Print screen key to open screen capture" with immediate effect.
 pub fn open_windows_keyboard_settings() -> bool {
-    let verb = to_wide("open");
-    let target = to_wide(windows_keyboard_settings_uri());
-    let res = unsafe {
-        ShellExecuteW(
-            HWND::default(),
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(target.as_ptr()),
-            PCWSTR::null(),
-            PCWSTR::null(),
-            SW_SHOW,
-        )
-    };
-    (res.0 as isize) > 32
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+    let uri = windows_keyboard_settings_uri().to_string();
+    std::thread::spawn(move || {
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
+        let _ = shell_open_target(&uri);
+        if com_ok {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    });
+    true
 }
 
 /// Playful easter-egg punishment: pulls the cursor into the pet's mouth briefly,
