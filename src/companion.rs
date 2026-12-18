@@ -3107,8 +3107,9 @@ impl CompanionState {
             && achievements::friendship_rank(&self.achievements) >= FriendshipRank::Buddy
         {
             target_walk_x = (t * 4.2).sin() * 7.0;
+            // Pose only: switching the mood here closed the eyes into ^ ^ arcs for
+            // ~100 ms on every beat, which read as frantic blinking.
             if self.beat_bounce > 1.5 {
-                self.scene_mood = Some(CompanionMood::Happy);
                 self.scene_body_frame = Some("happy");
             }
             self.needs_redraw = true;
