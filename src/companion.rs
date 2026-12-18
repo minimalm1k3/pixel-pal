@@ -631,6 +631,7 @@ pub struct CompanionState {
     // Stacked Bubbles & Pixel Hub
     pub bubbles: Vec<BubbleState>,
     pub copied_bubble: Option<(usize, Instant)>,
+    pub overlay_below_pet: bool,
     pub hub_open: bool,
     pub hub_tab: HubTab,
     pub hub_scroll: f32,
@@ -841,6 +842,7 @@ impl CompanionState {
             notif_group_at: now - Duration::from_secs(60),
             bubbles: Vec::new(),
             copied_bubble: None,
+            overlay_below_pet: false,
             hub_open: false,
             hub_tab: HubTab::Notifs,
             hub_scroll: 0.0,
@@ -1241,6 +1243,14 @@ impl CompanionState {
             && !self.sleeping
             && !self.settings.dnd
             && !self.dragging
+    }
+
+    pub fn overlay_occupies_top(&self) -> bool {
+        (self.is_mini_player_visible() || self.has_visible_bubbles()) && !self.overlay_below_pet
+    }
+
+    pub fn overlay_occupies_bottom(&self) -> bool {
+        (self.is_mini_player_visible() || self.has_visible_bubbles()) && self.overlay_below_pet
     }
 
     pub fn should_show_hud(&self) -> bool {
@@ -5029,11 +5039,11 @@ impl CompanionState {
         .to_string()
     }
 
-    /// Bring the transparent canvas inside the work area while the Hub is open.
+    /// Bring the transparent canvas inside the work area while any overlay is open.
     /// win_x stays anchored to the pet for movement, physics and saved position.
     pub fn main_surface_x(&self) -> i32 {
         let work = self.last_wa.work;
-        if self.hub_open && work.w > 0 {
+        if (self.hub_open || self.has_visible_bubbles() || self.is_mini_player_visible()) && work.w > 0 {
             self.win_x.clamp(work.x, (work.x + work.w - self.win_w).max(work.x))
         } else {
             self.win_x
@@ -5044,7 +5054,9 @@ impl CompanionState {
     /// the drawing surface, keeping the pet, drag bounds and saved position fixed.
     pub fn main_surface_height(&self) -> i32 {
         let work = self.last_wa.work;
-        if !(self.hub_open || self.has_visible_bubbles()) || self.win_y >= work.y {
+        if !(self.hub_open || self.has_visible_bubbles() || self.is_mini_player_visible())
+            || self.win_y >= work.y
+        {
             return self.win_h;
         }
         let room = work.y + work.h - self.win_y - self.win_h;
@@ -5060,6 +5072,7 @@ impl CompanionState {
     /// into `surf` and populates `self.hit_zones`.
     pub fn render_main(&mut self, ctx: &D2dContext, surf: &mut LayeredSurface) {
         self.hit_zones.clear();
+        self.overlay_below_pet = false;
         let w = surf.width as f32;
         let h = self.win_h as f32;
         let now = Instant::now();
@@ -5207,11 +5220,12 @@ impl CompanionState {
                 .collect();
 
             let rest = self.rest_timer_seconds(now);
+            let feet = (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round();
             if rest.is_some() || !visible_bubbles.is_empty() {
-                let feet = (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round();
                 let mut anchor = BubbleAnchor::Pet { head: head_top_px, feet };
                 if let Some(sec) = rest {
                     if let Some(next) = self.draw_rest_timer(ctx, surf, head_top_px, feet, sec) {
+                        self.overlay_below_pet |= matches!(next, BubbleAnchor::Below(_));
                         anchor = next;
                     }
                 }
@@ -5229,6 +5243,7 @@ impl CompanionState {
                         text_muted,
                         accent,
                     ) {
+                        self.overlay_below_pet |= matches!(next, BubbleAnchor::Below(_));
                         anchor = next;
                     } else {
                         break;
@@ -5241,6 +5256,7 @@ impl CompanionState {
                     surf,
                     w,
                     head_top_px,
+                    feet,
                     card_bg,
                     card_border,
                     card_shadow,
@@ -5309,9 +5325,10 @@ impl CompanionState {
             return None;
         }
         let green = ColorF::rgb(74, 222, 128);
+        let tail_x = win_w * 0.5 + (self.win_x - self.main_surface_x()) as f32;
         surf.draw_pixel_card(
             x, y, w, h, ColorF::rgb(16, 22, 36), green, ColorF::rgba(0, 0, 0, 0),
-            Some(win_w * 0.5), below, d,
+            Some(tail_x), below, d,
         );
         surf.draw_text(&text, &fmt, x, y, w, h, green);
         let gap = (8.0 * d).round();
@@ -5453,6 +5470,7 @@ impl CompanionState {
             ),
         };
 
+        let tail_x = win_w * 0.5 + (self.win_x - self.main_surface_x()) as f32;
         surf.draw_pixel_card(
             card_x,
             card_y,
@@ -5461,7 +5479,7 @@ impl CompanionState {
             eff_bg,
             eff_border,
             no_shadow,
-            if show_tail { Some(win_w * 0.5) } else { None },
+            if show_tail { Some(tail_x) } else { None },
             below,
             d,
         );
@@ -6742,6 +6760,7 @@ impl CompanionState {
         surf: &mut LayeredSurface,
         win_w: f32,
         head_top_px: f32,
+        feet_px: f32,
         bg: ColorF,
         border: ColorF,
         shadow: ColorF,
@@ -6755,9 +6774,18 @@ impl CompanionState {
         let mp_h = (66.0 * d).round();
         let (mp_x, _) = self.overlay_x_and_max_w(win_w, mp_w);
         let min_y = self.overlay_min_y();
-        let mp_y = (head_top_px - mp_h - 6.0 * d).max(min_y).round();
+        let above = (head_top_px - mp_h - 6.0 * d).round();
+        let below = above < min_y;
+        let mp_y = if below {
+            let max_y = (surf.height as f32 - mp_h - 6.0 * d).max(min_y);
+            (feet_px + 10.0 * d).round().min(max_y)
+        } else {
+            above
+        };
+        self.overlay_below_pet = below;
 
-        surf.draw_pixel_card(mp_x, mp_y, mp_w, mp_h, bg, border, shadow, Some(win_w * 0.5), false, d);
+        let tail_x = win_w * 0.5 + (self.win_x - self.main_surface_x()) as f32;
+        surf.draw_pixel_card(mp_x, mp_y, mp_w, mp_h, bg, border, shadow, Some(tail_x), below, d);
 
         self.hit_zones.push(HitZone {
             rect: UiRect { x: mp_x, y: mp_y, w: mp_w, h: mp_h },
@@ -6886,7 +6914,17 @@ impl CompanionState {
 
         let cx = margin;
         let cy = margin;
-        surf.draw_pixel_card(cx, cy, card_w, card_h, bg, border, shadow, Some(total_w as f32 * 0.5), below_pet, d);
+        let tail_x = if self.last_wa.work.w > 0 {
+            let pet_cx = self.win_x + self.win_w / 2;
+            let hx = (pet_cx - total_w / 2).clamp(
+                self.last_wa.work.x + 4,
+                (self.last_wa.work.x + self.last_wa.work.w - total_w - 4).max(self.last_wa.work.x + 4),
+            );
+            (pet_cx - hx) as f32
+        } else {
+            total_w as f32 * 0.5
+        };
+        surf.draw_pixel_card(cx, cy, card_w, card_h, bg, border, shadow, Some(tail_x), below_pet, d);
 
         let fmt_lbl = ctx.make_text_format("Consolas", sm_fs, true, false, TextAlign::Left, true, false)?;
         let fmt_val = ctx.make_text_format("Consolas", sm_fs, true, false, TextAlign::Right, true, false)?;
@@ -7675,7 +7713,7 @@ mod tests {
         let bounds = comp.pet_screen_bounds();
         for side in [RadialSide::Top, RadialSide::Bottom, RadialSide::Left, RadialSide::Right] {
             let mut menu = RadialMenuState { side, side_locked: true, progress: 1.0, ..Default::default() };
-            menu.render(&ctx, &mut surf, bounds, wa, 1.25, Lang::Ru, false, false, false, false).unwrap();
+            menu.render(&ctx, &mut surf, bounds, wa, 1.25, Lang::Ru, false, false, false, false, false).unwrap();
             surf.end_draw_to_dib().unwrap();
             let center = ((bounds.0 - menu.win_x) as f32, (bounds.1 - menu.win_y) as f32);
             let screen = |x: f32, y: f32| (menu.win_x + x.round() as i32, menu.win_y + y.round() as i32);
@@ -7755,6 +7793,47 @@ mod tests {
                 save_pbgra_png(&std::path::PathBuf::from(dir).join(format!("ceiling-{dpi}.png")), &surf);
             }
         }
+    }
+
+    #[test]
+    fn ceiling_mini_player_flips_below_pet_without_overlapping_body() {
+        #[cfg(windows)]
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let ctx = D2dContext::new().unwrap();
+        let area = MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+        let (bus, _rx) = EventBus::new();
+        let mut comp = CompanionState::new(bus, AppSettings::default(), AchievementsData::default(), 1.25);
+        comp.last_wa = MonitorWorkArea { monitor: area, work: area };
+        comp.clear_bubble();
+        comp.activity.has_media_session = true;
+        comp.activity.media_artist = "Apocalyptica".into();
+        comp.activity.media_title = "Not Strong Enough".into();
+        comp.hovered_pet = true;
+
+        // Place pet near the top edge of the monitor.
+        (comp.win_x, comp.win_y) = comp.wall_stick_anchor(comp.last_wa, WallStickSide::Top);
+        let feet = comp.pet_screen_bounds().5;
+        let surf_h = comp.main_surface_height();
+        assert!(surf_h > comp.win_h, "ceiling mini-player must extend main surface downwards");
+        let mut surf = LayeredSurface::new(&ctx, comp.win_w, surf_h).unwrap();
+        comp.render_main(&ctx, &mut surf);
+        surf.end_draw_to_dib().unwrap();
+
+        let mp = comp
+            .hit_zones
+            .iter()
+            .find(|z| z.action == HitAction::MiniPlayerArea)
+            .expect("mini-player hit zone")
+            .rect;
+        assert!(
+            comp.win_y as f32 + mp.y > feet as f32,
+            "mini-player at ceiling must render below pet feet, not over the pet"
+        );
+        assert!(mp.y + mp.h <= surf.height as f32);
+        assert!(comp.overlay_occupies_bottom());
+        assert!(!comp.overlay_occupies_top());
     }
 
     #[test]
@@ -7913,15 +7992,17 @@ mod tests {
 
         // 8. Radial 4-side adaptive placement (Top / Bottom / Left / Right)
         use crate::radial_menu::{RadialAction, RadialMenuState, RadialSide};
-        let side_top = RadialMenuState::pick_side((1280, 1250, 1210, 1180, 1350, 1320), wa, 1.25, false);
+        let side_top = RadialMenuState::pick_side((1280, 1250, 1210, 1180, 1350, 1320), wa, 1.25, false, false);
         assert_eq!(side_top, RadialSide::Top, "Taskbar middle pet -> Top");
-        let side_top_occ = RadialMenuState::pick_side((1280, 1250, 1210, 1180, 1350, 1320), wa, 1.25, true);
+        let side_top_occ = RadialMenuState::pick_side((1280, 1250, 1210, 1180, 1350, 1320), wa, 1.25, true, false);
         assert!(matches!(side_top_occ, RadialSide::Left | RadialSide::Right), "Taskbar pet with top occupied -> Left/Right");
-        let side_bottom = RadialMenuState::pick_side((1280, 70, 1210, 10, 1350, 130), wa, 1.25, false);
+        let side_bottom = RadialMenuState::pick_side((1280, 70, 1210, 10, 1350, 130), wa, 1.25, false, false);
         assert_eq!(side_bottom, RadialSide::Bottom, "Top-edge pet -> Bottom");
-        let side_left = RadialMenuState::pick_side((2510, 700, 2450, 630, 2560, 770), wa, 1.25, false);
+        let side_bottom_occ = RadialMenuState::pick_side((1280, 70, 1210, 10, 1350, 130), wa, 1.25, false, true);
+        assert!(matches!(side_bottom_occ, RadialSide::Left | RadialSide::Right), "Top-edge pet with bottom occupied -> Left/Right");
+        let side_left = RadialMenuState::pick_side((2510, 700, 2450, 630, 2560, 770), wa, 1.25, false, false);
         assert_eq!(side_left, RadialSide::Left, "Right-edge pet -> Left");
-        let side_right = RadialMenuState::pick_side((50, 700, 0, 630, 110, 770), wa, 1.25, false);
+        let side_right = RadialMenuState::pick_side((50, 700, 0, 630, 110, 770), wa, 1.25, false, false);
         assert_eq!(side_right, RadialSide::Right, "Left-edge pet -> Right");
 
         // Render pet + 4-button radial menu at full open progress with hovered tooltip & dump composite PNG
@@ -7933,7 +8014,7 @@ mod tests {
         rad.hovered_action = Some(RadialAction::AwayBreak);
         let mut rad_surf = LayeredSurface::new(&d2d, 260, 260).expect("rad_surf");
         let bounds = comp.pet_screen_bounds();
-        rad.render(&d2d, &mut rad_surf, bounds, wa, 1.25, Lang::Ru, true, true, false, false).expect("radial render");
+        rad.render(&d2d, &mut rad_surf, bounds, wa, 1.25, Lang::Ru, true, true, false, false, false).expect("radial render");
         assert_eq!(rad.hits.len(), 5);
         assert!(rad.hits.iter().any(|b| b.action == RadialAction::Reminder));
         for (i, b) in rad.hits.iter().enumerate() {

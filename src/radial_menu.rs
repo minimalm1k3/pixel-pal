@@ -73,12 +73,13 @@ impl Default for RadialMenuState {
 
 impl RadialMenuState {
     /// Chooses the cleanest half-circle orientation based on monitor space around the pet
-    /// and whether permanent overlays (Mini-Player / Break bubble) occupy the space above the head.
+    /// and whether permanent overlays (Mini-Player / Break bubble) occupy the space above or below the pet.
     pub fn pick_side(
         pet_bounds: (i32, i32, i32, i32, i32, i32),
         wa: MonitorWorkArea,
         dpi: f32,
         top_occupied: bool,
+        bottom_occupied: bool,
     ) -> RadialSide {
         let (_, _, l, t, r, b) = pet_bounds;
         let d = dpi.max(1.0);
@@ -99,7 +100,7 @@ impl RadialMenuState {
             }
             return RadialSide::Top;
         }
-        if space_bottom >= need_main && space_left >= need_cross && space_right >= need_cross {
+        if !bottom_occupied && space_bottom >= need_main && space_left >= need_cross && space_right >= need_cross {
             return RadialSide::Bottom;
         }
         if space_left >= space_right {
@@ -209,12 +210,16 @@ impl RadialMenuState {
         dock_on: bool,
         away_on: bool,
         top_occupied: bool,
+        bottom_occupied: bool,
     ) -> Result<(), String> {
         let (pet_cx, pet_cy, pet_l, pet_t, pet_r, pet_b) = pet_bounds;
         let d = dpi.max(1.0);
 
-        if !self.side_locked || (top_occupied && self.side == RadialSide::Top) {
-            self.side = Self::pick_side(pet_bounds, wa, d, top_occupied);
+        if !self.side_locked
+            || (top_occupied && self.side == RadialSide::Top)
+            || (bottom_occupied && self.side == RadialSide::Bottom)
+        {
+            self.side = Self::pick_side(pet_bounds, wa, d, top_occupied, bottom_occupied);
             self.side_locked = true;
         }
 
@@ -445,14 +450,48 @@ impl RadialMenuState {
                 let pw = (tw + 16.0 * d).ceil();
                 let ph = (22.0 * d).round();
                 let b15 = (1.5 * d).round().max(1.0);
+                let tip_min_x = ((wa.work.x - self.win_x) as f32 + 4.0 * d).max(4.0 * d);
+                let tip_max_x = (((wa.work.x + wa.work.w) - self.win_x) as f32 - pw - 4.0 * d)
+                    .min(sw as f32 - pw - 4.0 * d)
+                    .max(tip_min_x);
+                let tip_min_y = ((wa.work.y - self.win_y) as f32 + 4.0 * d).max(4.0 * d);
+                let tip_max_y = (((wa.work.y + wa.work.h) - self.win_y) as f32 - ph - 4.0 * d)
+                    .min(sh as f32 - ph - 4.0 * d)
+                    .max(tip_min_y);
                 let (mut tx, mut ty) = match self.side {
-                    RadialSide::Top => (bx - pw * 0.5, by - btn_r_base - ph - 8.0 * d),
-                    RadialSide::Bottom => (bx - pw * 0.5, by + btn_r_base + 8.0 * d),
-                    RadialSide::Left => (bx - btn_r_base - pw - 8.0 * d, by - ph * 0.5),
-                    RadialSide::Right => (bx + btn_r_base + 8.0 * d, by - ph * 0.5),
+                    RadialSide::Top => {
+                        let above = by - btn_r_base - ph - 8.0 * d;
+                        let y = if above < tip_min_y { by + btn_r_base + 8.0 * d } else { above };
+                        (bx - pw * 0.5, y)
+                    }
+                    RadialSide::Bottom => {
+                        let below = by + btn_r_base + 8.0 * d;
+                        let y = if below > tip_max_y { by - btn_r_base - ph - 8.0 * d } else { below };
+                        (bx - pw * 0.5, y)
+                    }
+                    RadialSide::Left => {
+                        let left = bx - btn_r_base - pw - 8.0 * d;
+                        if left < tip_min_x {
+                            let above = by - btn_r_base - ph - 8.0 * d;
+                            let y = if above < tip_min_y { by + btn_r_base + 8.0 * d } else { above };
+                            (bx - pw * 0.5, y)
+                        } else {
+                            (left, by - ph * 0.5)
+                        }
+                    }
+                    RadialSide::Right => {
+                        let right = bx + btn_r_base + 8.0 * d;
+                        if right > tip_max_x {
+                            let above = by - btn_r_base - ph - 8.0 * d;
+                            let y = if above < tip_min_y { by + btn_r_base + 8.0 * d } else { above };
+                            (bx - pw * 0.5, y)
+                        } else {
+                            (right, by - ph * 0.5)
+                        }
+                    }
                 };
-                tx = tx.clamp(4.0 * d, (sw as f32 - pw - 4.0 * d).max(4.0 * d)).round();
-                ty = ty.clamp(4.0 * d, (sh as f32 - ph - 4.0 * d).max(4.0 * d)).round();
+                tx = tx.clamp(tip_min_x, tip_max_x).round();
+                ty = ty.clamp(tip_min_y, tip_max_y).round();
                 surf.fill_rounded_rect(tx, ty, pw, ph, 6.0 * d, ColorF::rgba(16, 22, 36, 242));
                 surf.stroke_rounded_rect(tx, ty, pw, ph, 6.0 * d, b15, ColorF::rgb(56, 189, 248));
                 surf.draw_text(&label, &fmt, tx, ty, pw, ph, ColorF::rgb(241, 245, 249));

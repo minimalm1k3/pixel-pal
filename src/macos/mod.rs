@@ -748,7 +748,8 @@ impl Desktop {
                     c.settings.sys_monitor_enabled,
                     c.settings.dock_to_taskbar,
                     c.away_started_at.is_some(),
-                    c.is_mini_player_visible() || c.has_visible_bubbles(),
+                    c.overlay_occupies_top(),
+                    c.overlay_occupies_bottom(),
                 )
                 .is_ok()
             {

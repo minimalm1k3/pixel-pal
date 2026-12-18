@@ -837,8 +837,8 @@ impl AppRuntime {
 
         let bounds = self.companion.pet_screen_bounds();
         let wa = win_monitor::get_monitor_work_area_for_point(bounds.0, bounds.1);
-        let top_occupied =
-            self.companion.is_mini_player_visible() || self.companion.has_visible_bubbles();
+        let top_occupied = self.companion.overlay_occupies_top();
+        let bottom_occupied = self.companion.overlay_occupies_bottom();
         if self
             .radial
             .render(
@@ -852,6 +852,7 @@ impl AppRuntime {
                 self.companion.settings.dock_to_taskbar,
                 self.companion.away_started_at.is_some(),
                 top_occupied,
+                bottom_occupied,
             )
             .is_ok()
         {
