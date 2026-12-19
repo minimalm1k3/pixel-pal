@@ -396,6 +396,21 @@ impl SettingsWindow {
             }
             return;
         }
+        let available_update = self
+            .update_status
+            .lock()
+            .ok()
+            .and_then(|s| {
+                s.info
+                    .as_ref()
+                    .filter(|i| i.has_update)
+                    .map(|i| i.latest_version.clone())
+            })
+            .or_else(|| {
+                crate::updater::cached_release_info()
+                    .filter(|i| i.has_update)
+                    .map(|i| i.latest_version)
+            });
         egui::ScrollArea::vertical()
             .animated(false)
             .id_salt("navigation")
@@ -417,6 +432,8 @@ impl SettingsWindow {
                                     self.tab,
                                     SettingsTab::Studio | SettingsTab::Achievements | SettingsTab::Wardrobe
                                 ));
+                        let has_update_badge =
+                            page.tab == SettingsTab::Updates && available_update.is_some();
                         let icon = if active && self.tab == SettingsTab::Achievements {
                             NavIcon::Achievements
                         } else {
@@ -433,6 +450,8 @@ impl SettingsWindow {
                         resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                         let fill = if active {
                             pal.accent_soft
+                        } else if has_update_badge {
+                            pal.success_soft
                         } else if resp.hovered() {
                             pal.field_bg
                         } else {
@@ -440,6 +459,8 @@ impl SettingsWindow {
                         };
                         let fg = if active {
                             pal.accent
+                        } else if has_update_badge {
+                            pal.success
                         } else if resp.hovered() {
                             pal.ink
                         } else {
@@ -448,6 +469,16 @@ impl SettingsWindow {
                         let p = ui.painter();
                         if fill != Color32::TRANSPARENT {
                             p.rect_filled(rect, CornerRadius::same(18), fill);
+                        }
+                        if has_update_badge && !active {
+                            let border_alpha = if resp.hovered() { 180 } else { 95 };
+                            let [r, g, b, _] = pal.success.to_array();
+                            p.rect_stroke(
+                                rect.shrink(0.5),
+                                CornerRadius::same(18),
+                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, border_alpha)),
+                                StrokeKind::Inside,
+                            );
                         }
                         let icon_rect = Rect::from_center_size(
                             rect.left_center() + Vec2::new(ICON_X, 0.),
@@ -462,6 +493,33 @@ impl SettingsWindow {
                             egui::FontId::proportional(13.0),
                             fg,
                         );
+                        if has_update_badge {
+                            if let Some(ref ver) = available_update {
+                                let badge_text = format!("v{ver}");
+                                let badge_font = egui::FontId::proportional(10.5);
+                                let badge_ink = if pal.dark {
+                                    Color32::from_rgb(0x0c, 0x1d, 0x13)
+                                } else {
+                                    Color32::WHITE
+                                };
+                                let galley = p.layout_no_wrap(badge_text, badge_font, badge_ink);
+                                let bw = (galley.size().x + 12.0).ceil();
+                                let bh = 18.0;
+                                let badge_rect = Rect::from_min_size(
+                                    Pos2::new(rect.right() - bw - 8.0, rect.center().y - bh * 0.5),
+                                    Vec2::new(bw, bh),
+                                );
+                                p.rect_filled(badge_rect, CornerRadius::same(9), pal.success);
+                                p.galley(
+                                    Pos2::new(
+                                        badge_rect.center().x - galley.size().x * 0.5,
+                                        badge_rect.center().y - galley.size().y * 0.5 - 0.5,
+                                    ),
+                                    galley,
+                                    badge_ink,
+                                );
+                            }
+                        }
 
                         if active && self.search.reveal {
                             resp.scroll_to_me(None);

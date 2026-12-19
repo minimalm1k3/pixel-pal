@@ -984,7 +984,7 @@ impl CompanionState {
     }
 
     pub fn set_hovered_pet(&mut self, over: bool) {
-        if over {
+        if over && !self.flying && !self.gravity_dropping {
             if !self.hovered_pet {
                 self.hovered_pet = true;
                 self.hover_pet_since = Some(Instant::now());
@@ -1002,6 +1002,8 @@ impl CompanionState {
     pub fn update_radial_bridge(&mut self, menu: &crate::radial_menu::RadialMenuState, cursor: (i32, i32)) {
         let inside = menu.progress > 0.001
             && !self.is_desktop_hidden()
+            && !self.flying
+            && !self.gravity_dropping
             && menu.keeps_open(cursor, self.pet_screen_bounds(), self.dpi_scale);
         if self.radial_bridge != inside {
             self.radial_bridge = inside;
@@ -1026,6 +1028,7 @@ impl CompanionState {
             && !self.radial_suppressed
             && !self.dragging
             && !self.flying
+            && !self.gravity_dropping
             && !self.hub_open
             && !self.file_drag_over
             && !crate::settings_ui::popup_open()
@@ -1243,6 +1246,8 @@ impl CompanionState {
             && !self.sleeping
             && !self.settings.dnd
             && !self.dragging
+            && !self.flying
+            && !self.gravity_dropping
     }
 
     pub fn overlay_occupies_top(&self) -> bool {
@@ -1404,6 +1409,11 @@ impl CompanionState {
             self.fly_impact_until = None;
             self.flying = true;
             self.gravity_dropping = false;
+            self.set_hovered_pet(false);
+            self.hovered_ui = false;
+            self.hovered_radial = false;
+            self.radial_bridge = false;
+            self.hover_leave_at = None;
             self.stuck_wall = None;
             self.stuck_pull = 0.0;
             if init_speed > 260.0 * d {
