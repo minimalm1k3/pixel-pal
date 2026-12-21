@@ -1609,6 +1609,7 @@ unsafe extern "system" fn main_wnd_proc(
                         // Fullscreen & remote system volume check every 1.2s
                         if app.last_fs_check.elapsed() >= Duration::from_millis(1200) {
                             app.last_fs_check = Instant::now();
+                            screenshot::retry_missing(app.main_hwnd, &app.shared_settings.lock().unwrap());
                             if app.remote.is_connected() {
                                 app.companion.refresh_system_volume();
                             }

@@ -563,6 +563,7 @@ impl Desktop {
         let pulse = self.heartbeat.elapsed() >= Duration::from_secs(1);
         if pulse {
             self.heartbeat = now;
+            screenshot::retry_missing((), &self.shared.lock().unwrap());
             extern "C" {
                 fn pal_fullscreen() -> bool;
             }

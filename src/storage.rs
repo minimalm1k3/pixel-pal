@@ -468,11 +468,11 @@ pub struct AchievementsData {
 
 /// Exact same folder as v1.x (`%APPDATA%\com.vaban.pixel-pal`) so user settings,
 /// custom skins, achievements, and daily stats migrate seamlessly.
-/// Under `#[cfg(test)]`, always isolate into a temp folder so unit tests never
+/// Under `#[cfg(test)]`, always isolate into a per-run temp folder so unit tests never
 /// overwrite the developer's real settings, stats, achievements, or registry keys.
 pub fn data_dir() -> Result<PathBuf, String> {
     #[cfg(test)]
-    let dir = std::env::temp_dir().join("pixel-pal-unit-tests");
+    let dir = std::env::temp_dir().join(format!("pixel-pal-unit-tests-{}", std::process::id()));
 
     #[cfg(all(target_os = "macos", not(test)))]
     let dir = PathBuf::from(std::env::var_os("HOME").ok_or("HOME unavailable")?)

@@ -3366,6 +3366,10 @@ impl SettingsWindow {
                 }
             },
             |ui| {
+                let region_busy = !self.settings.screenshot_hotkey.is_empty()
+                    && !crate::screenshot::registered(crate::screenshot::HOTKEY_ID_REGION);
+                let full_busy = !self.settings.screenshot_full_hotkey.is_empty()
+                    && !crate::screenshot::registered(crate::screenshot::HOTKEY_ID_FULL);
                 // Region hotkey
                 self.search.anchor(ui, K::Region);
                 tg_centered_row(ui, 34.0, |ui| {
@@ -3398,7 +3402,13 @@ impl SettingsWindow {
                             ui,
                             pal,
                             &lbl,
-                            if is_rec { BtnKind::Primary } else { BtnKind::Secondary },
+                            if is_rec {
+                                BtnKind::Primary
+                            } else if region_busy {
+                                BtnKind::DangerSoft
+                            } else {
+                                BtnKind::Secondary
+                            },
                             true,
                         )
                         .clicked()
@@ -3450,7 +3460,13 @@ impl SettingsWindow {
                             ui,
                             pal,
                             &lbl,
-                            if is_rec { BtnKind::Primary } else { BtnKind::Secondary },
+                            if is_rec {
+                                BtnKind::Primary
+                            } else if full_busy {
+                                BtnKind::DangerSoft
+                            } else {
+                                BtnKind::Secondary
+                            },
                             true,
                         )
                         .clicked()
@@ -3465,6 +3481,21 @@ impl SettingsWindow {
                 });
 
                 ui.add_space(12.0);
+                if region_busy || full_busy {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(i18n::tr(
+                                lang,
+                                "Красное сочетание занято системой или другой программой. Pixel Pal подключит его, когда оно освободится.",
+                                "The red shortcut is in use by the system or another app. Pixel Pal will enable it once it is free.",
+                            ))
+                            .size(12.0)
+                            .color(pal.danger),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(6.0);
+                }
                 ui.add(
                     egui::Label::new(
                         RichText::new(i18n::tr(

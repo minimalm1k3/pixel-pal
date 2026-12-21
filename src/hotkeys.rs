@@ -128,6 +128,23 @@ pub fn register_startup(hwnd: ShortcutWindow, s: &mut crate::storage::AppSetting
     fallback
 }
 
+/// Bind configured shortcuts that another program held earlier. A key such as
+/// PrintScreen can become free while Pixel Pal is already running.
+pub fn retry_missing(hwnd: ShortcutWindow, s: &crate::storage::AppSettings) {
+    let core = [
+        (HOTKEY_ID_REGION, &s.screenshot_hotkey),
+        (HOTKEY_ID_FULL, &s.screenshot_full_hotkey),
+        (FINDER, &s.finder.hotkey),
+        (REMINDER, &s.reminder_hotkey),
+    ];
+    let slots = (crate::clip_slots::MENU..=crate::clip_slots::LAST).map(|id| (id, s.clip_slots.get(id)));
+    for (id, combo) in core.into_iter().map(|(id, combo)| (id, combo.as_str())).chain(slots) {
+        if !combo.is_empty() && !registered(id) {
+            bind_shortcut(hwnd, id, combo);
+        }
+    }
+}
+
 fn register_core(hwnd: ShortcutWindow, s: &mut crate::storage::AppSettings) -> bool {
     bind_shortcut(hwnd, HOTKEY_ID_REGION, &s.screenshot_hotkey);
     bind_shortcut(hwnd, HOTKEY_ID_FULL, &s.screenshot_full_hotkey);

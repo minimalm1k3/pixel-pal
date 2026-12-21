@@ -318,6 +318,34 @@ mod tests {
 }
 
 #[test]
+fn retry_binds_shortcut_once_other_owner_releases_it() {
+    let hwnd = HWND::default();
+    let (combo, mods, vk) = (13..=23)
+        .map(|k| format!("Ctrl+Alt+F{k}"))
+        .find_map(|combo| {
+            let (mods, vk) = parse_hotkey(&combo)?;
+            unsafe { RegisterHotKey(hwnd, 1100, mods, vk) }.ok()?;
+            Some((combo, mods, vk))
+        })
+        .unwrap();
+    let mut s = crate::storage::AppSettings::default();
+    s.screenshot_hotkey = combo;
+    s.screenshot_full_hotkey.clear();
+    s.finder.hotkey.clear();
+    s.reminder_hotkey.clear();
+    for id in crate::clip_slots::MENU..=crate::clip_slots::LAST {
+        s.clip_slots.get_mut(id).clear();
+    }
+    register_startup(hwnd, &mut s);
+    assert!(!registered(HOTKEY_ID_REGION));
+    unsafe { UnregisterHotKey(hwnd, 1100) }.unwrap();
+    retry_missing(hwnd, &s);
+    assert!(registered(HOTKEY_ID_REGION));
+    assert!(unsafe { RegisterHotKey(hwnd, 1100, mods, vk) }.is_err());
+    assert!(bind_shortcut(hwnd, HOTKEY_ID_REGION, ""));
+}
+
+#[test]
 fn shortcut_conflicts_preserve_other_actions_and_allow_rebinding() {
     // Thread-owned keys in this test never touch an installed instance.
     let hwnd = HWND::default();
