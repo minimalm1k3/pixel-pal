@@ -794,13 +794,251 @@ def crop_to_mask(rgba: np.ndarray, fg: np.ndarray) -> Tuple[np.ndarray, np.ndarr
     return rgba[y0:y1, x0:x1].copy(), fg[y0:y1, x0:x1].copy()
 
 
+def compute_edt_2d(fg_mask: np.ndarray) -> np.ndarray:
+    """
+    Exact O(W*H) 2-pass squared Euclidean Distance Transform (Felzenszwalb & Huttenlocher)
+    in pure numpy (zero scipy dependency). Returns float32 Euclidean distance to nearest
+    exterior/background pixel (0.0 outside fg_mask, >= 1.0 inside fg_mask).
+    """
+    mask = np.asarray(fg_mask, dtype=bool)
+    h, w = mask.shape
+    if h == 0 or w == 0:
+        return np.zeros((h, w), dtype=np.float32)
+
+    # Pad by 1 pixel of False on all 4 sides so image boundaries act as exterior
+    padded = np.pad(mask, 1, mode="constant", constant_values=False)
+    ph, pw = padded.shape
+
+    # Pass 1 (along columns): exact 1D distance on binary column -> vectorized across width
+    inf_val = float(ph + pw + 10)
+    d1 = np.full((ph, pw), inf_val, dtype=np.float32)
+    d1[~padded] = 0.0
+    for y in range(1, ph):
+        d1[y] = np.minimum(d1[y], d1[y - 1] + 1.0)
+    for y in range(ph - 2, -1, -1):
+        d1[y] = np.minimum(d1[y], d1[y + 1] + 1.0)
+    g = d1 * d1  # Exact 1D squared distance along columns
+
+    # Pass 2 (along rows): exact 1D parabola lower envelope
+    out_sq = np.zeros((h, w), dtype=np.float32)
+    v = [0] * pw
+    z = [0.0] * (pw + 1)
+    pos_inf = float("inf")
+    neg_inf = float("-inf")
+
+    for y in range(1, h + 1):
+        row = g[y].tolist()
+        k = 0
+        v[0] = 0
+        z[0] = neg_inf
+        z[1] = pos_inf
+        for q in range(1, pw):
+            fq_q2 = row[q] + q * q
+            while True:
+                r = v[k]
+                s = (fq_q2 - (row[r] + r * r)) / (2.0 * (q - r))
+                if s <= z[k]:
+                    k -= 1
+                else:
+                    k += 1
+                    v[k] = q
+                    z[k] = s
+                    z[k + 1] = pos_inf
+                    break
+        k = 0
+        res_row = out_sq[y - 1]
+        for q in range(1, w + 1):
+            while z[k + 1] < q:
+                k += 1
+            r = v[k]
+            dq = q - r
+            res_row[q - 1] = dq * dq + row[r]
+
+    return np.sqrt(np.maximum(out_sq, 0.0)).astype(np.float32)
+
+
+def _row_contiguous_runs(row_bool: np.ndarray, min_len: int = 1) -> List[Tuple[int, int]]:
+    """Return list of (start_x, end_x_inclusive) contiguous True runs in a 1D bool array."""
+    if not np.any(row_bool):
+        return []
+    padded = np.concatenate(([False], row_bool, [False]))
+    diff = np.diff(padded.astype(np.int8))
+    starts = np.nonzero(diff == 1)[0]
+    ends = np.nonzero(diff == -1)[0] - 1
+    return [(int(s), int(e)) for s, e in zip(starts.tolist(), ends.tolist()) if (e - s + 1) >= min_len]
+
+
+def analyze_cranium_and_neck(
+    fg_mask: np.ndarray,
+    edt: Optional[np.ndarray] = None,
+) -> Dict[str, Any]:
+    """
+    Use exact 2D EDT row-maxima + contiguous horizontal run analysis to find:
+      - true solid cranium circle (cranium_cx, cranium_cy, cranium_r)
+      - cranium_top_y (skull crown where solid skull narrows/splits into ears or horns)
+      - cranium_bot_y / neck_y (local EDT/width minimum between head lobe & lower body lobe)
+      - already_chibi guard (prevents stretching tall-eared pets or chibi stickers!)
+    """
+    h, w = fg_mask.shape
+    if edt is None:
+        edt = compute_edt_2d(fg_mask)
+
+    ys_fg = np.nonzero(np.any(fg_mask, axis=1))[0]
+    top_y = int(ys_fg[0]) if len(ys_fg) > 0 else 0
+    bot_y = int(ys_fg[-1]) if len(ys_fg) > 0 else max(0, h - 1)
+    bbox_h = max(1, bot_y - top_y + 1)
+
+    edt_row_max = np.max(edt, axis=1)
+    edt_row_argmax = np.argmax(edt, axis=1)
+    win = max(3, (h // 35) | 1)
+    edt_smooth = smooth_1d(edt_row_max, win)
+
+    min_run = max(1, int(round(w * 0.04)))
+    num_runs = np.zeros(h, dtype=np.int32)
+    max_run_w = np.zeros(h, dtype=np.int32)
+    total_span = np.zeros(h, dtype=np.int32)
+    row_cx = np.full(h, w // 2, dtype=np.float32)
+
+    for y in range(h):
+        runs = _row_contiguous_runs(fg_mask[y], min_len=min_run)
+        if not runs:
+            runs = _row_contiguous_runs(fg_mask[y], min_len=1)
+        num_runs[y] = len(runs)
+        if runs:
+            max_run_w[y] = max(e - s + 1 for s, e in runs)
+            total_span[y] = runs[-1][1] - runs[0][0] + 1
+            xs_y = np.nonzero(fg_mask[y])[0]
+            row_cx[y] = float(np.mean(xs_y))
+
+    # A row belongs to a solid unsplit skull core when one contiguous run dominates the span
+    is_solid_run = (num_runs == 1) | (max_run_w >= 0.62 * np.maximum(total_span, 1))
+    global_max_edt = float(np.max(edt_row_max)) if h > 0 else 1.0
+    upper_end = min(h, top_y + max(6, int(round(bbox_h * 0.68))))
+
+    # Scan top-to-bottom for the FIRST prominent solid lobe (skips separated ears / thin antennas!)
+    min_cranium_edt = max(2.2, 0.28 * global_max_edt)
+    cand_peaks: List[int] = []
+    for y in range(top_y + 1, max(top_y + 2, upper_end - 1)):
+        if not is_solid_run[y]:
+            continue
+        val = float(edt_smooth[y])
+        if val < min_cranium_edt:
+            continue
+        # Local maximum over a small neighborhood
+        nb_lo = max(top_y, y - max(2, win // 2))
+        nb_hi = min(upper_end, y + max(2, win // 2) + 1)
+        if val >= float(np.max(edt_smooth[nb_lo:nb_hi])) - 1e-4:
+            if not cand_peaks or (y - cand_peaks[-1]) > max(3, int(bbox_h * 0.08)):
+                cand_peaks.append(y)
+
+    # Filter peaks: pick the topmost solid lobe that either has a real dip below it (neck!)
+    # or is near the global upper maximum (single-lobe portrait / compact pet / object).
+    upper_solid_vals = edt_smooth[top_y:upper_end] * is_solid_run[top_y:upper_end]
+    best_upper_y = top_y + int(np.argmax(upper_solid_vals)) if upper_end > top_y else top_y
+    best_upper_val = float(edt_smooth[best_upper_y]) if upper_end > top_y else global_max_edt
+
+    cranium_cy = best_upper_y
+    for pk in cand_peaks:
+        pk_val = float(edt_smooth[pk])
+        # Check if there is a meaningful dip below pk (head-to-neck pinch) within 1.5 * pk_val
+        look_lo = min(h - 1, pk + max(2, int(round(pk_val * 0.45))))
+        look_hi = min(h, pk + max(4, int(round(pk_val * 1.65))))
+        if look_hi > look_lo:
+            min_after = float(np.min(edt_smooth[look_lo:look_hi]))
+            has_dip = min_after < pk_val * 0.88
+        else:
+            has_dip = False
+        if has_dip or pk_val >= best_upper_val * 0.82:
+            cranium_cy = pk
+            break
+
+    cranium_r = max(2.0, float(edt_row_max[cranium_cy]))
+    cranium_cx = int(edt_row_argmax[cranium_cy])
+
+    # Determine cranium_top_y: walk upward from cranium_cy while midline is solid fg
+    # and the central contiguous run hasn't split into ears or narrowed to a thin protrusion.
+    cranium_diam = max(4, int(max_run_w[cranium_cy]))
+    min_crown_w = max(3, int(round(cranium_diam * 0.42)))
+    cranium_top_y = cranium_cy
+    for y in range(cranium_cy, top_y - 1, -1):
+        if not fg_mask[y, cranium_cx]:
+            break
+        runs_y = _row_contiguous_runs(fg_mask[y], min_len=1)
+        central_w = 0
+        for s, e in runs_y:
+            if s <= cranium_cx <= e:
+                central_w = e - s + 1
+                break
+        if central_w < min_crown_w:
+            break
+        # Also stop if the row has split into two wide separated lobes (ear gap!)
+        if num_runs[y] >= 2 and central_w < int(round(cranium_diam * 0.55)):
+            break
+        cranium_top_y = y
+
+    # Clamp cranium_top_y cleanly relative to the inscribed circle top
+    circle_top = max(top_y, int(round(cranium_cy - cranium_r * 1.12)))
+    cranium_top_y = max(circle_top, cranium_top_y)
+
+    # Check if there is a genuine ear/horn gap above cranium_top_y
+    ear_zone_h = max(0, cranium_top_y - top_y)
+    has_ear_gap = False
+    if ear_zone_h >= max(2, int(round(bbox_h * 0.06))):
+        gap_rows = int(np.sum((num_runs[top_y:cranium_top_y] >= 2) | (~fg_mask[top_y:cranium_top_y, cranium_cx])))
+        has_ear_gap = gap_rows >= max(2, int(round(ear_zone_h * 0.45)))
+
+    # Locate neck_y (cranium_bot_y): local minimum of combined EDT + width between cranium & lower body
+    ny_lo = min(bot_y, int(round(cranium_cy + cranium_r * 0.45)))
+    ny_hi = min(bot_y + 1, int(round(cranium_cy + cranium_r * 1.48)))
+    w_norm = smooth_1d(max_run_w.astype(np.float32), win)
+    if ny_hi > ny_lo + 1:
+        e_seg = edt_smooth[ny_lo:ny_hi] / max(cranium_r, 1.0)
+        w_seg = w_norm[ny_lo:ny_hi] / max(float(w_norm[cranium_cy]), 1.0)
+        score_seg = 0.62 * e_seg + 0.38 * w_seg
+        neck_rel = int(np.argmin(score_seg))
+        neck_y = ny_lo + neck_rel
+        neck_score = float(score_seg[neck_rel])
+        has_edt_neck = neck_score < 0.88 and neck_y < bot_y - max(2, int(bbox_h * 0.08))
+        cranium_bot_y = neck_y if has_edt_neck else min(bot_y, int(round(cranium_cy + cranium_r * 1.05)))
+    else:
+        cranium_bot_y = min(bot_y, int(round(cranium_cy + cranium_r * 1.05)))
+        neck_y = cranium_bot_y
+        has_edt_neck = False
+
+    # Already-chibi / pet guard: never vertically head-stretch subjects whose cranium
+    # already spans >= 42% (top-to-neck) or >= 36% (cranium diameter) of bbox height!
+    already_chibi = (
+        ((cranium_bot_y - top_y) / bbox_h >= 0.42)
+        or ((2.0 * cranium_r) / bbox_h >= 0.36)
+    )
+
+    return {
+        "edt": edt,
+        "top_y": top_y,
+        "bot_y": bot_y,
+        "bbox_h": bbox_h,
+        "cranium_cx": cranium_cx,
+        "cranium_cy": cranium_cy,
+        "cranium_r": cranium_r,
+        "cranium_w": cranium_diam,
+        "cranium_top_y": cranium_top_y,
+        "cranium_bot_y": cranium_bot_y,
+        "neck_y": neck_y,
+        "has_edt_neck": has_edt_neck,
+        "has_ear_gap": has_ear_gap,
+        "already_chibi": already_chibi,
+    }
+
+
 def analyze_silhouette(
     rgb: np.ndarray,
     fg: np.ndarray,
 ) -> Dict[str, Any]:
-    """Extract silhouette width profile, skin/face metrics, neck pinch, waist, and leg split."""
+    """Extract EDT cranium/neck geometry, silhouette width profile, skin/face metrics, waist, and leg split."""
     h, w = fg.shape
     ar = h / max(w, 1)
+
+    cranium = analyze_cranium_and_neck(fg)
 
     widths = np.zeros(h, dtype=np.float32)
     fills = np.zeros(h, dtype=np.float32)
@@ -830,7 +1068,7 @@ def analyze_silhouette(
     top28_h = max(1, int(h * 0.28))
     skin_top28_ratio = float(np.sum(skin[:top28_h])) / max(1, int(np.sum(fg[:top28_h])))
 
-    # Skin vertical span in upper 60%
+    # Skin vertical span in upper 65%
     skin_upper60 = skin[: max(1, int(h * 0.65))]
     sy_all, sx_all = np.nonzero(skin_upper60)
     if len(sy_all) >= max(8, int(np.sum(fg) * 0.008)):
@@ -841,36 +1079,29 @@ def analyze_silhouette(
     else:
         face_y0, face_y1, face_h_frac, face_cx_frac = 0, 0, 0.0, 0.5
 
-    # Neck pinch detection in y in [10%..34%]
-    ny0, ny1 = int(h * 0.10), max(int(h * 0.10) + 2, int(h * 0.34))
-    neck_region = w_smooth[ny0:ny1]
-    neck_rel = int(np.argmin(neck_region))
-    neck_y = ny0 + neck_rel
-    head_peak = float(np.max(w_smooth[max(1, int(h * 0.02)) : max(2, neck_y)])) if neck_y > 2 else 0.0
-    sh_y1 = min(h, int(h * 0.50))
+    # Neck pinch: prefer exact EDT cranium_bot_y (never fooled by tall ears!)
+    neck_y = int(cranium["cranium_bot_y"])
+    head_peak = float(np.max(w_smooth[cranium["cranium_top_y"] : max(cranium["cranium_top_y"] + 1, neck_y)])) if neck_y > cranium["cranium_top_y"] else float(w_smooth[cranium["cranium_cy"]])
+    sh_y1 = min(h, max(neck_y + 2, int(h * 0.55)))
     shoulder_peak = float(np.max(w_smooth[neck_y:sh_y1])) if sh_y1 > neck_y else 0.0
-    neck_val = float(w_smooth[neck_y])
-    has_neck_pinch = (head_peak > neck_val * 1.06) and (shoulder_peak > neck_val * 1.15)
+    neck_val = float(w_smooth[min(h - 1, neck_y)])
+    has_neck_pinch = bool(
+        cranium["has_edt_neck"]
+        and (head_peak > neck_val * 1.05 or cranium["cranium_r"] > 0)
+        and (shoulder_peak > neck_val * 1.12)
+    )
 
     # Leg split fraction in lower 38%
     leg_zone = two_legs[int(h * 0.60) :]
     leg_split_frac = float(np.mean(leg_zone)) if len(leg_zone) > 0 else 0.0
 
-    # Waist / hip split in [45%..65%]
-    wy0, wy1 = int(h * 0.45), max(int(h * 0.45) + 2, int(h * 0.65))
+    # Waist / hip split in [45%..68%]
+    wy0, wy1 = int(h * 0.45), max(int(h * 0.45) + 2, int(h * 0.68))
     leg_starts = np.nonzero(two_legs[wy0:min(h, int(h * 0.72))])[0]
     if len(leg_starts) > 0:
         waist_y = int(np.clip(wy0 + int(leg_starts[0]) - int(h * 0.03), wy0, wy1))
     else:
         waist_y = wy0 + int(np.argmin(w_smooth[wy0:wy1]))
-
-    # Refine neck_y with skin chin cue when skin face is clearly in upper third
-    if face_h_frac > 0.04 and face_y1 <= int(h * 0.34):
-        chin_y = int(np.clip(face_y1 + int(h * 0.015), int(h * 0.11), int(h * 0.33)))
-        if has_neck_pinch and abs(neck_y - chin_y) <= int(h * 0.08):
-            neck_y = int(round(0.5 * neck_y + 0.5 * chin_y))
-        elif not has_neck_pinch:
-            neck_y = chin_y
 
     return {
         "h": h,
@@ -890,6 +1121,9 @@ def analyze_silhouette(
         "leg_split_frac": leg_split_frac,
         "head_peak": head_peak,
         "shoulder_peak": shoulder_peak,
+        "cranium": cranium,
+        "already_chibi": cranium["already_chibi"],
+        "has_ear_gap": cranium["has_ear_gap"],
     }
 
 
@@ -903,34 +1137,39 @@ def classify_framing(info: Dict[str, Any], requested_mode: str = "auto") -> str:
     face_h_frac = info["face_h_frac"]
     has_neck = info["has_neck_pinch"]
     leg_split = info["leg_split_frac"]
+    already_chibi = info.get("already_chibi", False)
+    has_ear_gap = info.get("has_ear_gap", False)
 
-    # 1. Full-body standing human
-    if ar >= 1.55 and (
+    # 1. Full-body standing human (guarded by EDT already_chibi & ear-gap check so tall-eared pets
+    #    like sitting Siamese cats with h/w > 1.45 are NEVER mistaken for standing humans!)
+    if not already_chibi and not has_ear_gap and ar >= 1.55 and (
         (has_neck and (skin_top28 >= 0.06 or leg_split >= 0.15))
         or (skin_top28 >= 0.08 and face_h_frac <= 0.28)
         or (ar >= 1.95 and (skin_upper >= 0.05 or leg_split >= 0.20))
     ):
         return "full"
 
-    # 2. Close-up portrait (head/face dominates the frame without a separate shoulder/neck pinch)
-    if (skin_upper >= 0.32 and ar <= 1.48 and not has_neck) or (
-        skin_upper >= 0.14
-        and (
-            (face_h_frac >= 0.42 and ar <= 1.45)
-            or (ar <= 1.32 and face_h_frac >= 0.32 and info["shoulder_peak"] <= info["head_peak"] * 1.15)
+    # 2. Close-up portrait (head/face dominates the frame without a separate shoulder/neck pinch or animal ears)
+    if not has_ear_gap and (
+        (skin_upper >= 0.32 and ar <= 1.48 and not has_neck)
+        or (
+            skin_upper >= 0.14
+            and (
+                (face_h_frac >= 0.42 and ar <= 1.45)
+                or (ar <= 1.32 and face_h_frac >= 0.32 and info["shoulder_peak"] <= info["head_peak"] * 1.15)
+            )
         )
     ):
         return "portrait"
 
     # 3. Half-body / bust / waist-up human
-    if skin_upper >= 0.12 and ar >= 0.92 and face_h_frac >= 0.16:
+    if not has_ear_gap and skin_upper >= 0.12 and ar >= 0.92 and face_h_frac >= 0.16:
         return "half"
 
     # 4. Pet vs Object
-    # Measure contour jaggedness / organic warmth vs crisp rectangularity
     w_smooth = info["w_smooth"]
     w_std = float(np.std(w_smooth[int(len(w_smooth) * 0.15) : max(2, int(len(w_smooth) * 0.85))]))
-    if w_std < 0.06 and ar <= 1.4:
+    if not has_ear_gap and w_std < 0.06 and ar <= 1.4:
         return "object"
     return "pet"
 
@@ -1062,6 +1301,287 @@ def smooth_horizontal_seam(
             rgb[seam_y, x] = rgb[seam_y + 1, x]
 
 
+def paste_aligned(
+    dst_rgb: np.ndarray,
+    dst_mask: np.ndarray,
+    src_rgb: np.ndarray,
+    src_mask: np.ndarray,
+    dst_y0: int,
+    dst_cx: int,
+    align_rows: Optional[Tuple[int, int]] = None,
+) -> None:
+    """Paste (src_rgb, src_mask) aligned horizontally by centroid of `align_rows` (or full mask)."""
+    H, W = dst_mask.shape
+    sh, sw = src_mask.shape
+    if align_rows is not None:
+        r0 = max(0, min(sh - 1, align_rows[0]))
+        r1 = max(r0 + 1, min(sh, align_rows[1]))
+        _, xs = np.nonzero(src_mask[r0:r1])
+    else:
+        _, xs = np.nonzero(src_mask)
+    if len(xs) == 0:
+        _, xs = np.nonzero(src_mask)
+    src_cx = int(round(float(np.mean(xs)))) if len(xs) > 0 else sw // 2
+    x0 = dst_cx - src_cx
+    for sy in range(sh):
+        dy = dst_y0 + sy
+        if dy < 0 or dy >= H:
+            continue
+        for sx in range(sw):
+            if not src_mask[sy, sx]:
+                continue
+            dx = x0 + sx
+            if 0 <= dx < W:
+                dst_rgb[dy, dx] = src_rgb[sy, sx]
+                dst_mask[dy, dx] = True
+
+
+def detect_painted_eyes(
+    rgb: np.ndarray,
+    mask: np.ndarray,
+    edt: np.ndarray,
+    cranium: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Bilateral painted-eye detector inside the eroded cranium disk (edt >= 1.5 logical px,
+    100% inside fg). Handles +-1 logical px head tilt and dark-masked faces (NO L > 0.28
+    rejection!). Extracts true (face_cx, eye_y, eye_dx), detected_iris_rgb, local_eyelid_rgb,
+    and foreground-only eye_sockets_mask.
+    """
+    H, W = mask.shape
+    ccx = int(cranium["cranium_cx"])
+    ccy = int(cranium["cranium_cy"])
+    cr = float(cranium["cranium_r"])
+    c_top = int(cranium["cranium_top_y"])
+    c_bot = int(cranium["cranium_bot_y"])
+
+    yy, xx = np.mgrid[0:H, 0:W]
+    in_disk = (
+        mask
+        & (edt >= 1.5)
+        & (((xx - ccx) ** 2 + (yy - ccy) ** 2) <= (cr * 1.08) ** 2)
+        & (yy >= max(0, c_top + 1))
+        & (yy <= min(H - 1, c_bot - 1))
+    )
+
+    lab = rgb_to_oklab(rgb)
+    chroma_map = np.hypot(lab[..., 1], lab[..., 2])
+
+    # Median OKLab of central cranium disk (NO lightness rejection — works on dark masks!)
+    disk_pts = lab[in_disk]
+    if len(disk_pts) == 0:
+        return {"detected": False}
+    face_med_lab = np.median(disk_pts, axis=0)
+    face_med_chroma = float(math.hypot(face_med_lab[1], face_med_lab[2]))
+
+    # Local 5x5 surrounding-ring contrast + cranium-median contrast inside in_disk
+    saliency = np.zeros((H, W), dtype=np.float32)
+    dys, dxs = np.nonzero(in_disk)
+    for y, x in zip(dys.tolist(), dxs.tolist()):
+        y0, y1 = max(0, y - 3), min(H, y + 4)
+        x0, x1 = max(0, x - 3), min(W, x + 4)
+        sub_m = mask[y0:y1, x0:x1].copy()
+        # Exclude immediate 3x3 center so ring measures surrounding eyelid/mask color
+        cy0, cy1 = max(0, y - 1) - y0, min(H, y + 2) - y0
+        cx0, cx1 = max(0, x - 1) - x0, min(W, x + 2) - x0
+        sub_m[cy0:cy1, cx0:cx1] = False
+        if np.any(sub_m):
+            ring_med = np.median(lab[y0:y1, x0:x1][sub_m], axis=0)
+            d_ring = float(np.linalg.norm(lab[y, x] - ring_med))
+        else:
+            d_ring = 0.0
+        d_face = float(np.linalg.norm(lab[y, x] - face_med_lab))
+        c_boost = max(0.0, float(chroma_map[y, x]) - face_med_chroma)
+        saliency[y, x] = 0.65 * d_ring + 0.35 * d_face + 0.40 * c_boost
+
+    # Search symmetric bilateral pairs (allowing +-1 logical px head tilt)
+    ey_lo = max(c_top + 2, int(round(ccy - cr * 0.45)))
+    ey_hi = min(c_bot - 2, int(round(ccy + cr * 0.32)))
+    edx_lo = max(3, int(round(cr * 0.28)))
+    edx_hi = max(edx_lo + 1, min(W // 2 - 1, int(round(cr * 0.72))))
+
+    def patch_stats(py: int, px: int) -> Optional[Tuple[float, np.ndarray]]:
+        y0, y1 = max(0, py - 1), min(H, py + 2)
+        x0, x1 = max(0, px - 1), min(W, px + 2)
+        pm = in_disk[y0:y1, x0:x1]
+        if not np.any(pm):
+            return None
+        ps = saliency[y0:y1, x0:x1][pm]
+        pl = lab[y0:y1, x0:x1][pm]
+        k_top = min(3, len(ps))
+        top_idx = np.argsort(-ps)[:k_top]
+        return float(np.mean(ps[top_idx])), np.mean(pl[top_idx], axis=0)
+
+    best_score = -1.0
+    best_pair: Optional[Tuple[int, int, int, int, float, float]] = None
+
+    for fcx in range(max(3, ccx - 2), min(W - 3, ccx + 3)):
+        for ey in range(ey_lo, ey_hi + 1):
+            for edx in range(edx_lo, edx_hi + 1):
+                ex_l = fcx - edx
+                ex_r = fcx + edx
+                if ex_l < 1 or ex_r >= W - 1:
+                    continue
+                for dy_tilt in (0, -1, 1):
+                    ey_l = ey
+                    ey_r = ey + dy_tilt
+                    if not (0 <= ey_l < H and 0 <= ey_r < H):
+                        continue
+                    if not (in_disk[ey_l, ex_l] and in_disk[ey_r, ex_r]):
+                        continue
+                    st_l = patch_stats(ey_l, ex_l)
+                    st_r = patch_stats(ey_r, ex_r)
+                    if st_l is None or st_r is None:
+                        continue
+                    s_l, lab_l = st_l
+                    s_r, lab_r = st_r
+                    min_s = min(s_l, s_r)
+                    if min_s < 0.14:
+                        continue
+                    # Bilateral color similarity between left & right painted eyes
+                    col_diff = float(np.linalg.norm(lab_l - lab_r))
+                    sim = math.exp(-col_diff / 0.14)
+                    if sim < 0.55:
+                        continue
+                    # Nose bridge separation: center between eyes must be less salient than eyes
+                    by0, by1 = max(0, ey - 1), min(H, ey + 2)
+                    bridge_m = in_disk[by0:by1, max(0, fcx - 1) : min(W, fcx + 2)]
+                    bridge_s = float(np.mean(saliency[by0:by1, max(0, fcx - 1) : min(W, fcx + 2)][bridge_m])) if np.any(bridge_m) else 0.0
+                    if bridge_s >= 0.72 * min_s:
+                        continue
+                    score = min_s * sim * (1.0 - 0.06 * abs(dy_tilt)) * (1.0 - 0.03 * abs(fcx - ccx))
+                    if score > best_score:
+                        best_score = score
+                        best_pair = (fcx, ey, edx, dy_tilt, min_s, sim)
+
+    if best_pair is None:
+        return {"detected": False}
+
+    fcx, ey, edx, dy_tilt, _, _ = best_pair
+    ex_l, ey_l = fcx - edx, ey
+    ex_r, ey_r = fcx + edx, ey + dy_tilt
+    eye_y_avg = int(round(0.5 * (ey_l + ey_r)))
+
+    # 1. Sample immediate foreground surround ring (r in [2.3..5.2]) for local_eyelid_rgb (NO L > 0.28 cutoff!)
+    d_l = np.hypot(xx - ex_l, yy - ey_l)
+    d_r = np.hypot(xx - ex_r, yy - ey_r)
+    d_min = np.minimum(d_l, d_r)
+    ring_mask = mask & (d_min >= 2.3) & (d_min <= 5.2) & (yy >= c_top) & (yy <= c_bot)
+    # Exclude pixels with high eye-like saliency from the eyelid surround sample
+    clean_ring = ring_mask & (saliency < 0.16)
+    if np.sum(clean_ring) < 6:
+        clean_ring = ring_mask
+    if np.any(clean_ring):
+        med = np.median(rgb[clean_ring], axis=0)
+        local_eyelid_rgb = (int(med[0]), int(med[1]), int(med[2]))
+    else:
+        med = np.median(rgb[in_disk], axis=0)
+        local_eyelid_rgb = (int(med[0]), int(med[1]), int(med[2]))
+
+    eyelid_lab = rgb_to_oklab(np.array(local_eyelid_rgb, dtype=np.float32))
+
+    # 2. Build foreground-only eye_sockets_mask strictly inside mask & (edt >= 1.0)
+    dist_from_eyelid = np.linalg.norm(lab - eyelid_lab[None, None, :], axis=-1)
+    socket_r = min(3.0, max(2.2, edx * 0.55))
+    eye_sockets_mask = (
+        mask
+        & (edt >= 1.0)
+        & (
+            ((d_min <= socket_r) & (dist_from_eyelid >= 0.09))
+            | (d_min <= 1.5)
+        )
+    )
+
+    # 3. Extract chromatic iris color from detected eye sockets (e.g. Siamese sky-blue #74adca!)
+    detected_iris_rgb: Optional[Tuple[int, int, int]] = None
+    sock_pts_rgb = rgb[eye_sockets_mask]
+    sock_pts_lab = lab[eye_sockets_mask]
+    if len(sock_pts_rgb) > 0:
+        s_ch = np.hypot(sock_pts_lab[:, 1], sock_pts_lab[:, 2])
+        s_dist = np.linalg.norm(sock_pts_lab - eyelid_lab[None, :], axis=1)
+        # Chromatic iris pixels distinct from eyelid/mask (allows bright sky-blue up to L <= 0.88!)
+        iris_cand = (s_ch >= 0.055) & (s_dist >= 0.12) & (sock_pts_lab[:, 0] >= 0.18) & (sock_pts_lab[:, 0] <= 0.88)
+        if np.sum(iris_cand) >= 2:
+            cand_rgb = sock_pts_rgb[iris_cand]
+            cand_ch = s_ch[iris_cand]
+            # Pick the more saturated half so pale rim antialiasing doesn't wash out iris hue
+            keep = cand_ch >= np.percentile(cand_ch, 45)
+            med_iris = np.median(cand_rgb[keep] if np.any(keep) else cand_rgb, axis=0)
+            detected_iris_rgb = (int(med_iris[0]), int(med_iris[1]), int(med_iris[2]))
+
+    return {
+        "detected": True,
+        "face_cx": fcx,
+        "eye_y": eye_y_avg,
+        "eye_dx": edx,
+        "ey_l": ey_l,
+        "ex_l": ex_l,
+        "ey_r": ey_r,
+        "ex_r": ex_r,
+        "local_eyelid_rgb": local_eyelid_rgb,
+        "detected_iris_rgb": detected_iris_rgb,
+        "eye_sockets_mask": eye_sockets_mask,
+    }
+
+
+def inpaint_sockets_foreground_only(
+    rgb: np.ndarray,
+    mask: np.ndarray,
+    edt: np.ndarray,
+    sockets_mask: np.ndarray,
+    fallback_rgb: Tuple[int, int, int],
+    passes: int = 6,
+) -> np.ndarray:
+    """
+    Inpaint ONLY detected painted-eye socket pixels strictly inside fg (edt >= 1.0)
+    via iterative foreground-only neighbor diffusion. NEVER modifies transparent pixels!
+    """
+    out = rgb.astype(np.float32).copy()
+    valid_sock = sockets_mask & mask & (edt >= 1.0)
+    if not np.any(valid_sock):
+        return rgb.copy()
+
+    H, W = mask.shape
+    known = mask & (~valid_sock)
+    # Seed socket pixels with local eyelid color so even interior pixels converge smoothly
+    out[valid_sock] = np.array(fallback_rgb, dtype=np.float32)
+
+    ys, xs = np.nonzero(valid_sock)
+    coords = list(zip(ys.tolist(), xs.tolist()))
+
+    # Iteratively diffuse from surrounding known foreground pixels inward
+    cur_known = known.copy()
+    for _ in range(passes):
+        nxt = out.copy()
+        nxt_known = cur_known.copy()
+        for y, x in coords:
+            acc = np.zeros(3, dtype=np.float32)
+            wsum = 0.0
+            for dy in (-1, 0, 1):
+                ny = y + dy
+                if ny < 0 or ny >= H:
+                    continue
+                for dx in (-1, 0, 1):
+                    if dy == 0 and dx == 0:
+                        continue
+                    nx = x + dx
+                    if 0 <= nx < W and mask[ny, nx]:
+                        wt = 2.0 if cur_known[ny, nx] else 0.5
+                        acc += out[ny, nx] * wt
+                        wsum += wt
+            if wsum > 0.0:
+                nxt[y, x] = acc / wsum
+                if wsum >= 2.0:
+                    nxt_known[y, x] = True
+        out = nxt
+        cur_known = nxt_known
+
+    res = np.clip(np.round(out), 0, 255).astype(np.uint8)
+    # Strictly preserve outside-mask transparency
+    res[~mask] = 0
+    return res
+
+
 def normalize_character_grid(
     rgba_fg: np.ndarray,
     fg_mask: np.ndarray,
@@ -1072,10 +1592,9 @@ def normalize_character_grid(
     Build the normalized 1x logical character canvas (content inside <= 50x46,
     canvas 54x46 -> after 1-px ink outline & 2x2 upscale: 112x96 <= 118x96).
 
-    Returns dict with:
-      rgb (H, W, 3), mask (H, W), mode, head_y0, head_y1, head_cx,
-      eye_y, eye_dx, mouth_y, iris_rgb, face_skin_rgb, hair_rgb,
-      torso_y0, legs_y0
+    - Enforces EDT already_chibi guard even when `--mode full` is passed!
+    - Runs exact 2D EDT cranium/neck analysis + bilateral painted-eye detection +
+      foreground-only socket inpainting + dark-mask-friendly faceTone sampling.
     """
     rgb = rgba_fg[..., :3]
     H_in, W_in = fg_mask.shape
@@ -1090,51 +1609,48 @@ def normalize_character_grid(
     canvas_mask = np.zeros((LOG_H, LOG_W), dtype=bool)
 
     skin_in = info["skin"]
+    cranium_in = info.get("cranium") or analyze_cranium_and_neck(fg_mask)
+    already_chibi = bool(cranium_in["already_chibi"])
+    effective_mode = mode
 
-    if mode == "full":
-        # CRITICAL: Full-body human chibi normalization!
-        # Head+Hair: ~50-52% (~23-24 px), Torso+Arms: ~30% (~14 px), Legs+Shoes: ~18-20% (~8-9 px)
-        y_neck = int(np.clip(info["neck_y"], int(H_in * 0.10), int(H_in * 0.34)))
+    # Already-chibi guard: never apply 3-band tall-human head-stretching to already-chibi/pet proportions!
+    if mode == "full" and not already_chibi:
+        # True tall standing human: split at exact EDT cranium_bot_y (neck_y), never blind top %!
+        y_neck = int(np.clip(cranium_in["cranium_bot_y"], int(H_in * 0.08), int(H_in * 0.40)))
         y_waist = int(np.clip(info["waist_y"], max(y_neck + 6, int(H_in * 0.45)), int(H_in * 0.68)))
 
-        # Tight-crop each anatomical zone horizontally
         head_rgb_raw, head_m_raw = crop_to_mask(rgb[:y_neck], fg_mask[:y_neck])
         torso_rgb_raw, torso_m_raw = crop_to_mask(rgb[max(0, y_neck - 2) : y_waist], fg_mask[max(0, y_neck - 2) : y_waist])
         legs_rgb_raw, legs_m_raw = crop_to_mask(rgb[max(0, y_waist - 1) :], fg_mask[max(0, y_waist - 1) :])
 
-        h_head = 23   # 51.1% of 45
-        h_torso = 14  # 31.1% of 45
-        h_legs = 9    # 20.0% (1 px overlap at waist -> total height 45)
+        h_head = 23   # ~51% of 45
+        h_torso = 14  # ~31% of 45
+        h_legs = 9    # ~20% (1 px overlap at waist -> total height 45)
 
-        # Head widened proportionally so hair + face features are rich & recognizable
         head_ar = head_m_raw.shape[1] / max(head_m_raw.shape[0], 1)
         w_head = int(np.clip(round(h_head * max(head_ar * 1.12, 0.96)), 23, 33))
 
-        # Torso proportional to shoulders, tucked naturally beneath the big chibi head
         torso_ar = torso_m_raw.shape[1] / max(torso_m_raw.shape[0], 1)
         w_torso = int(np.clip(round(h_torso * max(torso_ar * 1.15, 1.35)), 22, 34))
 
-        # Legs proportional to hips, planted cleanly
-        legs_ar = legs_m_raw.shape[1] / max(legs_m_raw.shape[0], 1)
         w_legs = int(np.clip(round(w_torso * 0.78), 16, 26))
 
         h_rgb, h_m = mask_aware_resample(head_rgb_raw, head_m_raw, w_head, h_head)
         t_rgb, t_m = mask_aware_resample(torso_rgb_raw, torso_m_raw, w_torso, h_torso)
         l_rgb, l_m = mask_aware_resample(legs_rgb_raw, legs_m_raw, w_legs, h_legs)
 
-        # Composite bottom-to-top so head/chin cleanly overlaps neck collar
         y_head0 = 1
         y_torso0 = y_head0 + h_head - 1
         y_legs0 = y_torso0 + h_torso - 1
-        # Keep bottom row <= LOG_H - 1
         overflow = (y_legs0 + h_legs) - LOG_H
         if overflow > 0:
             y_legs0 -= overflow
             y_torso0 = max(y_head0 + h_head - 2, y_torso0 - overflow)
 
-        paste_centered(canvas_rgb, canvas_mask, l_rgb, l_m, y_legs0, cx)
-        paste_centered(canvas_rgb, canvas_mask, t_rgb, t_m, y_torso0, cx)
-        paste_centered(canvas_rgb, canvas_mask, h_rgb, h_m, y_head0, cx)
+        # Align bands by their neck / waist X-centroids so head, collar, and hips stay plumb
+        paste_aligned(canvas_rgb, canvas_mask, l_rgb, l_m, y_legs0, cx, align_rows=(0, 3))
+        paste_aligned(canvas_rgb, canvas_mask, t_rgb, t_m, y_torso0, cx, align_rows=(0, 3))
+        paste_aligned(canvas_rgb, canvas_mask, h_rgb, h_m, y_head0, cx, align_rows=(max(0, h_head - 3), h_head))
 
         neck_half = max(5, w_head // 4)
         smooth_horizontal_seam(canvas_rgb, canvas_mask, y_torso0, cx - neck_half, cx + neck_half + 1)
@@ -1145,14 +1661,18 @@ def normalize_character_grid(
         torso_y0, legs_y0 = y_torso0, y_legs0
 
     elif mode == "half":
-        # Half-body / bust: large head (~57%), existing upper torso (~30%), synthesized grounded feet (~13%)
-        y_neck = int(np.clip(info["face_y1"] + int(H_in * 0.04) if info["face_y1"] > 0 else int(H_in * 0.50), int(H_in * 0.30), int(H_in * 0.68)))
+        y_neck = int(
+            np.clip(
+                cranium_in["cranium_bot_y"] if cranium_in["has_edt_neck"] else (info["face_y1"] + int(H_in * 0.04) if info["face_y1"] > 0 else int(H_in * 0.50)),
+                int(H_in * 0.30),
+                int(H_in * 0.68),
+            )
+        )
         head_rgb_raw, head_m_raw = crop_to_mask(rgb[:y_neck], fg_mask[:y_neck])
         torso_rgb_raw, torso_m_raw = crop_to_mask(rgb[max(0, y_neck - 2) :], fg_mask[max(0, y_neck - 2) :])
 
         h_head = 25
         h_torso = 14
-        h_feet = 6
 
         head_ar = head_m_raw.shape[1] / max(head_m_raw.shape[0], 1)
         w_head = int(np.clip(round(h_head * max(head_ar * 1.05, 0.95)), 24, 34))
@@ -1166,14 +1686,13 @@ def normalize_character_grid(
         y_torso0 = y_head0 + h_head - 1
         y_legs0 = y_torso0 + h_torso - 1
 
-        # Synthesize cute chibi legs/shoes from lower torso tone darkened
         lower_col = sample_median_color(t_rgb[-4:], t_m[-4:], (65, 75, 95))
         pants_col = shift_oklab_lightness(lower_col, -0.14, 0.85)
         shoe_col = shift_oklab_lightness(lower_col, -0.26, 0.70)
         _draw_chibi_feet(canvas_rgb, canvas_mask, cx, y_legs0, bottom_row, max(14, w_torso // 2), pants_col, shoe_col)
 
-        paste_centered(canvas_rgb, canvas_mask, t_rgb, t_m, y_torso0, cx)
-        paste_centered(canvas_rgb, canvas_mask, h_rgb, h_m, y_head0, cx)
+        paste_aligned(canvas_rgb, canvas_mask, t_rgb, t_m, y_torso0, cx, align_rows=(0, 3))
+        paste_aligned(canvas_rgb, canvas_mask, h_rgb, h_m, y_head0, cx, align_rows=(max(0, h_head - 3), h_head))
         neck_half = max(5, w_head // 4)
         smooth_horizontal_seam(canvas_rgb, canvas_mask, y_torso0, cx - neck_half, cx + neck_half + 1)
         smooth_horizontal_seam(canvas_rgb, canvas_mask, y_legs0)
@@ -1183,7 +1702,6 @@ def normalize_character_grid(
         torso_y0, legs_y0 = y_torso0, y_legs0
 
     elif mode == "portrait":
-        # Portrait / close-up face: big head (~64%) + synthesized chibi torso + tiny grounded shoes!
         h_head = 28
         head_ar = W_in / max(H_in, 1)
         w_head = int(np.clip(round(h_head * np.clip(head_ar * 1.02, 0.90, 1.32)), 25, 36))
@@ -1193,7 +1711,6 @@ def normalize_character_grid(
         y_torso0 = y_head0 + h_head - 1
         y_legs0 = LOG_H - 6
 
-        # Pick shirt/outfit accent color from bottom 15% of portrait (collar/shoulders) or hair/warm contrast
         bot_band_m = fg_mask[int(H_in * 0.82) :]
         bot_band_rgb = rgb[int(H_in * 0.82) :]
         non_skin_bot = bot_band_m & ~skin_in[int(H_in * 0.82) :]
@@ -1227,7 +1744,7 @@ def normalize_character_grid(
         torso_y0, legs_y0 = y_torso0, y_legs0
 
     else:
-        # Pet / Object: preserve natural silhouette aspect ratio inside 50x44
+        # Pet / Object / already-chibi subjects: preserve natural silhouette aspect ratio inside 50x44
         max_w, max_h = 50, 44
         scale = min(max_w / max(W_in, 1), max_h / max(H_in, 1))
         tw = max(14, int(round(W_in * scale)))
@@ -1242,87 +1759,147 @@ def normalize_character_grid(
         torso_y0 = head_y1
         legs_y0 = y0 + int(round(th * 0.82))
 
-    # Re-locate exact head bounds & face rig coordinates on the logical canvas
-    head_slice = canvas_mask[head_y0 : min(LOG_H, head_y1)]
-    hy_rel, hx_all = np.nonzero(head_slice)
-    if len(hx_all) > 0:
-        head_cx = int(round(float(np.mean(hx_all))))
+    # Run exact 2D EDT cranium/neck geometry on the normalized 1x logical canvas!
+    edt_log = compute_edt_2d(canvas_mask)
+    cranium_log = analyze_cranium_and_neck(canvas_mask, edt_log)
+
+    # For pet/object/already-chibi, use exact EDT cranium bounds (ignoring tall ears above cranium_top_y!)
+    if mode not in ("full", "half", "portrait") or (mode == "full" and already_chibi):
+        cranium_top_y = int(cranium_log["cranium_top_y"])
+        head_y0 = cranium_top_y
+        head_y1 = int(np.clip(cranium_log["cranium_bot_y"], cranium_top_y + 8, LOG_H - 4))
+        torso_y0 = head_y1
+        legs_y0 = min(LOG_H - 3, head_y1 + max(4, int(round((LOG_H - head_y1) * 0.55))))
     else:
-        head_cx = cx
+        # For human chibi modes, cranium_top_y is still the solid crown (respecting any tall hat/ears)
+        cranium_top_y = int(np.clip(cranium_log["cranium_top_y"], head_y0, head_y0 + 6))
 
-    # Eye vertical line & horizontal spacing
-    h_span = max(8, head_y1 - head_y0)
-    if mode in ("full", "half", "portrait"):
-        eye_y = int(np.clip(head_y0 + round(h_span * 0.56), head_y0 + 6, head_y1 - 6))
+    # Measure cranium width at cranium center
+    ccx = int(cranium_log["cranium_cx"])
+    ccy = int(cranium_log["cranium_cy"])
+    cr = float(cranium_log["cranium_r"])
+
+    # Run bilateral painted-eye detector inside eroded cranium disk (edt >= 1.5 logical px)
+    eye_det = detect_painted_eyes(canvas_rgb, canvas_mask, edt_log, cranium_log)
+    painted_eyes_detected = bool(eye_det.get("detected", False))
+    eye_sockets_mask = eye_det.get("eye_sockets_mask") if painted_eyes_detected else None
+
+    if painted_eyes_detected:
+        head_cx = int(eye_det["face_cx"])
+        eye_y = int(eye_det["eye_y"])
+        eye_dx_det = int(eye_det["eye_dx"])
     else:
-        eye_y = int(np.clip(head_y0 + round(h_span * 0.54), head_y0 + 5, head_y1 - 4))
+        # Fallback: place eyes cleanly on the EDT cranium circle (never in ear gaps!)
+        h_span = max(8, head_y1 - head_y0)
+        if mode in ("full", "half", "portrait") and not (mode == "full" and already_chibi):
+            eye_y = int(np.clip(head_y0 + round(h_span * 0.56), head_y0 + 5, head_y1 - 5))
+        else:
+            eye_y = int(np.clip(ccy, cranium_top_y + 3, max(cranium_top_y + 4, head_y1 - 4)))
+        head_cx = ccx
+        eye_dx_det = None
 
-    # Measure inner face width at eye_y
-    eye_row_xs = np.nonzero(canvas_mask[eye_y])[0]
-    if len(eye_row_xs) >= 8:
-        face_left = int(eye_row_xs[0])
-        face_right = int(eye_row_xs[-1])
-        head_cx = int(round((face_left + face_right) * 0.5))
-        face_w = face_right - face_left + 1
+    # Measure inner cranium width at eye_y (using the contiguous run containing head_cx!)
+    eye_runs = _row_contiguous_runs(canvas_mask[int(np.clip(eye_y, 0, LOG_H - 1))], min_len=1)
+    cranium_w = int(cranium_log["cranium_w"])
+    for s, e in eye_runs:
+        if s <= head_cx <= e:
+            cranium_w = e - s + 1
+            if not painted_eyes_detected:
+                head_cx = int(round(0.5 * (s + e)))
+            break
+
+    # 3-tier proportional eye & mouth template selection based on cranium_w:
+    #   compact: 12x14 virtual (6x7 logical)   when cranium_w < 22
+    #   medium:  16x18 virtual (8x9 logical)   when 22 <= cranium_w < 32
+    #   large:   20x24 virtual (10x12 logical) when cranium_w >= 32
+    if cranium_w < 22:
+        eye_tier = "compact"
+        eye_log_w, eye_log_h = 6, 7
+    elif cranium_w < 32:
+        eye_tier = "medium"
+        eye_log_w, eye_log_h = 8, 9
     else:
-        face_w = 24
+        eye_tier = "large"
+        eye_log_w, eye_log_h = 10, 12
 
-    # Choose eye sprite style based on available face width
-    # Compact eye = 8x9 logical (16x18 virtual), Large eye = 10x12 logical (20x24 virtual)
-    use_large_eyes = face_w >= 32
-    eye_log_w = 10 if use_large_eyes else 8
-    eye_log_h = 12 if use_large_eyes else 9
-
-    min_dx = (eye_log_w // 2) + 2
-    max_dx = max(min_dx, (face_w // 2) - (eye_log_w // 2) - 1)
-    eye_dx = int(np.clip(round(face_w * 0.23), min_dx, max_dx))
-
-    mouth_y = int(np.clip(eye_y + (eye_log_h // 2) + 2, eye_y + 5, min(LOG_H - 4, head_y1 - 2)))
-
-    # Sample face/head base tone around cheeks/nose (excluding dark photo eyes/brows)
-    face_sample_mask = np.zeros_like(canvas_mask)
-    fy0 = max(head_y0 + 3, eye_y - 3)
-    fy1 = min(head_y1 - 1, mouth_y + 2)
-    fx0 = max(0, head_cx - max(5, eye_dx))
-    fx1 = min(LOG_W, head_cx + max(6, eye_dx + 1))
-    face_sample_mask[fy0:fy1, fx0:fx1] = canvas_mask[fy0:fy1, fx0:fx1]
-
-    # Prefer skin-colored pixels in face zone for humans
-    face_pts = canvas_rgb[face_sample_mask]
-    if len(face_pts) > 0:
-        # Take upper-middle lightness pixels (45th..85th percentile) to avoid dark eyelashes/shadows
-        lum = 0.299 * face_pts[:, 0] + 0.587 * face_pts[:, 1] + 0.114 * face_pts[:, 2]
-        keep = (lum >= np.percentile(lum, 35)) & (lum <= np.percentile(lum, 88))
-        good_pts = face_pts[keep] if np.any(keep) else face_pts
-        med = np.median(good_pts, axis=0)
-        face_skin_rgb = (int(med[0]), int(med[1]), int(med[2]))
+    min_dx = max(3, (eye_log_w // 2) + 1)
+    max_dx = max(min_dx, (cranium_w // 2) - (eye_log_w // 2))
+    if eye_dx_det is not None:
+        eye_dx = int(np.clip(eye_dx_det, min_dx, max(min_dx, max_dx + 1)))
     else:
-        face_skin_rgb = (232, 190, 158)
+        eye_dx = int(np.clip(round(cranium_w * 0.24), min_dx, max_dx))
 
-    # Sample hair/top color from top 30% of head
-    hair_slice_y1 = min(LOG_H, head_y0 + max(4, int(h_span * 0.30)))
+    mouth_y = int(
+        np.clip(
+            eye_y + (eye_log_h // 2) + (1 if eye_tier == "compact" else 2),
+            eye_y + 4,
+            min(LOG_H - 4, head_y1 - 2),
+        )
+    )
+
+    # Sample local_eyelid_rgb (faceTone) with ZERO L > 0.28 lightness rejection!
+    if painted_eyes_detected:
+        face_skin_rgb = eye_det["local_eyelid_rgb"]
+        iris_rgb = eye_det["detected_iris_rgb"]
+        # Foreground-only socket inpainting BEFORE quantization (removes painted eyes cleanly,
+        # never painting onto transparent `.` pixels and never creating 4 eyes!)
+        canvas_rgb = inpaint_sockets_foreground_only(
+            canvas_rgb,
+            canvas_mask,
+            edt_log,
+            eye_sockets_mask,
+            fallback_rgb=face_skin_rgb,
+            passes=6,
+        )
+    else:
+        # Sample immediate foreground surround around eye centers (NO lightness cutoff!)
+        yy_g, xx_g = np.mgrid[0:LOG_H, 0:LOG_W]
+        d_el = np.hypot(xx_g - (head_cx - eye_dx), yy_g - eye_y)
+        d_er = np.hypot(xx_g - (head_cx + eye_dx), yy_g - eye_y)
+        surround_m = (
+            canvas_mask
+            & (edt_log >= 1.0)
+            & (np.minimum(d_el, d_er) <= max(4.5, eye_log_w * 0.65))
+            & (yy_g >= cranium_top_y)
+            & (yy_g <= head_y1)
+        )
+        face_pts = canvas_rgb[surround_m]
+        if len(face_pts) > 0:
+            med = np.median(face_pts, axis=0)
+            face_skin_rgb = (int(med[0]), int(med[1]), int(med[2]))
+        else:
+            face_skin_rgb = sample_median_color(canvas_rgb, canvas_mask, (180, 150, 130))
+        iris_rgb = _detect_iris_color(canvas_rgb, canvas_mask, head_cx, eye_y, eye_dx, face_skin_rgb)
+
+    # Sample hair/top color from top of cranium/head
+    h_span_top = max(4, head_y1 - head_y0)
+    hair_slice_y1 = min(LOG_H, head_y0 + max(4, int(h_span_top * 0.30)))
     hair_mask = np.zeros_like(canvas_mask)
     hair_mask[head_y0:hair_slice_y1, :] = canvas_mask[head_y0:hair_slice_y1, :]
-    hair_rgb = sample_median_color(canvas_rgb, hair_mask, shift_oklab_lightness(face_skin_rgb, -0.30, 0.9))
-
-    # Sample iris color from eye socket pixels (dark/saturated pixels inside eye area)
-    iris_rgb = _detect_iris_color(canvas_rgb, canvas_mask, head_cx, eye_y, eye_dx, face_skin_rgb)
+    hair_rgb = sample_median_color(canvas_rgb, hair_mask, shift_oklab_lightness(face_skin_rgb, -0.25, 0.9))
 
     return {
         "rgb": canvas_rgb,
         "mask": canvas_mask,
-        "mode": mode,
+        "edt": edt_log,
+        "mode": effective_mode,
+        "already_chibi": already_chibi,
         "head_y0": head_y0,
         "head_y1": head_y1,
+        "cranium_top_y": cranium_top_y,
         "head_cx": head_cx,
         "eye_y": eye_y,
         "eye_dx": eye_dx,
         "mouth_y": mouth_y,
-        "use_large_eyes": use_large_eyes,
-        "face_w": face_w,
+        "eye_tier": eye_tier,
+        "use_large_eyes": eye_tier == "large",
+        "face_w": cranium_w,
         "face_skin_rgb": face_skin_rgb,
         "hair_rgb": hair_rgb,
         "iris_rgb": iris_rgb,
+        "painted_eyes_detected": painted_eyes_detected,
+        "eye_sockets_mask": eye_sockets_mask,
+        "has_ear_gap": bool(cranium_log["has_ear_gap"]),
         "torso_y0": torso_y0,
         "legs_y0": legs_y0,
     }
@@ -1691,43 +2268,65 @@ def _clean_face_zones(
     hair_idx: int,
 ) -> None:
     """
-    Smoothly fill the eye-socket and mouth zones with clean local face tone, and remove
-    stray non-head/collar bleed pixels along the cheek & jawline for human modes.
-    (The outer ink outline is applied later by outline_and_upscale_2x.)
+    Smoothly fill the eye-socket and mouth zones with clean local face tone strictly inside
+    eroded foreground (edt >= 1.0, NEVER touching transparent ear gaps!), and remove stray
+    non-head/collar bleed pixels along the cheek & jawline for human modes.
     """
     H, W = mask.shape
+    edt = norm.get("edt")
+    if edt is None:
+        edt = compute_edt_2d(mask)
+    fg_safe = mask & (edt >= 1.0)
+
     cx = norm["head_cx"]
     ey = norm["eye_y"]
     edx = norm["eye_dx"]
     my = norm["mouth_y"]
     head_y0 = norm["head_y0"]
     head_y1 = norm["head_y1"]
-    erx = 5 if norm["use_large_eyes"] else 4
-    ery = 5 if norm["use_large_eyes"] else 4
+    eye_tier = norm.get("eye_tier", "large" if norm.get("use_large_eyes") else "medium")
+    erx = 5 if eye_tier == "large" else (4 if eye_tier == "medium" else 3)
+    ery = 5 if eye_tier == "large" else (4 if eye_tier == "medium" else 3)
 
-    # 1. Clean left & right eye sockets (elliptical, staying below forehead hair bangs)
+    is_human_mode = norm["mode"] in ("full", "half", "portrait") and not (
+        norm["mode"] == "full" and norm.get("already_chibi", False)
+    )
+
+    if norm.get("painted_eyes_detected") and norm.get("eye_sockets_mask") is not None and not is_human_mode:
+        # For pets/stickers with detected painted eyes: only clean the detected eye sockets
+        # strictly inside foreground (edt >= 1.0) so dark masks & fur patterns stay authentic!
+        sock_safe = norm["eye_sockets_mask"] & fg_safe
+        grid[sock_safe] = face_idx
+        # Gently clean small mouth zone strictly inside deep foreground
+        mrx = 3 if eye_tier == "compact" else 4
+        for y in range(max(head_y0 + 3, my - 1), min(head_y1, my + 4)):
+            for x in range(max(0, cx - mrx), min(W, cx + mrx + 1)):
+                if mask[y, x] and edt[y, x] >= 1.5:
+                    grid[y, x] = face_idx
+        return
+
+    # 1. Clean left & right eye sockets strictly inside fg_safe
     for side in (-1, 1):
         ecx = cx + side * edx
-        for y in range(max(head_y0 + 3, ey - ery), min(head_y1, ey + ery + 1)):
+        for y in range(max(head_y0 + 2, ey - ery), min(head_y1, ey + ery + 1)):
             for x in range(max(0, ecx - erx), min(W, ecx + erx + 1)):
-                if not mask[y, x]:
+                if not fg_safe[y, x]:
                     continue
                 nx = (x - ecx) / max(erx, 1)
                 ny = (y - ey) / max(ery, 1)
                 if nx * nx + ny * ny <= 1.05:
-                    # Preserve dark hair sideburns/bangs above the upper eye margin, clean everything else
                     if y >= ey - 2 or grid[y, x] != hair_idx:
                         grid[y, x] = face_idx
 
-    # 2. Clean mouth zone
-    mrx = 5 if norm["use_large_eyes"] else 4
-    for y in range(max(head_y0 + 4, my - 1), min(head_y1, my + 5)):
+    # 2. Clean mouth zone strictly inside fg_safe
+    mrx = 5 if eye_tier == "large" else (4 if eye_tier == "medium" else 3)
+    for y in range(max(head_y0 + 3, my - 1), min(head_y1, my + 5)):
         for x in range(max(0, cx - mrx), min(W, cx + mrx + 1)):
-            if mask[y, x]:
+            if fg_safe[y, x]:
                 grid[y, x] = face_idx
 
     # 3. For human modes, remove stray collar/jacket/edge-bleed specks on cheeks & jawline
-    if norm["mode"] in ("full", "half", "portrait"):
+    if is_human_mode:
         head_vals = grid[head_y0 : min(H, head_y1)][mask[head_y0 : min(H, head_y1)]]
         if len(head_vals) > 0:
             counts = Counter(int(v) for v in head_vals.tolist())
@@ -1832,12 +2431,12 @@ def _synthesize_body_poses(
     base_grid: np.ndarray,
     norm: Dict[str, Any],
     pal_names: Sequence[str],
-) -> Tuple[Dict[str, List[str]], Tuple[int, int], int, int, Dict[str, str]]:
+) -> Tuple[Dict[str, List[str]], Tuple[int, int], int, int, int, Dict[str, str]]:
     """
     Generate all 8 identical-dimension faceBase poses:
       base, idle2, bounce, happy, sleep, angry, poseWaveA, poseWaveB
     All keep the face aligned to the anchor and the feet planted on the exact same bottom row!
-    Returns (frames_dict, virtual_anchor, eye_y_final, mouth_y_final, keys).
+    Returns (frames_dict, virtual_anchor, eye_y_final, mouth_y_final, cranium_top_final, keys).
     """
     # Add small canvas padding (2 left, 2 right, 1 top, 0 bottom) so waving arms & breathing
     # never clip while staying <= 58x47 logical -> +2 outline = 60x49? Wait: max 118x96 virtual!
@@ -2031,23 +2630,28 @@ def _synthesize_body_poses(
     virtual_anchor = (ax_log * 2, ay_log * 2)
     eye_y_final = eye_y + 1
     mouth_y_final = int(np.clip(norm["mouth_y"] + dy_shift, eye_y + 4, H - 2)) + 1
+    cranium_top_final = int(np.clip(norm.get("cranium_top_y", norm["head_y0"]) + dy_shift, 0, eye_y)) + 1
 
     keys = {"k": "ink"}
     for ch, cname in zip(safe_chars, pal_names):
         keys[ch] = cname
 
-    return frames, virtual_anchor, eye_y_final, mouth_y_final, keys
+    return frames, virtual_anchor, eye_y_final, mouth_y_final, cranium_top_final, keys
 
 
 def build_eyes_and_pupils(
-    use_large_eyes: bool,
+    eye_tier: str,
     iris_col_name: str,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     Build chunky 2x2 eyeL, eyeR (mirror), frontL, explicit asymmetric frontR,
     pupil (S/M/L), and eyes config with mathematically verified pupil boxes.
+    Supports 3 tiers scaled proportionally to cranium_w:
+      - "compact": 12x14 virtual (6x7 logical)
+      - "medium":  16x18 virtual (8x9 logical)
+      - "large":   20x24 virtual (10x12 logical)
     """
-    if use_large_eyes:
+    if eye_tier == "large":
         # 10x12 logical -> 20x24 virtual, anchor [10, 12]
         eye_open = [
             "..........",
@@ -2334,8 +2938,8 @@ def build_eyes_and_pupils(
             "suspicious": [7, 12, 13, 12],
             "lid30": [7, 11, 13, 13],
         }
-    else:
-        # Compact 8x9 logical -> 16x18 virtual, anchor [8, 9]
+    elif eye_tier == "medium":
+        # Medium 8x9 logical -> 16x18 virtual, anchor [8, 9]
         eye_open = [
             "..kkkk..",
             ".kwwwwk.",
@@ -2566,6 +3170,210 @@ def build_eyes_and_pupils(
             "suspicious": [6, 9, 10, 9],
             "lid30": [6, 8, 10, 10],
         }
+    else:
+        # Compact 6x7 logical -> 12x14 virtual, anchor [6, 7]
+        eye_open = [
+            "......",
+            ".kkkk.",
+            "kwwwwk",
+            "kwwwwk",
+            "kwwwwk",
+            "kwwwwk",
+            ".kkkk.",
+        ]
+        eye_wide = [
+            ".kkkk.",
+            "kwwwwk",
+            "kwwwwk",
+            "kwwwwk",
+            "kwwwwk",
+            "kwwwwk",
+            ".kkkk.",
+        ]
+        eye_shut = [
+            "......",
+            "......",
+            "......",
+            "k....k",
+            ".kkkk.",
+            "......",
+            "......",
+        ]
+        eye_happy = [
+            "......",
+            "......",
+            "..kk..",
+            ".k..k.",
+            "k....k",
+            "......",
+            "......",
+        ]
+        eye_heart = [
+            "......",
+            ".k..k.",
+            "kHkkHk",
+            "kHHHHk",
+            ".kHHk.",
+            "..kk..",
+            "......",
+        ]
+        eye_star = [
+            "..kk..",
+            ".kYYk.",
+            "kYYYYk",
+            ".kYYk.",
+            "kYkkYk",
+            "k....k",
+            "......",
+        ]
+        eye_glitch = [
+            "......",
+            ".kkkk.",
+            "kYwHwk",
+            "kwYYwk",
+            "kHwwYk",
+            "kwHHwk",
+            ".kkkk.",
+        ]
+        eye_spiral = [
+            "......",
+            ".kkkk.",
+            "kwkkwk",
+            "kwwwkw",
+            "kwkwkw",
+            "kwwkwk",
+            ".kkkk.",
+        ]
+        eye_sleepy = [
+            "......",
+            "......",
+            "......",
+            "......",
+            "k....k",
+            ".kkkk.",
+            "......",
+        ]
+
+        empty = ["......" for _ in range(7)]
+        fl_half = [
+            "......",
+            ".ffff.",
+            "ffffff",
+            "kkkkkk",
+            "......",
+            "......",
+            "......",
+        ]
+        fl_angry = [
+            "......",
+            ".ffff.",
+            "kkffff",
+            "..kkff",
+            "....kk",
+            "......",
+            "......",
+        ]
+        fl_sad = [
+            "......",
+            ".ffff.",
+            "ffffkk",
+            "ffkk..",
+            "kk....",
+            "......",
+            "......",
+        ]
+        fl_bored = [
+            "......",
+            ".ffff.",
+            "ffffff",
+            "ffffff",
+            "kkkkkk",
+            "......",
+            "......",
+        ]
+        fl_think = [
+            "......",
+            ".ffff.",
+            "ffffff",
+            "kkkkkk",
+            "......",
+            "......",
+            "......",
+        ]
+        fl_focus = [
+            "......",
+            ".ffff.",
+            "ffkkkk",
+            "......",
+            "......",
+            "kkkkkk",
+            ".ffff.",
+        ]
+        fl_suspicious = [
+            "......",
+            ".ffff.",
+            "ffffff",
+            "kkkkkk",
+            "......",
+            "kkkkkk",
+            ".ffff.",
+        ]
+        fl_lid30 = [
+            "......",
+            ".ffff.",
+            "kkkkkk",
+            "......",
+            "......",
+            "......",
+            "......",
+        ]
+
+        # Compact pupil (6x6 virtual, anchor [3, 3])
+        pupil_frames = {
+            "S": [
+                "......",
+                "......",
+                "..ao..",
+                "..oo..",
+                "......",
+                "......",
+            ],
+            "M": [
+                "......",
+                ".aaoo.",
+                ".aaoo.",
+                ".oooo.",
+                ".oooo.",
+                "......",
+            ],
+            "L": [
+                ".aaoo.",
+                "aaoooo",
+                "oooooo",
+                "oooooo",
+                "oooooo",
+                ".oooo.",
+            ],
+        }
+        pupil_anchor = [3, 3]
+        eye_anchor = [6, 7]
+        eye_w = 12
+
+        # Pupil L spans [-3..+2] in x and y relative to (lx, ly).
+        # Sclera interior in open eye: x in [2..9] for y in [4..11]; wide: y in [2..11].
+        # So lx in [5..7] -> [2..9], ly in [7..9] -> [4..11]! Zero overflow!
+        boxes = {
+            "open": [5, 7, 7, 9],
+            "wide": [5, 5, 7, 9],
+            "half": [5, 8, 7, 9],
+            "angry": [5, 8, 7, 9],
+            "sad": [5, 8, 7, 9],
+            "bored": [5, 8, 7, 9],
+            "think": [5, 8, 7, 9],
+            "focus": [5, 8, 7, 8],
+            "suspicious": [5, 8, 7, 8],
+            "lid30": [5, 7, 7, 9],
+        }
 
     # Assemble all 17 eyeL frames
     eye_l_logical = {
@@ -2668,10 +3476,9 @@ def build_eyes_and_pupils(
     return sprites, eyes_cfg
 
 
-def build_mouth_sprite(use_large: bool) -> Dict[str, Any]:
-    """Build all 15 visibly distinct chunky 2x2 mouth frames."""
-    # Logical 10x6 -> 20x12 virtual (or 8x6 -> 16x12 virtual for compact faces)
-    if use_large:
+def build_mouth_sprite(eye_tier: str) -> Dict[str, Any]:
+    """Build all 15 visibly distinct chunky 2x2 mouth frames across 3 proportional tiers."""
+    if eye_tier == "large":
         logical: Dict[str, List[str]] = {
             "neutral": [
                 "..........",
@@ -2795,7 +3602,7 @@ def build_mouth_sprite(use_large: bool) -> Dict[str, Any]:
             ],
         }
         anchor = [10, 0]
-    else:
+    elif eye_tier == "medium":
         logical = {
             "neutral": [
                 "........",
@@ -2919,6 +3726,116 @@ def build_mouth_sprite(use_large: bool) -> Dict[str, Any]:
             ],
         }
         anchor = [8, 0]
+    else:
+        # Compact 6x5 logical -> 12x10 virtual, anchor [6, 0]
+        logical = {
+            "neutral": [
+                "......",
+                ".kkkk.",
+                "......",
+                "......",
+                "......",
+            ],
+            "happy": [
+                "k....k",
+                ".kkkk.",
+                "......",
+                "......",
+                "......",
+            ],
+            "grin": [
+                "kkkkkk",
+                "kwwwwk",
+                "keeeek",
+                ".kttk.",
+                "..kk..",
+            ],
+            "o": [
+                ".kkkk.",
+                "keeeek",
+                "keeeek",
+                ".kkkk.",
+                "......",
+            ],
+            "frown": [
+                "......",
+                ".kkkk.",
+                "k....k",
+                "......",
+                "......",
+            ],
+            "sad": [
+                "......",
+                "kkkkkk",
+                "k....k",
+                "k....k",
+                "......",
+            ],
+            "flat": [
+                "......",
+                "kkkkkk",
+                "......",
+                "......",
+                "......",
+            ],
+            "hmm": [
+                "......",
+                "...kkk",
+                ".kkk..",
+                "......",
+                "......",
+            ],
+            "whistle": [
+                "...kk.",
+                "..keek",
+                "...kk.",
+                "......",
+                "......",
+            ],
+            "dizzy": [
+                "kk..kk",
+                "..kk..",
+                "..kttk",
+                "...kk.",
+                "......",
+            ],
+            "yawn": [
+                ".kkkk.",
+                "keeeek",
+                "keetek",
+                "kettkk",
+                ".kkkk.",
+            ],
+            "asleep": [
+                "......",
+                ".k..k.",
+                "..kk..",
+                "......",
+                "......",
+            ],
+            "talkA": [
+                "kkkkkk",
+                "keeeek",
+                "keetek",
+                ".kkkk.",
+                "......",
+            ],
+            "talkB": [
+                "......",
+                ".kkkk.",
+                "keeeek",
+                ".kkkk.",
+                "......",
+            ],
+            "small": [
+                "......",
+                "..kk..",
+                "......",
+                "......",
+                "......",
+            ],
+        }
+        anchor = [6, 0]
 
     return {
         "keys": {"k": "ink", "e": "mouthIn", "t": "pink", "w": "eyeBg"},
@@ -2931,19 +3848,21 @@ def build_headphones_sprite(
     base_frame_rows: Sequence[str],
     fb_anchor: Tuple[int, int],
     eye_offset_y: int,
+    cranium_top_virtual_y: Optional[int] = None,
 ) -> Dict[str, Any]:
-    """Build a chunky 2x2 fitted headphones 'on' sprite matching head width & top contour."""
+    """Build a chunky 2x2 fitted headphones 'on' sprite hugging head width & cranium crown."""
     fh = len(base_frame_rows)
     fw = len(base_frame_rows[0]) if fh else 0
     ax, ay = fb_anchor
 
-    # Measure head top and head horizontal span around eye level
+    # Measure skull crown top (cranium_top_y between tall ears!) and ear-level head span
     eye_row = int(np.clip(ay + eye_offset_y, 0, fh - 1))
     top_y = fh - 1
     for y in range(fh):
         if any(ch != "." for ch in base_frame_rows[y]):
             top_y = y
             break
+    crown_y = int(np.clip(cranium_top_virtual_y, top_y, max(top_y, eye_row - 4))) if cranium_top_virtual_y is not None else top_y
 
     head_left, head_right = ax - 24, ax + 24
     l_list, r_list = [], []
@@ -2957,8 +3876,8 @@ def build_headphones_sprite(
         head_right = int(round(sum(r_list) / len(r_list)))
 
     # Work on 1x logical grid then upscale 2x2
-    half_span_log = max(12, min(28, int(round((head_right - head_left) / 4.0)) + 2))
-    band_above_eye_log = max(8, min(22, int(round((eye_row - top_y) / 2.0)) + 3))
+    half_span_log = max(10, min(28, int(round((head_right - head_left) / 4.0)) + 2))
+    band_above_eye_log = max(7, min(22, int(round((eye_row - crown_y) / 2.0)) + 3))
     cup_half_h = 4
 
     lw = (half_span_log + 4) * 2
@@ -3030,6 +3949,8 @@ def build_motion_and_parts(
     mouth_offset: Tuple[int, int],
     hair_col_name: str,
     smoke_prop: bool,
+    cranium_top_virtual_y: Optional[int] = None,
+    has_ear_gap: bool = False,
 ) -> Tuple[Dict[str, Any], Dict[str, Any]]:
     """
     Build animated movable part sprites + complete motion profile with:
@@ -3056,14 +3977,15 @@ def build_motion_and_parts(
                     max_x = x
 
     rel_top = min_y - ay
+    rel_crown = (max(min_y, cranium_top_virtual_y) if cranium_top_virtual_y is not None else min_y) - ay
     rel_right = max_x - ax
     rel_bottom = max_y - ay
 
     part_sprites: Dict[str, Any] = {}
     parts: List[Dict[str, Any]] = []
 
-    if mode in ("full", "half", "portrait"):
-        # Expressive bobbing hair tuft / ahoge on top of the head
+    if mode in ("full", "half", "portrait") and not has_ear_gap:
+        # Expressive bobbing hair tuft / ahoge anchored on the cranium crown
         part_sprites["hairTuft"] = {
             "keys": {"k": "ink", "h": hair_col_name, "i": "hi"},
             "anchor": [4, 10],
@@ -3080,14 +4002,14 @@ def build_motion_and_parts(
         parts.append({
             "sprite": "hairTuft",
             "pivot": [4, 8],
-            "offset": [2, int(np.clip(rel_top + 2, -85, 85))],
+            "offset": [2, int(np.clip(rel_crown + 2, -85, 85))],
             "layer": "front",
             "motion": "rotate",
             "amplitude": 14,
             "periodMs": 2200,
             "phase": 15,
         })
-    elif mode == "pet":
+    elif mode == "pet" or has_ear_gap:
         # Wagging tail behind body
         part_sprites["tail"] = {
             "keys": {"k": "ink", "b": "body", "h": "hi"},
@@ -3364,6 +4286,35 @@ def build_motion_and_parts(
     return part_sprites, motion_profile
 
 
+def _clip_eyelids_to_silhouette(
+    front_sprite: Dict[str, Any],
+    eye_open_rows: Sequence[str],
+    base_rows: Sequence[str],
+    eye_center_in_fb: Tuple[int, int],
+) -> None:
+    """Clip frontL/frontR eyelid fill pixels that would overhang outside BOTH faceBase & eye socket."""
+    fb_h = len(base_rows)
+    fb_w = len(base_rows[0]) if fb_h else 0
+    ax, ay = front_sprite["anchor"]
+    ecx, ecy = eye_center_in_fb
+    frames = front_sprite["frames"]
+    for fname, rows in list(frames.items()):
+        new_rows: List[str] = []
+        for r_i, row in enumerate(rows):
+            fb_y = ecy + r_i - ay
+            chars = list(row)
+            for c_i, ch in enumerate(chars):
+                if ch == ".":
+                    continue
+                fb_x = ecx + c_i - ax
+                on_body = (0 <= fb_y < fb_h and 0 <= fb_x < fb_w and base_rows[fb_y][fb_x] != ".")
+                on_eye = (r_i < len(eye_open_rows) and c_i < len(eye_open_rows[r_i]) and eye_open_rows[r_i][c_i] != ".")
+                if not on_body and not on_eye:
+                    chars[c_i] = "."
+            new_rows.append("".join(chars))
+        frames[fname] = new_rows
+
+
 def build_skin_json(
     norm: Dict[str, Any],
     quant: Dict[str, Any],
@@ -3373,9 +4324,11 @@ def build_skin_json(
     smoke_prop: bool = False,
 ) -> Dict[str, Any]:
     """Assemble the complete companion-skin/1 JSON dictionary."""
-    fb_frames, fb_anchor, eye_log_y, mouth_log_y, fb_keys = _synthesize_body_poses(
+    fb_frames, fb_anchor, eye_log_y, mouth_log_y, cranium_top_log_y, fb_keys = _synthesize_body_poses(
         quant["grid"], norm, quant["body_pal_names"]
     )
+
+    eye_tier = norm.get("eye_tier", "large" if norm.get("use_large_eyes") else "medium")
 
     # Exact layout offsets relative to faceBase.anchor
     eye_offset_x = norm["eye_dx"] * 2
@@ -3383,22 +4336,46 @@ def build_skin_json(
     mouth_offset_y = mouth_log_y * 2 - fb_anchor[1]
 
     # Clamp mouth offset so it stays comfortably below eyes
-    mouth_offset_y = max(eye_offset_y + (12 if norm["use_large_eyes"] else 10), mouth_offset_y)
+    min_mouth_gap = 12 if eye_tier == "large" else (10 if eye_tier == "medium" else 8)
+    mouth_offset_y = max(eye_offset_y + min_mouth_gap, mouth_offset_y)
 
-    eye_sprites, eyes_cfg = build_eyes_and_pupils(norm["use_large_eyes"], quant["iris_col_name"])
-    mouth_sprite = build_mouth_sprite(norm["use_large_eyes"])
-    headphones_sprite = build_headphones_sprite(fb_frames["base"], fb_anchor, eye_offset_y)
+    eye_sprites, eyes_cfg = build_eyes_and_pupils(eye_tier, quant["iris_col_name"])
+
+    # Clip frontL / frontR eyelids against faceBase silhouette so narrow heads never show overhanging lids
+    base_rows = fb_frames["base"]
+    eye_l_open = eye_sprites["eyeL"]["frames"]["open"]
+    eye_r_open = [r[::-1] for r in eye_l_open]
+    _clip_eyelids_to_silhouette(
+        eye_sprites["frontL"],
+        eye_l_open,
+        base_rows,
+        (fb_anchor[0] - eye_offset_x, fb_anchor[1] + eye_offset_y),
+    )
+    _clip_eyelids_to_silhouette(
+        eye_sprites["frontR"],
+        eye_r_open,
+        base_rows,
+        (fb_anchor[0] + eye_offset_x, fb_anchor[1] + eye_offset_y),
+    )
+
+    cranium_top_virtual_y = cranium_top_log_y * 2
+    mouth_sprite = build_mouth_sprite(eye_tier)
+    headphones_sprite = build_headphones_sprite(
+        base_rows, fb_anchor, eye_offset_y, cranium_top_virtual_y=cranium_top_virtual_y
+    )
     part_sprites, motion_profile = build_motion_and_parts(
         norm["mode"],
-        fb_frames["base"],
+        base_rows,
         fb_anchor,
         (0, mouth_offset_y),
         quant["hair_col_name"],
         smoke_prop=smoke_prop,
+        cranium_top_virtual_y=cranium_top_virtual_y,
+        has_ear_gap=bool(norm.get("has_ear_gap", False)),
     )
 
     # Compute attach anchors clamped strictly to [-90, 90]
-    base_rows = fb_frames["base"]
+    # Note: attach.head sits at cranium_top_y (skull crown between tall ears!) rather than ear tips!
     fh = len(base_rows)
     fw = len(base_rows[0])
     min_y, max_y, min_x, max_x = fh, 0, fw, 0
@@ -3411,11 +4388,12 @@ def build_skin_json(
                 max_x = max(max_x, x)
 
     rel_top = min_y - fb_anchor[1]
+    rel_crown = max(min_y, cranium_top_virtual_y) - fb_anchor[1]
     rel_bot = max_y - fb_anchor[1]
     rel_right = max_x - fb_anchor[0]
 
     attach = {
-        "head": [0, int(np.clip(rel_top, -90, 90))],
+        "head": [0, int(np.clip(rel_crown, -90, 90))],
         "hand": [int(np.clip(rel_right + 4, -90, 90)), int(np.clip(rel_top + int((rel_bot - rel_top) * 0.72), -90, 90))],
         "back": [0, int(np.clip((rel_top + rel_bot) // 2, -90, 90))],
     }

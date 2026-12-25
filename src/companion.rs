@@ -4588,7 +4588,26 @@ impl CompanionState {
                 {
                     self.alarm_action(idx, &format!("{prefix}:255"));
                 } else {
-                    self.clear_bubble_at(idx)
+                    let smoke_kind = self.bubbles.get(idx).map(|b| {
+                        let is_due_prompt = b.actions.iter().any(|a| a.id == "smoke:done");
+                        let is_onboard = b
+                            .actions
+                            .iter()
+                            .any(|a| a.id == "smoke:yes" || a.id.starts_with("smoke:set:"));
+                        (is_due_prompt, is_onboard)
+                    });
+                    self.clear_bubble_at(idx);
+                    if let Some((is_due_prompt, is_onboard)) = smoke_kind {
+                        if is_due_prompt {
+                            self.smoke_timer.delay_minutes(chrono::Local::now(), 15);
+                            self.bus.send(AppEvent::SmokeStateChanged);
+                        } else if is_onboard {
+                            self.smoke_onboard_active_sec = 0;
+                            self.settings.smoke_prompt_answered = true;
+                            let _ = crate::storage::save_settings(&self.settings);
+                            self.bus.send(AppEvent::SmokeStateChanged);
+                        }
+                    }
                 }
             }
             HitAction::BubbleCopy(idx) => {
@@ -9163,11 +9182,11 @@ impl CompanionState {
                 ColorF::rgb(251, 191, 36),
                 match lang {
                     Lang::Ru => format!(
-                        "Записал вне графика ({}/{limit}). Растянул остаток — следующий перекур в {hhmm}.",
+                        "Записал ({}/{limit}). Следующий перекур по графику — в {hhmm}.",
                         snap.smoked_today
                     ),
                     Lang::En => format!(
-                        "Logged off-schedule ({}/{limit}). Stretched remaining quota — next break at {hhmm}.",
+                        "Logged ({}/{limit}). Next scheduled break at {hhmm}.",
                         snap.smoked_today
                     ),
                 },
@@ -10011,6 +10030,30 @@ fn smoke_timer_flow_and_png_skin_card_drop_work_end_to_end() {
     comp.handle_event(AppEvent::SmokeLogOffSchedule, wa);
     assert_eq!(comp.smoke_timer.data.smoked_today, 1);
     assert!(comp.smoke_break_until.is_some());
+
+    // Closing the smoke due prompt via `×` snoozes by 15 minutes instead of re-popping immediately
+    comp.bubbles.clear();
+    comp.show_smoke_permission_bubble();
+    assert!(comp.bubbles[0].actions.iter().any(|a| a.id == "smoke:done"));
+    let before_close = chrono::Local::now().timestamp();
+    comp.handle_hit_action(HitAction::BubbleClose(0));
+    assert!(comp.bubbles.is_empty());
+    let snoozed_due = comp.smoke_timer.data.next_due_ts.expect("snoozed next_due_ts");
+    assert!(
+        snoozed_due >= before_close + 14 * 60 && snoozed_due <= before_close + 16 * 60,
+        "closing smoke prompt with × must snooze 15m, got delta {}s",
+        snoozed_due - before_close
+    );
+
+    // Closing the smoke onboarding prompt via `×` marks smoke_prompt_answered = true
+    comp.settings.smoke_prompt_answered = false;
+    comp.smoke_onboard_active_sec = 60;
+    comp.handle_event(AppEvent::SmokePromptTrigger, wa);
+    assert!(comp.bubbles[0].actions.iter().any(|a| a.id == "smoke:yes"));
+    comp.handle_hit_action(HitAction::BubbleClose(0));
+    assert!(comp.bubbles.is_empty());
+    assert!(comp.settings.smoke_prompt_answered);
+    assert_eq!(comp.smoke_onboard_active_sec, 0);
 
     // Dropping a PNG skin trading card installs & equips it and bypasses file_actions menu
     let raw_src = include_str!("../skins/clawd.json");

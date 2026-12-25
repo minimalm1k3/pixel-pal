@@ -2,7 +2,7 @@
 //! Uses `chrono::Local` Unix timestamps so schedules survive restarts, sleep, and hibernation,
 //! with a 04:00 local logical day rollover (matching `memory.rs`).
 
-use chrono::{DateTime, Duration, Local, NaiveDate, NaiveTime, TimeZone, Timelike};
+use chrono::{DateTime, Duration, Local, NaiveDate, Timelike};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -95,30 +95,26 @@ pub fn format_time_hhmm(ts: i64) -> String {
     "--:--".to_string()
 }
 
-fn sleep_deadline_ts(now: DateTime<Local>, wake_hour: u8, sleep_hour: u8) -> i64 {
-    let wh = wake_hour.min(23);
-    let sh = sleep_hour.min(23);
-    if wh == sh {
-        // Degenerate config: assume 16h waking span from now
-        return now.timestamp() + 16 * 3600;
-    }
-    let logical_day = active_logical_date(now);
-    // Hours 00..03 belong to the end of the logical day (calendar day + 1).
-    let sleep_date = if sh < 4 {
-        logical_day + Duration::days(1)
+/// Total waking span in seconds derived from `wake_hour..sleep_hour`.
+/// Supports cross-midnight schedules (e.g. 16:00..06:00 = 14h); falls back to 16h when `wake == sleep`.
+pub fn waking_span_sec(wake_hour: u8, sleep_hour: u8) -> i64 {
+    let wh = wake_hour.min(23) as i64;
+    let sh = sleep_hour.min(23) as i64;
+    let hours = if wh == sh {
+        16
     } else {
-        logical_day
+        (sh - wh).rem_euclid(24)
     };
-    let naive = sleep_date.and_time(NaiveTime::from_hms_opt(sh as u32, 0, 0).unwrap());
-    Local
-        .from_local_datetime(&naive)
-        .earliest()
-        .or_else(|| Local.from_local_datetime(&naive).latest())
-        .map(|dt| dt.timestamp())
-        .unwrap_or_else(|| now.timestamp() + 8 * 3600)
+    hours * 3600
 }
 
-/// Computes the next allowed smoke timestamp dynamically paced across remaining waking hours.
+/// Constant equal interval in seconds between smoke breaks for the configured waking span and daily limit.
+pub fn equal_interval_sec(daily_limit: u32, wake_hour: u8, sleep_hour: u8) -> i64 {
+    let limit = daily_limit.clamp(1, 60) as i64;
+    (waking_span_sec(wake_hour, sleep_hour) / limit).clamp(MIN_INTERVAL_SEC, MAX_INTERVAL_SEC)
+}
+
+/// Computes the next allowed smoke timestamp using a constant equal interval from `now`.
 /// Returns `None` once the daily quota is exhausted.
 pub fn compute_next_due_ts(
     now: DateTime<Local>,
@@ -128,15 +124,10 @@ pub fn compute_next_due_ts(
     sleep_hour: u8,
 ) -> Option<i64> {
     let limit = daily_limit.clamp(1, 60);
-    let rem = limit.saturating_sub(smoked_today);
-    if rem == 0 {
+    if smoked_today >= limit {
         return None;
     }
-    let now_ts = now.timestamp();
-    let sleep_ts = sleep_deadline_ts(now, wake_hour, sleep_hour);
-    let remaining_waking_sec = (sleep_ts - now_ts).max(MIN_INTERVAL_SEC);
-    let interval_sec = (remaining_waking_sec / rem as i64).clamp(MIN_INTERVAL_SEC, MAX_INTERVAL_SEC);
-    Some(now_ts + interval_sec)
+    Some(now.timestamp() + equal_interval_sec(limit, wake_hour, sleep_hour))
 }
 
 pub struct SmokeTimer {
@@ -210,6 +201,7 @@ impl SmokeTimer {
         self.data.day = key;
         self.data.smoked_today = 0;
         self.data.skipped_today = 0;
+        self.data.last_smoked_ts = None;
         self.data.next_due_ts = if enabled {
             compute_next_due_ts(now, 0, daily_limit, wake_hour, sleep_hour)
         } else {
@@ -262,8 +254,22 @@ impl SmokeTimer {
             self.save();
             return;
         }
-        self.data.next_due_ts =
-            compute_next_due_ts(now, self.data.smoked_today, daily_limit, wake_hour, sleep_hour);
+        let limit = daily_limit.clamp(1, 60);
+        if self.data.smoked_today >= limit {
+            self.data.next_due_ts = None;
+            self.save();
+            return;
+        }
+        let now_ts = now.timestamp();
+        let interval = equal_interval_sec(limit, wake_hour, sleep_hour);
+        self.data.next_due_ts = Some(match self.data.last_smoked_ts {
+            Some(last_ts)
+                if last_ts <= now_ts && last_ts + interval > now_ts + MIN_INTERVAL_SEC =>
+            {
+                last_ts + interval
+            }
+            _ => now_ts + interval,
+        });
         self.save();
     }
 
@@ -337,7 +343,7 @@ impl SmokeTimer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Datelike;
+    use chrono::{Datelike, TimeZone};
 
     fn local_at(y: i32, m: u32, d: u32, hh: u32, mm: u32) -> DateTime<Local> {
         let naive = NaiveDate::from_ymd_opt(y, m, d)
@@ -375,30 +381,118 @@ mod tests {
     }
 
     #[test]
-    fn quota_pacing_stretches_and_exhausts_cleanly() {
-        // 09:00 -> 23:00 = 14 hours = 50400s, limit = 10 -> 5040s (84 min)
-        let t0 = local_at(2026, 5, 10, 9, 0);
-        let due0 = compute_next_due_ts(t0, 0, 10, 9, 23).unwrap();
-        assert_eq!(due0 - t0.timestamp(), 5040);
+    fn equal_interval_calculation_and_quota_exhaustion() {
+        // 09:00..23:00 = 14 hours = 50400s
+        assert_eq!(waking_span_sec(9, 23), 14 * 3600);
+        assert_eq!(equal_interval_sec(10, 9, 23), 84 * 60);
+        assert_eq!(equal_interval_sec(15, 9, 23), 56 * 60);
 
-        // Smoke off-schedule immediately at 09:05 -> remaining = 49900+200 = 50100s / 9 = 5566s (> 5040s!)
-        let t1 = local_at(2026, 5, 10, 9, 5);
-        let due1 = compute_next_due_ts(t1, 1, 10, 9, 23).unwrap();
-        assert!(due1 - t1.timestamp() > 5040, "off-schedule smoke must stretch remaining slots");
+        // Cross-midnight 16:00..06:00 = 14 hours = 50400s -> limit 10 = 84 min
+        assert_eq!(waking_span_sec(16, 6), 14 * 3600);
+        assert_eq!(equal_interval_sec(10, 16, 6), 84 * 60);
+
+        // Degenerate wake == sleep -> 16h waking span
+        assert_eq!(waking_span_sec(9, 9), 16 * 3600);
+        assert_eq!(equal_interval_sec(8, 9, 9), 120 * 60);
+
+        // Floor (15 min) and ceiling (6 hours) clamps
+        assert_eq!(equal_interval_sec(60, 9, 23), MIN_INTERVAL_SEC);
+        assert_eq!(equal_interval_sec(1, 9, 23), MAX_INTERVAL_SEC);
+
+        // Constant interval regardless of time of day or remaining quota
+        let t0 = local_at(2026, 5, 10, 9, 0);
+        let t_late = local_at(2026, 5, 10, 23, 38);
+        assert_eq!(compute_next_due_ts(t0, 0, 10, 9, 23).unwrap() - t0.timestamp(), 84 * 60);
+        assert_eq!(compute_next_due_ts(t_late, 5, 10, 9, 23).unwrap() - t_late.timestamp(), 84 * 60);
+        assert_eq!(compute_next_due_ts(t_late, 5, 15, 9, 23).unwrap() - t_late.timestamp(), 56 * 60);
 
         // Exhaust quota -> None
-        assert_eq!(compute_next_due_ts(t1, 10, 10, 9, 23), None);
-        assert_eq!(compute_next_due_ts(t1, 12, 10, 9, 23), None);
+        assert_eq!(compute_next_due_ts(t0, 10, 10, 9, 23), None);
+        assert_eq!(compute_next_due_ts(t0, 12, 10, 9, 23), None);
+    }
 
-        // Past sleep hour -> 15 min floor
-        let late = local_at(2026, 5, 10, 23, 30);
-        let due_late = compute_next_due_ts(late, 5, 10, 9, 23).unwrap();
-        assert_eq!(due_late - late.timestamp(), MIN_INTERVAL_SEC);
+    #[test]
+    fn late_smoked_and_skipped_clicks_always_schedule_full_equal_interval() {
+        let interval_15 = equal_interval_sec(15, 9, 23); // 56 min
+        let interval_10 = equal_interval_sec(10, 9, 23); // 84 min
 
-        // Very small quota with huge remaining day -> 6 hour ceiling
-        let morning = local_at(2026, 5, 10, 9, 0);
-        let due_cap = compute_next_due_ts(morning, 0, 1, 9, 23).unwrap();
-        assert_eq!(due_cap - morning.timestamp(), MAX_INTERVAL_SEC);
+        // Bubble due at 11:00, user clicks "Покурил" 75 minutes late at 12:15
+        let due_11 = local_at(2026, 5, 10, 11, 0);
+        let mut timer = SmokeTimer::from_data(
+            SmokeTimerData {
+                day: active_date_key(due_11),
+                smoked_today: 2,
+                next_due_ts: Some(due_11.timestamp()),
+                ..Default::default()
+            },
+            due_11,
+        );
+        let click_late = local_at(2026, 5, 10, 12, 15);
+        assert!(timer.is_due(click_late, true, 15, 9, 23));
+        let snap = timer.record_smoked(click_late, 15, 9, 23);
+        assert_eq!(snap.smoked_today, 3);
+        assert_eq!(snap.next_due_ts, Some(click_late.timestamp() + interval_15));
+
+        // Clicking "Покурил" past sleep_hour (23:38 with sleep_hour=23) still schedules full 56m!
+        let past_sleep = local_at(2026, 5, 10, 23, 38);
+        let snap_past = timer.record_smoked(past_sleep, 15, 9, 23);
+        assert_eq!(snap_past.next_due_ts, Some(past_sleep.timestamp() + interval_15));
+
+        // Clicking "Пропустил!" 50 minutes late at 11:50 schedules full 84m (limit 10)
+        let mut timer_skip = SmokeTimer::from_data(
+            SmokeTimerData {
+                day: active_date_key(due_11),
+                smoked_today: 1,
+                next_due_ts: Some(due_11.timestamp()),
+                ..Default::default()
+            },
+            due_11,
+        );
+        let skip_late = local_at(2026, 5, 10, 11, 50);
+        let snap_s1 = timer_skip.record_skipped(skip_late, 10, 9, 23);
+        assert_eq!(snap_s1.skipped_today, 1);
+        assert_eq!(snap_s1.next_due_ts, Some(skip_late.timestamp() + interval_10));
+
+        // Clicking "Пропустил!" past sleep_hour at 23:38 still schedules full 84m!
+        let snap_s2 = timer_skip.record_skipped(past_sleep, 10, 9, 23);
+        assert_eq!(snap_s2.skipped_today, 2);
+        assert_eq!(snap_s2.next_due_ts, Some(past_sleep.timestamp() + interval_10));
+    }
+
+    #[test]
+    fn off_schedule_delay_and_settings_recalc_respect_equal_intervals() {
+        let interval = equal_interval_sec(10, 9, 23); // 84 min
+        let t0 = local_at(2026, 5, 10, 10, 0);
+        let mut timer = SmokeTimer::from_data(SmokeTimerData::default(), t0);
+
+        // Off-schedule smoke at 10:00 -> next due is 11:24
+        let s1 = timer.record_smoked(t0, 10, 9, 23);
+        assert_eq!(s1.next_due_ts, Some(t0.timestamp() + interval));
+
+        // Tweaking settings 5 minutes later (10:05) to limit 15 (56m) keeps last_smoked + 56m (10:56, > 15m away)
+        let t_edit = local_at(2026, 5, 10, 10, 5);
+        timer.recalculate_for_settings(t_edit, true, 15, 9, 23);
+        assert_eq!(
+            timer.data.next_due_ts,
+            Some(t0.timestamp() + equal_interval_sec(15, 9, 23))
+        );
+
+        // Tweaking settings 50 minutes later (10:50) to limit 15 (56m -> only 6m left < 15m floor):
+        // schedules a full equal interval from now instead of firing in 6 minutes!
+        let t_edit_late = local_at(2026, 5, 10, 10, 50);
+        timer.recalculate_for_settings(t_edit_late, true, 15, 9, 23);
+        assert_eq!(
+            timer.data.next_due_ts,
+            Some(t_edit_late.timestamp() + equal_interval_sec(15, 9, 23))
+        );
+
+        // +15m delay followed by "Покурил" restores full equal interval from click time
+        let t_due = local_at(2026, 5, 10, 12, 0);
+        let s_delay = timer.delay_minutes(t_due, 15);
+        assert_eq!(s_delay.next_due_ts, Some(t_due.timestamp() + 15 * 60));
+        let t_after_delay = local_at(2026, 5, 10, 12, 20);
+        let s_done = timer.record_smoked(t_after_delay, 10, 9, 23);
+        assert_eq!(s_done.next_due_ts, Some(t_after_delay.timestamp() + interval));
     }
 
     #[test]

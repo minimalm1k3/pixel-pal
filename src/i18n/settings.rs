@@ -69,7 +69,7 @@ catalog! {
     Rest => ("Минимум отдыха", "Minimum rest", ""),
     Escalate => ("Настойчивый режим", "Escalation", "игнор"),
     Test => ("Проверка таймера", "Test break timer", "сбросить мягкое"),
-    SmokeTimer => ("Таймер перекуров", "Smoke Timer", "перекур сигареты курение лимит smoke"),
+    SmokeTimer => ("Таймер перекуров", "Smoke Timer", "перекур сигареты курение лимит равный интервал smoke interval"),
     Reminders => ("Напоминания", "Reminders", "будильник события пропущенные предстоящие создать"),
     ReminderKey => ("Горячая клавиша напоминания", "Reminder shortcut", "быстрый ввод hotkey горячие клавиши"),
     Stats => ("Статистика", "Statistics", "рекорды печать работа отдых typing"),

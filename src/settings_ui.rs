@@ -345,6 +345,7 @@ struct SettingsWindow {
     wardrobe_tex: Option<TextureHandle>,
     wardrobe_stage: PixelStage,
     studio_json: String,
+    studio_skin_name: String,
     studio_mood: CompanionMood,
     studio_event: usize,
     studio_variant: usize,
@@ -857,6 +858,7 @@ pub fn open_or_focus(
             wardrobe_tex: None,
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
+            studio_skin_name: String::new(),
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -2639,19 +2641,16 @@ impl SettingsWindow {
                 }
             }
             if self.tab == SettingsTab::Skins {
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if tg_capsule_btn(
-                        ui,
-                        pal,
-                        i18n::tr(lang, "Импорт / Скин из PNG", "Import / PNG to Skin"),
-                        BtnKind::Secondary,
-                        true,
-                    )
-                    .clicked()
-                    {
-                        self.pending_dialog = Some(PendingFileDialog::ImportSkin);
-                    }
-                });
+                let import_lbl = i18n::tr(lang, "Импорт / Скин из PNG", "Import / PNG to Skin");
+                if ui.available_width() >= 190.0 {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if tg_capsule_btn(ui, pal, import_lbl, BtnKind::Secondary, true).clicked() {
+                            self.pending_dialog = Some(PendingFileDialog::ImportSkin);
+                        }
+                    });
+                } else if tg_capsule_btn(ui, pal, import_lbl, BtnKind::Secondary, true).clicked() {
+                    self.pending_dialog = Some(PendingFileDialog::ImportSkin);
+                }
             }
         });
         ui.add_space(14.);
@@ -2771,13 +2770,6 @@ impl SettingsWindow {
                         let over_exp = ptr_pos.map(|p| exp_r.contains(p)).unwrap_or(false);
                         let over_card = ptr_pos.map(|p| card_r.contains(p)).unwrap_or(false);
                         let over_del = !rec.builtin && ptr_pos.map(|p| del_r.contains(p)).unwrap_or(false);
-                        if over_exp {
-                            resp = resp.on_hover_text(i18n::tr(lang, "Выгрузить .json", "Export .json"));
-                        } else if over_card {
-                            resp = resp.on_hover_text(i18n::tr(lang, "PNG-карточка (.card.png)", "PNG Card (.card.png)"));
-                        } else if over_del {
-                            resp = resp.on_hover_text(i18n::tr(lang, "Удалить скин", "Delete skin"));
-                        }
 
                         let bg = if active {
                             pal.accent_soft
@@ -2792,7 +2784,7 @@ impl SettingsWindow {
                             p.rect_stroke(
                                 rect,
                                 CornerRadius::same(16),
-                                Stroke::new(2.0, pal.accent),
+                                Stroke::new(2.0_f32, pal.accent),
                                 StrokeKind::Inside,
                             );
                         }
@@ -2800,7 +2792,7 @@ impl SettingsWindow {
                         // Sprite thumbnail centered
                         let img_rect = Rect::from_center_size(
                             Pos2::new(rect.center().x, rect.top() + 66.0),
-                            Vec2::new(114.0, 100.0),
+                            Vec2::new(114.0_f32.min(rect.width() - 12.0), 100.0),
                         );
                         p.image(
                             tex.id(),
@@ -2809,12 +2801,30 @@ impl SettingsWindow {
                             Color32::WHITE,
                         );
 
-                        // Name + Meta
-                        p.text(
+                        // Name + Meta (truncated to fit cleanly inside card + hard clip guard)
+                        let name_font = egui::FontId::proportional(14.0);
+                        let (display_name, name_truncated) = truncate_text_to_width(
+                            p,
+                            &rec.name,
+                            name_font.clone(),
+                            (rect.width() - 18.0).max(40.0),
+                        );
+                        if over_exp {
+                            resp = resp.on_hover_text(i18n::tr(lang, "Выгрузить .json", "Export .json"));
+                        } else if over_card {
+                            resp = resp.on_hover_text(i18n::tr(lang, "PNG-карточка (.card.png)", "PNG Card (.card.png)"));
+                        } else if over_del {
+                            resp = resp.on_hover_text(i18n::tr(lang, "Удалить скин", "Delete skin"));
+                        } else if name_truncated {
+                            resp = resp.on_hover_text(&rec.name);
+                        }
+
+                        let card_p = ui.painter().with_clip_rect(rect.shrink2(Vec2::new(6.0, 2.0)));
+                        card_p.text(
                             Pos2::new(rect.center().x, rect.bottom() - 36.0),
                             egui::Align2::CENTER_CENTER,
-                            &rec.name,
-                            egui::FontId::proportional(14.0),
+                            &display_name,
+                            name_font,
                             pal.ink,
                         );
                         let meta = if rec.builtin {
@@ -2822,7 +2832,7 @@ impl SettingsWindow {
                         } else {
                             i18n::tr(lang, "Пользовательский", "Custom")
                         };
-                        p.text(
+                        card_p.text(
                             Pos2::new(rect.center().x, rect.bottom() - 17.0),
                             egui::Align2::CENTER_CENTER,
                             meta,
@@ -2830,47 +2840,71 @@ impl SettingsWindow {
                             pal.ink_muted,
                         );
 
-                        // Circular Export JSON button
+                        // Circular Export JSON button (vector download arrow + tray)
+                        let c = exp_r.center();
                         p.circle_filled(
-                            exp_r.center(),
+                            c,
                             13.0,
                             if over_exp { pal.accent } else { pal.field_bg },
                         );
-                        p.text(
-                            exp_r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "↓",
-                            egui::FontId::proportional(13.0),
-                            if over_exp { Color32::WHITE } else { pal.ink_secondary },
-                        );
+                        if !over_exp {
+                            p.circle_stroke(c, 12.5, Stroke::new(1.0_f32, pal.border));
+                        }
+                        let exp_fg = if over_exp { Color32::WHITE } else { pal.ink_secondary };
+                        let exp_st = Stroke::new(1.5_f32, exp_fg);
+                        p.line_segment([Pos2::new(c.x, c.y - 4.5), Pos2::new(c.x, c.y + 1.8)], exp_st);
+                        p.line_segment([Pos2::new(c.x - 3.0, c.y - 1.0), Pos2::new(c.x, c.y + 2.0)], exp_st);
+                        p.line_segment([Pos2::new(c.x + 3.0, c.y - 1.0), Pos2::new(c.x, c.y + 2.0)], exp_st);
+                        p.line_segment([Pos2::new(c.x - 4.2, c.y + 4.4), Pos2::new(c.x + 4.2, c.y + 4.4)], exp_st);
 
-                        // Circular PNG Trading Card button
+                        // Circular PNG Trading Card button (vector picture/card icon)
+                        let c = card_r.center();
                         p.circle_filled(
-                            card_r.center(),
+                            c,
                             13.0,
                             if over_card { pal.accent } else { pal.field_bg },
                         );
-                        p.text(
-                            card_r.center(),
-                            egui::Align2::CENTER_CENTER,
-                            "P",
-                            egui::FontId::monospace(11.5),
-                            if over_card { Color32::WHITE } else { pal.accent },
+                        if !over_card {
+                            p.circle_stroke(c, 12.5, Stroke::new(1.0_f32, pal.border));
+                        }
+                        let card_fg = if over_card { Color32::WHITE } else { pal.accent };
+                        p.rect_stroke(
+                            Rect::from_center_size(c, Vec2::new(11.5, 9.5)),
+                            CornerRadius::same(2),
+                            Stroke::new(1.5_f32, card_fg),
+                            StrokeKind::Inside,
                         );
+                        p.circle_filled(Pos2::new(c.x - 2.4, c.y - 1.6), 1.1, card_fg);
+                        p.add(Shape::line(
+                            vec![
+                                Pos2::new(c.x - 3.8, c.y + 2.6),
+                                Pos2::new(c.x - 0.8, c.y - 0.4),
+                                Pos2::new(c.x + 1.2, c.y + 1.4),
+                                Pos2::new(c.x + 3.6, c.y - 0.6),
+                            ],
+                            Stroke::new(1.3_f32, card_fg),
+                        ));
 
-                        // Circular Delete button (custom skins only)
+                        // Circular Delete button (custom skins only, symmetric vector ×)
                         if !rec.builtin {
+                            let c = del_r.center();
                             p.circle_filled(
-                                del_r.center(),
+                                c,
                                 13.0,
                                 if over_del { pal.danger } else { pal.danger_soft },
                             );
-                            p.text(
-                                del_r.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "×",
-                                egui::FontId::proportional(14.0),
-                                if over_del { Color32::WHITE } else { pal.danger },
+                            if !over_del {
+                                p.circle_stroke(c, 12.5, Stroke::new(1.0_f32, pal.border));
+                            }
+                            let del_fg = if over_del { Color32::WHITE } else { pal.danger };
+                            let del_st = Stroke::new(1.5_f32, del_fg);
+                            p.line_segment(
+                                [Pos2::new(c.x - 3.5, c.y - 3.5), Pos2::new(c.x + 3.5, c.y + 3.5)],
+                                del_st,
+                            );
+                            p.line_segment(
+                                [Pos2::new(c.x + 3.5, c.y - 3.5), Pos2::new(c.x - 3.5, c.y + 3.5)],
+                                del_st,
                             );
                         }
 
@@ -2933,12 +2967,13 @@ impl SettingsWindow {
     }
 
     fn ui_studio_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
-        // Studio Card (buttons in header right, 2-col body: JSON left, sunken preview right)
+        // Studio Card (wrapped action row at top of card body, optional image-mode strip, editable name, 2-col JSON + preview)
         let mut do_copy_prompt = false;
         let mut do_load_file = false;
         let mut do_export_card = false;
         let mut do_save_skin = false;
         let mut json_changed = false;
+        let mut name_changed = false;
         let mut switch_face_mode: Option<crate::image_to_skin::FaceMode> = None;
 
         let can_export_card = self.studio_compiled.is_some();
@@ -2952,59 +2987,65 @@ impl SettingsWindow {
                 "Загрузи любую PNG/WebP/JPG картинку (даже просто персонажа без фона), .card.png или вставь JSON от нейросети ниже.",
                 "Load any PNG/WebP/JPG image (including transparent cutouts), a .card.png, or paste AI-generated JSON below.",
             ),
+            |_| {},
             |ui| {
-                if tg_capsule_btn(
-                    ui,
-                    pal,
-                    i18n::tr(lang, "PNG-карточка", "PNG Card"),
-                    BtnKind::Secondary,
-                    can_export_card,
-                )
-                .clicked()
-                {
-                    do_export_card = true;
-                }
-                if tg_capsule_btn(
-                    ui,
-                    pal,
-                    i18n::tr(lang, "Загрузить JSON / PNG", "Load JSON / PNG"),
-                    BtnKind::Secondary,
-                    true,
-                )
-                .clicked()
-                {
-                    do_load_file = true;
-                }
-                if tg_capsule_btn(
-                    ui,
-                    pal,
-                    i18n::tr(lang, "Скопировать промпт", "Copy Prompt"),
-                    BtnKind::Primary,
-                    true,
-                )
-                .clicked()
-                {
-                    do_copy_prompt = true;
-                }
-            },
-            |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Скопировать промпт", "Copy Prompt"),
+                        BtnKind::Primary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_copy_prompt = true;
+                    }
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Загрузить JSON / PNG", "Load JSON / PNG"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_load_file = true;
+                    }
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "PNG-карточка", "PNG Card"),
+                        BtnKind::Secondary,
+                        can_export_card,
+                    )
+                    .clicked()
+                    {
+                        do_export_card = true;
+                    }
+                });
+                ui.add_space(12.0);
+
                 if self.last_imported_image.is_some() {
                     egui::Frame::NONE
                         .fill(pal.surface_sunken)
                         .corner_radius(CornerRadius::same(10))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
+                            ui.set_width((ui.available_width() - 24.0).max(160.0));
+                            ui.label(
+                                RichText::new(i18n::tr(
+                                    lang,
+                                    "Режим генерации из картинки:",
+                                    "Image generation mode:",
+                                ))
+                                .color(pal.ink_secondary)
+                                .size(12.5),
+                            );
+                            ui.add_space(6.0);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                                ui.label(
-                                    RichText::new(i18n::tr(
-                                        lang,
-                                        "Режим генерации из картинки:",
-                                        "Image generation mode:",
-                                    ))
-                                    .color(pal.ink_secondary)
-                                    .size(12.5),
-                                );
                                 for (mode, label) in [
                                     (
                                         crate::image_to_skin::FaceMode::PreserveOriginal,
@@ -3035,6 +3076,34 @@ impl SettingsWindow {
                         });
                     ui.add_space(10.0);
                 }
+
+                // Editable single-line Skin Name input synced with JSON & image regeneration
+                let name_label = i18n::tr(lang, "Название скина", "Skin name");
+                let name_w = (ui.available_width() - 140.0).max(160.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    ui.label(
+                        RichText::new(name_label)
+                            .size(13.0)
+                            .color(pal.ink_secondary),
+                    );
+                    let name_resp = tg_text_input(
+                        ui,
+                        pal,
+                        "tg_studio_skin_name",
+                        &mut self.studio_skin_name,
+                        name_w,
+                        i18n::tr(lang, "Например: Кот-пиксель", "e.g. Pixel Cat"),
+                        egui::FontId::proportional(13.0),
+                        Align::LEFT,
+                        Some(48),
+                        false,
+                    );
+                    if name_resp.changed() {
+                        name_changed = true;
+                    }
+                });
+                ui.add_space(10.0);
 
                 let total_w = ui.available_width();
                 let preview_w = 224.0;
@@ -3069,9 +3138,25 @@ impl SettingsWindow {
                             }
 
                             if !self.studio_warnings.is_empty() {
-                                ui.label(i18n::tr(lang, "Предупреждения скина", "Skin warnings"));
-                                egui::ScrollArea::vertical().max_height(72.).show(ui, |ui| {
-                                    for w in &self.studio_warnings { ui.label(w); }
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new(i18n::tr(
+                                        lang,
+                                        "Предупреждения скина",
+                                        "Skin warnings",
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.ink_secondary),
+                                );
+                                egui::ScrollArea::vertical().max_height(72.0).show(ui, |ui| {
+                                    for w in &self.studio_warnings {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(w).size(12.0).color(pal.ink_muted),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
                                 });
                             }
                             if !self.studio_errors.is_empty() {
@@ -3345,8 +3430,12 @@ impl SettingsWindow {
                 }
             }
         }
+        if name_changed {
+            self.apply_studio_skin_name_to_json();
+        }
         if json_changed {
             self.revalidate_studio();
+            self.sync_studio_name_from_json();
         }
         if do_save_skin {
             let res = validate_skin_json(&self.studio_json);
@@ -3358,6 +3447,7 @@ impl SettingsWindow {
                         self.skins_loaded = true;
                         self.skin_thumbs.clear();
                         self.studio_json.clear();
+                        self.studio_skin_name.clear();
                         self.commit_settings();
                         self.bus.send(AppEvent::SkinsUpdated);
                         self.set_toast(i18n::tr(
@@ -3371,9 +3461,56 @@ impl SettingsWindow {
         }
     }
 
+    fn sync_studio_name_from_json(&mut self) {
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&self.studio_json) {
+            if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
+                self.studio_skin_name = name.to_string();
+                return;
+            }
+        }
+        if self.studio_json.trim().is_empty() {
+            self.studio_skin_name.clear();
+        }
+    }
+
+    fn apply_studio_skin_name_to_json(&mut self) {
+        let trimmed = self.studio_skin_name.trim().to_string();
+        if let Some((_, ref mut name_hint, _)) = self.last_imported_image {
+            if !trimmed.is_empty() {
+                *name_hint = trimmed.clone();
+            }
+        }
+        if self.studio_json.trim().is_empty() || trimmed.is_empty() {
+            return;
+        }
+        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&self.studio_json) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert(
+                    "name".to_string(),
+                    serde_json::Value::String(trimmed.clone()),
+                );
+                let has_valid_id = obj
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if !has_valid_id {
+                    let (id_hint, _) =
+                        crate::image_to_skin::hints_from_stem(&trimmed, trimmed.as_bytes());
+                    obj.insert("id".to_string(), serde_json::Value::String(id_hint));
+                }
+                if let Ok(pretty) = serde_json::to_string_pretty(&val) {
+                    self.studio_json = pretty;
+                }
+            }
+        }
+        self.revalidate_studio();
+    }
+
     fn apply_generated_image_skin(&mut self, cleaned_json: String, toast_msg: &str) {
         self.studio_json = cleaned_json;
         self.revalidate_studio();
+        self.sync_studio_name_from_json();
         let res = validate_skin_json(&self.studio_json);
         if res.valid {
             if let Some(skin) = res.skin {
@@ -3714,7 +3851,38 @@ impl SettingsWindow {
                 // Live status summary box
                 let snap = crate::smoke_timer::current_smoke_snapshot();
                 let limit = self.settings.smoke_daily_limit.clamp(1, 60);
-                let next_lbl = if snap.smoked_today >= limit {
+                let interval_min = crate::smoke_timer::equal_interval_sec(
+                    limit,
+                    self.settings.smoke_wake_hour,
+                    self.settings.smoke_sleep_hour,
+                ) / 60;
+                let interval_lbl = {
+                    let h = interval_min / 60;
+                    let m = interval_min % 60;
+                    match lang {
+                        Lang::Ru => {
+                            if h > 0 && m > 0 {
+                                format!("Равный интервал: {h} ч {m} мин")
+                            } else if h > 0 {
+                                format!("Равный интервал: {h} ч")
+                            } else {
+                                format!("Равный интервал: {m} мин")
+                            }
+                        }
+                        Lang::En => {
+                            if h > 0 && m > 0 {
+                                format!("Equal interval: {h}h {m}m")
+                            } else if h > 0 {
+                                format!("Equal interval: {h}h")
+                            } else {
+                                format!("Equal interval: {m}m")
+                            }
+                        }
+                    }
+                };
+                let next_lbl = if !self.settings.smoke_timer_enabled {
+                    i18n::tr(lang, "Выключен", "Disabled").to_string()
+                } else if snap.smoked_today >= limit {
                     i18n::tr(lang, "Лимит исчерпан до утра", "Daily limit reached until morning")
                         .to_string()
                 } else if let Some(ts) = snap.next_due_ts {
@@ -3755,7 +3923,11 @@ impl SettingsWindow {
                                     RichText::new(&next_lbl)
                                         .size(12.5)
                                         .strong()
-                                        .color(pal.accent),
+                                        .color(if self.settings.smoke_timer_enabled {
+                                            pal.accent
+                                        } else {
+                                            pal.ink_muted
+                                        }),
                                 );
                                 ui.label(
                                     RichText::new(i18n::tr(lang, "Следующий:", "Next allowed:"))
@@ -3765,6 +3937,12 @@ impl SettingsWindow {
                             });
                         });
                         ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&interval_lbl)
+                                .size(12.5)
+                                .color(pal.ink_secondary),
+                        );
+                        ui.add_space(2.0);
                         ui.label(
                             RichText::new(match lang {
                                 Lang::Ru => format!(
@@ -5925,20 +6103,25 @@ impl SettingsWindow {
                             .inner_margin(Margin::same(12))
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label(
                                         RichText::new(exp_def.title(lang.as_str()))
                                             .size(13.5)
                                             .strong()
                                             .color(pal.ink),
                                     );
-                                    ui.label(
-                                        RichText::new(format!("— {}", exp_def.desc(lang.as_str())))
-                                            .size(12.0)
-                                            .color(pal.ink_secondary),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!("— {}", exp_def.desc(lang.as_str())))
+                                                .size(12.0)
+                                                .color(pal.ink_secondary),
+                                        )
+                                        .wrap(),
                                     );
                                 });
                                 ui.add_space(8.0);
+                                let tier_row_avail = ui.available_width();
+                                let tier_item_max_w = (tier_row_avail - 76.0 - 92.0 - 110.0).max(84.0);
                                 for td in exp_def.tiers {
                                     let done = lvl >= td.tier.level();
                                     let item = achievements::item_by_id(td.reward);
@@ -5977,11 +6160,21 @@ impl SettingsWindow {
                                         );
                                         let slot_lbl = item.map(|i| i.slot.label(lang.as_str())).unwrap_or("");
                                         let name_lbl = item.map(|i| i.name(lang.as_str())).unwrap_or(td.reward);
-                                        ui.label(
-                                            RichText::new(format!("{name_lbl} ({slot_lbl})"))
+                                        let full_lbl = format!("{name_lbl} ({slot_lbl})");
+                                        let (disp_lbl, trunc) = truncate_text_to_width(
+                                            ui.painter(),
+                                            &full_lbl,
+                                            egui::FontId::proportional(12.0),
+                                            tier_item_max_w,
+                                        );
+                                        let lbl_resp = ui.label(
+                                            RichText::new(disp_lbl)
                                                 .size(12.0)
                                                 .color(if done { pal.ink } else { pal.ink_muted }),
                                         );
+                                        if trunc {
+                                            lbl_resp.on_hover_text(&full_lbl);
+                                        }
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if done {
                                                 if let Some(it) = item {
@@ -6291,24 +6484,40 @@ impl SettingsWindow {
                             .inner_margin(Margin::same(10))
                             .show(ui, |ui| {
                                 ui.set_width(left_w - 20.0);
+                                let slot_font = egui::FontId::proportional(11.5);
                                 for &slot in &EquipSlot::ALL {
                                     let eq_name = achievements::equipped_in(&self.achievements, slot)
                                         .and_then(achievements::item_by_id)
                                         .map(|i| i.name(lang.as_str()));
+                                    let prefix = format!("{}:", slot.label(lang.as_str()));
+                                    let prefix_w = ui
+                                        .painter()
+                                        .layout_no_wrap(prefix.clone(), slot_font.clone(), pal.ink_muted)
+                                        .size()
+                                        .x;
+                                    let max_val_w = (left_w - 20.0 - prefix_w - 10.0).max(40.0);
+                                    let raw_val = eq_name.unwrap_or_else(|| i18n::tr(lang, "Пусто", "Empty"));
+                                    let (disp_val, trunc) = truncate_text_to_width(
+                                        ui.painter(),
+                                        raw_val,
+                                        slot_font.clone(),
+                                        max_val_w,
+                                    );
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            RichText::new(format!("{}:", slot.label(lang.as_str())))
+                                            RichText::new(prefix)
                                                 .size(11.5)
                                                 .color(pal.ink_muted),
                                         );
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                            ui.label(
-                                                RichText::new(
-                                                    eq_name.unwrap_or_else(|| i18n::tr(lang, "Пусто", "Empty")),
-                                                )
-                                                .size(11.5)
-                                                .color(if eq_name.is_some() { pal.ink } else { pal.ink_muted }),
+                                            let resp = ui.label(
+                                                RichText::new(disp_val)
+                                                    .size(11.5)
+                                                    .color(if eq_name.is_some() { pal.ink } else { pal.ink_muted }),
                                             );
+                                            if trunc {
+                                                resp.on_hover_text(raw_val);
+                                            }
                                         });
                                     });
                                 }
@@ -7755,6 +7964,7 @@ fn run_pending_file_dialog(
                                 win.last_imported_image = None;
                                 win.studio_json = txt;
                                 win.revalidate_studio();
+                                win.sync_studio_name_from_json();
                                 if win.tab != SettingsTab::Studio {
                                     win.navigate(SettingsTab::Studio, None);
                                 }
@@ -7763,6 +7973,7 @@ fn run_pending_file_dialog(
                                 win.last_imported_image = None;
                                 win.studio_json = txt;
                                 win.revalidate_studio();
+                                win.sync_studio_name_from_json();
                                 if win.tab != SettingsTab::Studio {
                                     win.navigate(SettingsTab::Studio, None);
                                 }
@@ -8391,6 +8602,40 @@ pub(crate) fn read_clipboard_text_simple() -> Option<String> {
     }
 }
 
+fn truncate_text_to_width(
+    p: &egui::Painter,
+    text: &str,
+    font: egui::FontId,
+    max_w: f32,
+) -> (String, bool) {
+    let max_w = max_w.max(16.0);
+    if p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE)
+        .size()
+        .x
+        <= max_w
+    {
+        return (text.to_string(), false);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let candidate = format!("{}…", chars[..mid].iter().collect::<String>());
+        if p.layout_no_wrap(candidate, font.clone(), Color32::WHITE)
+            .size()
+            .x
+            <= max_w
+        {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let prefix: String = chars[..lo].iter().collect();
+    (format!("{}…", prefix.trim_end()), true)
+}
+
 fn markdown_inline_job(text: &str, pal: Palette, size: f32, default_color: Color32) -> egui::text::LayoutJob {
     use egui::{FontId, TextFormat};
     let mut job = egui::text::LayoutJob::default();
@@ -8657,6 +8902,7 @@ mod tests {
             wardrobe_tex: None,
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
+            studio_skin_name: String::new(),
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -9025,6 +9271,7 @@ mod tests {
             wardrobe_tex: None,
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
+            studio_skin_name: String::new(),
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -9171,6 +9418,7 @@ mod tests {
             wardrobe_tex: None,
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
+            studio_skin_name: String::new(),
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -9328,6 +9576,7 @@ mod tests {
             wardrobe_tex: None,
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
+            studio_skin_name: String::new(),
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -9385,6 +9634,153 @@ mod tests {
         win.render_frame();
         assert!(win.skins_loaded, "Entering Skins tab must lazily load skins");
         assert!(!win.skins.is_empty());
+    }
+
+    #[test]
+    fn skins_long_cyrillic_name_studio_name_edit_and_narrow_layouts_render_cleanly() {
+        let ctx = Context::default();
+        install_fonts(&ctx, false);
+        let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+            .with_caching(false)
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
+
+        let mut settings = AppSettings::default();
+        settings.theme = "dark".to_string();
+        settings.language = "ru".to_string();
+        settings.smoke_timer_enabled = false;
+        let (bus, _rx) = EventBus::new();
+        let remote = RemoteServerHandle::start(bus.clone(), false, 0, String::new(), "Test".into());
+
+        let mut skins = load_all_skins();
+        // Inject a custom skin with a 50+ char Cyrillic name (reproducing ChatGPT screenshot overflow)
+        let mut long_rec = skins[0].clone();
+        long_rec.id = "custom-long-chatgpt-test".to_string();
+        long_rec.name = "Изображение ChatGPT 24 Дек. 2026 Г., 22-45-01 Огромное".to_string();
+        long_rec.builtin = false;
+        skins.insert(0, long_rec);
+
+        let mut achievements = AchievementsData::default();
+        if let Some(first) = BRANCHES.first() {
+            achievements.levels.insert(first.id.to_string(), 3);
+            achievements::equip_item(&mut achievements, first.tiers[0].reward);
+        }
+
+        let sample_json = include_str!("../skins/clawd.json").to_string();
+        let studio_compiled = skins.first().map(|r| CompiledSkin::compile(r.skin.clone()));
+        let mut win = SettingsWindow {
+            popup: Default::default(),
+            search: navigation::Search::new(),
+            personal: Default::default(),
+            #[cfg(windows)]
+            hwnd: HWND::default(),
+            #[cfg(target_os = "macos")]
+            hwnd: 0,
+            bus,
+            shared_settings: Arc::new(Mutex::new(settings.clone())),
+            preview_flag: Arc::new(AtomicBool::new(false)),
+            force_metrics_flag: Arc::new(AtomicBool::new(false)),
+            remote,
+            qr_cache: None,
+            remote_qr_ios: false,
+            ctx,
+            sw,
+            fb: vec![[0; 4]; 680 * 720],
+            width: 680,
+            height: 720,
+            dpi_scale: 1.0,
+            last_dark_titlebar: Some(true),
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now(),
+            start_time: Instant::now(),
+            pending_events: Vec::new(),
+            pending_dialog: None,
+            cursor_pos: Pos2::ZERO,
+            cursor_icon: egui::CursorIcon::Default,
+            tracking_mouse_leave: false,
+            tab: SettingsTab::Skins,
+            settings,
+            last_synced_scale: 1.0,
+            achievements,
+            period: Default::default(),
+            daily_stats: DailyStatsData::default(),
+            skins,
+            skins_loaded: true,
+            skin_thumbs: HashMap::new(),
+            acc_thumbs: HashMap::new(),
+            expanded_branch: BRANCHES.first().map(|b| b.id),
+            wardrobe_compiled: None,
+            wardrobe_tex: None,
+            wardrobe_stage: PixelStage::new(),
+            studio_json: sample_json,
+            studio_skin_name: String::new(),
+            studio_mood: CompanionMood::Neutral,
+            studio_event: 0,
+            studio_variant: 0,
+            studio_since: 0.0,
+            studio_gesture: false,
+            studio_compiled,
+            studio_tex: None,
+            studio_stage: PixelStage::new(),
+            studio_errors: Vec::new(),
+            studio_warnings: vec![
+                "Очень длинное предупреждение валидации скина, которое должно аккуратно переноситься".to_string(),
+            ],
+            last_imported_image: Some((
+                "img-test".to_string(),
+                "Initial Name".to_string(),
+                vec![1, 2, 3],
+            )),
+            imported_face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
+            delete_confirm_skin: None,
+            ignored_apps_text: String::new(),
+            local_drives: vec!["C:".to_string()],
+            last_metrics: None,
+            recording_hotkey: RecordingHotkey::None,
+            update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
+            toast: None,
+            dirty: true,
+        };
+
+        // 1. Syncing studio_skin_name from JSON and editing it updates JSON + last_imported_image name_hint
+        win.sync_studio_name_from_json();
+        assert!(!win.studio_skin_name.is_empty());
+        win.studio_skin_name = "Кибер Кот".to_string();
+        win.apply_studio_skin_name_to_json();
+        let parsed: serde_json::Value = serde_json::from_str(&win.studio_json).unwrap();
+        assert_eq!(parsed.get("name").and_then(|v| v.as_str()), Some("Кибер Кот"));
+        assert_eq!(
+            win.last_imported_image.as_ref().map(|(_, n, _)| n.as_str()),
+            Some("Кибер Кот")
+        );
+
+        // 2. Render Skins, Studio, Wardrobe, Achievements (expanded), and Breaks (disabled & enabled Smoke Timer)
+        // at both narrow 680px and default 940px widths
+        for (w, h) in [(680usize, 720usize), (940usize, 740usize)] {
+            win.width = w;
+            win.height = h;
+            win.fb.resize(w * h, [0; 4]);
+            for tab in [
+                SettingsTab::Skins,
+                SettingsTab::Studio,
+                SettingsTab::Wardrobe,
+                SettingsTab::Achievements,
+                SettingsTab::Breaks,
+            ] {
+                win.tab = tab;
+                win.render_frame();
+                win.render_frame();
+                assert!(
+                    win.fb.iter().any(|px| px != &win.fb[0]),
+                    "Tab {tab:?} rendered blank at {w}x{h}"
+                );
+            }
+            win.settings.smoke_timer_enabled = true;
+            win.tab = SettingsTab::Breaks;
+            win.render_frame();
+            win.settings.smoke_timer_enabled = false;
+        }
     }
 }
 

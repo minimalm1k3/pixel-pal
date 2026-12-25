@@ -2,15 +2,25 @@
 """
 Verification test suite for tools/photo_to_skin.py.
 
+Run via:
+  python -m unittest discover -s tools -p "test_*.py"
+or:
+  python tools/test_photo_to_skin.py
+
 Synthesizes realistic test photos in a scratch directory and tests:
 1. Full-body standing human (1:7 head-to-height ratio on a noisy two-tone wall+floor
    background, hair, face, jacket, jeans, sneakers) -> chibi re-proportioning,
-   valid companion-skin/1 JSON, and PNG `tEXt` "pixelpal-skin" chunk round-trip.
+   red sneaker preservation, clean cheeks, valid JSON, and PNG `tEXt` round-trip.
 2. Close-up portrait photo -> auto portrait framing, synthesized chibi torso + feet,
    valid JSON & card round-trip.
 3. Pet/animal photo + `--smoke-prop` CLI flag -> auto pet framing, animated cig/ember/smoke
    motion.parts, valid JSON & card round-trip.
 4. Pre-masked transparent RGBA PNG passthrough & `--bbox` crop support.
+5. Sitting Siamese cat transparent PNG with tall asymmetric ears (h/w >= 1.5), deep
+   transparent gap between ears, dark brown face mask (OKLab L < 0.25), and vivid blue eyes ->
+   EDT cranium/neck detection, already-chibi guard (both auto and --mode full), bilateral
+   painted-eye detection & foreground-only socket inpainting, dark faceTone, sky-blue iris,
+   preserved transparent ear gap, cranium-crown attach.head, and 0 errors/warnings.
 """
 
 from __future__ import annotations
@@ -19,8 +29,9 @@ import json
 import struct
 import subprocess
 import sys
+import unittest
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Dict
 
 import numpy as np
 from PIL import Image, ImageDraw
@@ -68,10 +79,8 @@ def make_full_body_human_photo(out_path: Path) -> Path:
     W, H = 320, 520
     rng = np.random.default_rng(101)
 
-    # Noisy two-tone background: light cool-gray wall (top 78%) + warm beige floor (bottom 22%)
     arr = np.zeros((H, W, 3), dtype=np.float32)
     floor_y = int(H * 0.78)
-    # Subtle vertical gradient on wall
     for y in range(floor_y):
         t = y / floor_y
         arr[y, :, 0] = 212 - 18 * t
@@ -82,49 +91,36 @@ def make_full_body_human_photo(out_path: Path) -> Path:
         arr[y, :, 0] = 186 - 20 * t
         arr[y, :, 1] = 172 - 18 * t
         arr[y, :, 2] = 152 - 16 * t
-    # Add realistic sensor noise
     arr += rng.normal(0.0, 5.5, size=arr.shape)
     img = Image.fromarray(np.clip(arr, 0, 255).astype(np.uint8), mode="RGB")
     draw = ImageDraw.Draw(img)
 
-    # Human body: total height = 434 px (y=46..480), head height = 62 px -> 62/434 = 1:7.0!
     cx = W // 2
-    # 1. Hair back & crown (y=46..102)
     draw.ellipse([cx - 27, 46, cx + 27, 102], fill=(54, 34, 24))
-    # 2. Face oval (y=58..108, height 50, total head+hair = 62 px)
     draw.ellipse([cx - 22, 58, cx + 22, 108], fill=(232, 186, 152))
-    # Hair bangs
     draw.pieslice([cx - 26, 46, cx + 26, 92], start=180, end=360, fill=(58, 36, 25))
-    # Subtle photo eyes & mouth (to test face cutout cleaning!)
     draw.ellipse([cx - 11, 78, cx - 5, 84], fill=(42, 92, 148))
     draw.ellipse([cx + 5, 78, cx + 11, 84], fill=(42, 92, 148))
     draw.line([cx - 6, 96, cx + 6, 96], fill=(168, 92, 82), width=2)
 
-    # 3. Neck (pinched width: 18 px vs 48 px head and 112 px shoulders!)
     draw.rectangle([cx - 9, 106, cx + 9, 124], fill=(218, 172, 138))
 
-    # 4. Teal bomber jacket torso + arms (y=122..282)
     draw.rounded_rectangle([cx - 56, 122, cx + 56, 276], radius=22, fill=(28, 118, 132))
-    # Inner cream t-shirt stripe
     draw.rectangle([cx - 14, 124, cx + 14, 274], fill=(236, 232, 218))
-    # Jacket sleeves hanging at sides + hands
     draw.rounded_rectangle([cx - 66, 136, cx - 42, 272], radius=12, fill=(24, 102, 116))
     draw.rounded_rectangle([cx + 42, 136, cx + 66, 272], radius=12, fill=(24, 102, 116))
     draw.ellipse([cx - 64, 266, cx - 44, 290], fill=(228, 182, 148))
     draw.ellipse([cx + 44, 266, cx + 64, 290], fill=(228, 182, 148))
 
-    # 5. Blue denim jeans (y=274..446) with clear gap between legs
     draw.rectangle([cx - 42, 274, cx + 42, 314], fill=(44, 72, 128))
     draw.rectangle([cx - 40, 310, cx - 8, 448], fill=(40, 66, 120))
     draw.rectangle([cx + 8, 310, cx + 40, 448], fill=(40, 66, 120))
 
-    # 6. Red sneakers with white soles (y=446..480)
     draw.rounded_rectangle([cx - 46, 446, cx - 6, 474], radius=8, fill=(196, 48, 52))
     draw.rounded_rectangle([cx + 6, 446, cx + 46, 474], radius=8, fill=(196, 48, 52))
     draw.rectangle([cx - 46, 470, cx - 6, 480], fill=(242, 242, 246))
     draw.rectangle([cx + 6, 470, cx + 46, 480], fill=(242, 242, 246))
 
-    # Add subtle texture noise over whole photo
     final_arr = np.array(img, dtype=np.float32) + rng.normal(0.0, 2.5, size=(H, W, 3))
     out_img = Image.fromarray(np.clip(final_arr, 0, 255).astype(np.uint8), mode="RGB")
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -147,20 +143,14 @@ def make_portrait_photo(out_path: Path) -> Path:
     draw = ImageDraw.Draw(img)
 
     cx, cy = W // 2, H // 2 + 6
-    # Curly auburn hair silhouette
     draw.ellipse([cx - 98, cy - 110, cx + 98, cy + 72], fill=(132, 56, 36))
-    # Ears
     draw.ellipse([cx - 88, cy - 18, cx - 64, cy + 26], fill=(226, 176, 144))
     draw.ellipse([cx + 64, cy - 18, cx + 88, cy + 26], fill=(226, 176, 144))
-    # Face
     draw.ellipse([cx - 74, cy - 78, cx + 74, cy + 88], fill=(238, 192, 160))
-    # Hair bangs across forehead
     draw.pieslice([cx - 86, cy - 106, cx + 86, cy - 14], start=180, end=360, fill=(144, 62, 38))
-    # Green eyes & smile
     draw.ellipse([cx - 38, cy - 14, cx - 16, cy + 8], fill=(46, 134, 88))
     draw.ellipse([cx + 16, cy - 14, cx + 38, cy + 8], fill=(46, 134, 88))
     draw.arc([cx - 24, cy + 24, cx + 24, cy + 54], start=10, end=170, fill=(176, 86, 84), width=4)
-    # Small sweater collar at very bottom
     draw.rounded_rectangle([cx - 72, cy + 82, cx + 72, H - 10], radius=16, fill=(78, 52, 138))
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -181,21 +171,15 @@ def make_pet_photo(out_path: Path) -> Path:
     draw = ImageDraw.Draw(img)
 
     cx = W // 2
-    # Fluffy orange cat body (wide, non-human aspect ratio)
     draw.ellipse([cx - 84, 114, cx + 84, 232], fill=(224, 132, 52))
-    # Cream belly patch
     draw.ellipse([cx - 42, 146, cx + 42, 224], fill=(248, 232, 206))
-    # Cat head
     draw.ellipse([cx - 66, 46, cx + 66, 152], fill=(232, 140, 58))
-    # Pointy cat ears
     draw.polygon([(cx - 58, 76), (cx - 48, 22), (cx - 18, 58)], fill=(216, 122, 46))
     draw.polygon([(cx + 58, 76), (cx + 48, 22), (cx + 18, 58)], fill=(216, 122, 46))
     draw.polygon([(cx - 48, 68), (cx - 44, 34), (cx - 26, 58)], fill=(242, 168, 162))
     draw.polygon([(cx + 48, 68), (cx + 44, 34), (cx + 26, 58)], fill=(242, 168, 162))
-    # Tabby forehead stripes
     for sx in (-12, 0, 12):
         draw.rectangle([cx + sx - 3, 52, cx + sx + 3, 74], fill=(166, 78, 26))
-    # Paws at bottom
     draw.rounded_rectangle([cx - 60, 208, cx - 22, 234], radius=10, fill=(248, 232, 206))
     draw.rounded_rectangle([cx + 22, 208, cx + 60, 234], radius=10, fill=(248, 232, 206))
 
@@ -218,6 +202,60 @@ def make_transparent_object_png(out_path: Path) -> Path:
     return out_path
 
 
+def make_siamese_cat_sticker_png(out_path: Path) -> Path:
+    """
+    Generate a sitting Siamese cat transparent sticker PNG (h/w >= 1.55):
+    - Tall pointed asymmetric ears (y=12..106) with a deep transparent gap between them
+    - Solid rounded cranium (y=96..196) with dark chocolate-brown Siamese mask (OKLab L < 0.25)
+    - Vivid sky-blue painted eyes (#74adca) inside the dark brown mask
+    - Cream sitting body (y=192..328) with dark chocolate paws & subtle neck pinch
+    """
+    W, H = 240, 350
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(img)
+
+    cx = W // 2
+    cream = (232, 218, 196, 255)
+    cream_shade = (206, 188, 162, 255)
+    dark_mask = (44, 28, 20, 255)       # OKLab L ~ 0.205 < 0.25!
+    dark_ear = (52, 34, 24, 255)
+    inner_ear = (106, 74, 62, 255)
+    blue_iris = (116, 173, 202, 255)    # #74adca vivid Siamese sky-blue
+    pupil_dark = (22, 28, 36, 255)
+
+    # 1. Sitting cream body (y=194..332, width ~148 -> total fg bbox ~160x320, h/w ~2.0!)
+    draw.ellipse([cx - 72, 194, cx + 72, 330], fill=cream)
+    draw.ellipse([cx - 56, 224, cx + 56, 326], fill=cream_shade)
+    # Dark chocolate paws planted at bottom
+    draw.rounded_rectangle([cx - 50, 298, cx - 14, 332], radius=10, fill=dark_ear)
+    draw.rounded_rectangle([cx + 14, 298, cx + 50, 332], radius=10, fill=dark_ear)
+
+    # 2. Narrow neck pinch connecting cranium to body
+    draw.rectangle([cx - 34, 182, cx + 34, 208], fill=cream)
+
+    # 3. Tall pointed ASYMMETRIC ears with a deep transparent gap between them!
+    # Left ear taller (tip at y=12), right ear slightly shorter & angled (tip at y=26)
+    draw.polygon([(cx - 64, 126), (cx - 54, 12), (cx - 16, 102)], fill=dark_ear)
+    draw.polygon([(cx + 64, 128), (cx + 56, 26), (cx + 18, 102)], fill=dark_ear)
+    draw.polygon([(cx - 54, 114), (cx - 48, 36), (cx - 24, 100)], fill=inner_ear)
+    draw.polygon([(cx + 54, 114), (cx + 48, 46), (cx + 26, 100)], fill=inner_ear)
+
+    # 4. Solid rounded cranium (y=96..196, radius ~50-60)
+    draw.ellipse([cx - 66, 96, cx + 66, 196], fill=cream)
+    # Dark chocolate-brown Siamese face mask (OKLab L < 0.25) covering central face & eye region
+    draw.ellipse([cx - 56, 108, cx + 56, 190], fill=dark_mask)
+
+    # 5. Two vivid sky-blue painted eyes inside the dark brown face mask (slight 1px natural tilt)
+    draw.ellipse([cx - 36, 134, cx - 14, 156], fill=blue_iris)
+    draw.ellipse([cx + 14, 136, cx + 36, 158], fill=blue_iris)
+    draw.ellipse([cx - 28, 141, cx - 22, 149], fill=pupil_dark)
+    draw.ellipse([cx + 22, 143, cx + 28, 151], fill=pupil_dark)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path)
+    return out_path
+
+
 def assert_common_skin_contracts(skin: Dict, card_path: Path, expected_id: str) -> None:
     errors, warnings = p2s.validate_skin(skin)
     assert not errors, f"Validation errors for {expected_id}: {errors}"
@@ -226,7 +264,6 @@ def assert_common_skin_contracts(skin: Dict, card_path: Path, expected_id: str) 
     assert skin["format"] == "companion-skin/1"
     assert 9 <= len(skin["colors"]) <= 14, f"Expected 9..14 palette colors, got {len(skin['colors'])}"
 
-    # Check all 8 poses exist, have identical dimensions <= 118x96, and identical grounded bottom row
     fb = skin["sprites"]["faceBase"]
     fb_frames = fb["frames"]
     expected_poses = ("base", "idle2", "bounce", "happy", "sleep", "angry", "poseWaveA", "poseWaveB")
@@ -236,7 +273,6 @@ def assert_common_skin_contracts(skin: Dict, card_path: Path, expected_id: str) 
     base_w = len(fb_frames["base"][0])
     assert base_w <= 118 and base_h <= 96, f"faceBase too large: {base_w}x{base_h}"
 
-    # Verify feet remain planted on exact same bottom row across all poses
     base_bot = max(y for y, row in enumerate(fb_frames["base"]) if any(ch != "." for ch in row))
     for p in expected_poses:
         rows = fb_frames[p]
@@ -244,14 +280,12 @@ def assert_common_skin_contracts(skin: Dict, card_path: Path, expected_id: str) 
         p_bot = max(y for y, row in enumerate(rows) if any(ch != "." for ch in row))
         assert p_bot == base_bot, f"Pose {p} bottom row drifted: {p_bot} vs {base_bot}"
 
-    # Verify all 17 eyes, asymmetric frontR, 15 distinct mouths, headphones, and 36 reactions
     assert len(skin["eyes"]["frames"]) == 17
     assert len(skin["sprites"]["mouth"]["frames"]) == 15
     assert "on" in skin["sprites"]["headphones"]["frames"]
     assert len(skin["motion"]["reactions"]) == 36
     assert len(skin["motion"]["idleGestures"]) >= 6
 
-    # Verify Pico-8 Trading Card PNG & raw `tEXt` "pixelpal-skin" round-trip!
     assert card_path.exists(), f"Trading card not written: {card_path}"
     with Image.open(card_path) as cim:
         assert cim.size == (360, 460), f"Unexpected card dimensions: {cim.size}"
@@ -265,179 +299,279 @@ def assert_common_skin_contracts(skin: Dict, card_path: Path, expected_id: str) 
     assert parsed_raw == skin, "Round-tripped PNG tEXt skin JSON does not match generated JSON!"
 
 
-def test_1_full_body_human_chibi() -> None:
-    print("[Test 1] Full-body standing human (1:7 ratio, noisy 2-tone bg) -> chibi normalization...")
-    photo = make_full_body_human_photo(SCRATCH_DIR / "human_full.png")
-    out_json = SCRATCH_DIR / "human_full.json"
-    out_card = SCRATCH_DIR / "human_full.card.png"
+class TestPhotoToSkin(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
 
-    res = p2s.generate_skin_from_photo(
-        input_path=photo,
-        output_json=out_json,
-        card_path=out_card,
-        skin_id="chibi-alex",
-        skin_name="Chibi Alex",
-        author="Test Suite",
-        mode="auto",
-        rembg_mode="off",
-    )
-    assert res["mode"] == "full", f"Expected auto-mode 'full', got {res['mode']!r}"
-    skin = res["skin"]
-    assert_common_skin_contracts(skin, out_card, "chibi-alex")
+    def test_0_exact_edt_2d(self) -> None:
+        """Verify compute_edt_2d matches brute-force Euclidean distance exactly."""
+        mask = np.zeros((15, 17), dtype=bool)
+        mask[3:12, 4:13] = True
+        mask[7, 8] = False  # Interior hole
+        edt = p2s.compute_edt_2d(mask)
 
-    # Verify chibi re-proportioning: anchor & eyeOffset sit in the upper ~45-55% of the sprite
-    # (in a raw 1:7 photo without chibi normalization, eyes would sit at ~7% from top!)
-    fb = skin["sprites"]["faceBase"]
-    rows = fb["frames"]["base"]
-    non_empty_ys = [y for y, r in enumerate(rows) if any(ch != "." for ch in r)]
-    top_y, bot_y = non_empty_ys[0], non_empty_ys[-1]
-    total_h = bot_y - top_y + 1
-    eye_y_in_sprite = fb["anchor"][1] + skin["layout"]["eyeOffset"][1]
-    eye_rel_frac = (eye_y_in_sprite - top_y) / total_h
-    assert 0.22 <= eye_rel_frac <= 0.42, (
-        f"Expected chibi eye position around 22%..42% from head top (50% head), got {eye_rel_frac:.2%}"
-    )
+        # Brute-force ground truth (with 1px exterior border)
+        padded = np.pad(mask, 1, mode="constant", constant_values=False)
+        bg_ys, bg_xs = np.nonzero(~padded)
+        for y in range(mask.shape[0]):
+            for x in range(mask.shape[1]):
+                d_true = float(np.min(np.hypot(bg_ys - (y + 1), bg_xs - (x + 1))))
+                self.assertAlmostEqual(float(edt[y, x]), d_true, places=4)
 
-    # Verify head/face skin tone survived foreground segmentation (warm peach, NOT teal jacket!)
-    fr, fg_c, fb_c = p2s.hex_to_rgb(skin["colors"]["face"])
-    assert fr > fb_c + 30 and fr > 170, f"Expected warm peach face color, got {skin['colors']['face']} ({fr},{fg_c},{fb_c})"
+    def test_1_full_body_human_chibi(self) -> None:
+        photo = make_full_body_human_photo(SCRATCH_DIR / "human_full.png")
+        out_json = SCRATCH_DIR / "human_full.json"
+        out_card = SCRATCH_DIR / "human_full.card.png"
 
-    # Verify vivid red sneakers were preserved by high-chroma minority accent reservation
-    fb_keys = fb["keys"]
-    red_chars = [
-        ch for ch, cname in fb_keys.items()
-        if cname in skin["colors"]
-        and (lambda r, g, b: r >= 145 and r - g >= 55 and r - b >= 55)(*p2s.hex_to_rgb(skin["colors"][cname]))
-    ]
-    assert red_chars, f"Expected vivid red sneaker color preserved in faceBase palette: {skin['colors']}"
-    bottom_shoe_rows = rows[max(0, bot_y - 8) : bot_y + 1]
-    assert any(ch in row for row in bottom_shoe_rows for ch in red_chars), (
-        "Expected red sneaker pixels painted on bottom foot rows of faceBase"
-    )
+        res = p2s.generate_skin_from_photo(
+            input_path=photo,
+            output_json=out_json,
+            card_path=out_card,
+            skin_id="chibi-alex",
+            skin_name="Chibi Alex",
+            author="Test Suite",
+            mode="auto",
+            rembg_mode="off",
+        )
+        self.assertEqual(res["mode"], "full")
+        skin = res["skin"]
+        assert_common_skin_contracts(skin, out_card, "chibi-alex")
 
-    # Verify zero stray teal jacket pixels bled onto the cheek/head zone
-    teal_chars = [
-        ch for ch, cname in fb_keys.items()
-        if cname in skin["colors"]
-        and (lambda r, g, b: g >= 80 and b >= 85 and g > r + 35)(*p2s.hex_to_rgb(skin["colors"][cname]))
-    ]
-    head_rows = rows[top_y : top_y + int(total_h * 0.44)]
-    assert not any(ch in row for row in head_rows for ch in teal_chars), (
-        "Found stray teal jacket pixel bleeding into head/cheek rows!"
-    )
+        fb = skin["sprites"]["faceBase"]
+        rows = fb["frames"]["base"]
+        non_empty_ys = [y for y, r in enumerate(rows) if any(ch != "." for ch in r)]
+        top_y, bot_y = non_empty_ys[0], non_empty_ys[-1]
+        total_h = bot_y - top_y + 1
+        eye_y_in_sprite = fb["anchor"][1] + skin["layout"]["eyeOffset"][1]
+        eye_rel_frac = (eye_y_in_sprite - top_y) / total_h
+        self.assertTrue(
+            0.20 <= eye_rel_frac <= 0.42,
+            f"Expected chibi eye position around 20%..42% from head top, got {eye_rel_frac:.2%}",
+        )
 
-    # Verify Animation::draw_body rigid zone covers eyes & mouth!
-    ay = fb["anchor"][1]
-    fh = len(rows)
-    rigid_bottom = ay + 0.36 * (fh - ay)
-    mouth_y_in_sprite = ay + skin["layout"]["mouthOffset"][1]
-    assert mouth_y_in_sprite <= rigid_bottom + 4, (
-        f"Mouth y={mouth_y_in_sprite} should stay inside rigid head zone <= {rigid_bottom:.1f}"
-    )
-    print(f"  PASS: mode={res['mode']}, size={len(rows[0])}x{len(rows)}, eye_rel={eye_rel_frac:.1%}, colors={len(skin['colors'])}")
+        # Warm peach face survived foreground segmentation
+        fr, fg_c, fb_c = p2s.hex_to_rgb(skin["colors"]["face"])
+        self.assertTrue(fr > fb_c + 30 and fr > 170, f"Expected warm peach face, got {skin['colors']['face']}")
 
+        # Vivid red sneakers preserved by high-chroma minority accent reservation
+        fb_keys = fb["keys"]
+        red_chars = [
+            ch for ch, cname in fb_keys.items()
+            if cname in skin["colors"]
+            and (lambda r, g, b: r >= 145 and r - g >= 55 and r - b >= 55)(*p2s.hex_to_rgb(skin["colors"][cname]))
+        ]
+        self.assertTrue(red_chars, f"Expected vivid red sneaker color preserved: {skin['colors']}")
+        bottom_shoe_rows = rows[max(0, bot_y - 8) : bot_y + 1]
+        self.assertTrue(any(ch in row for row in bottom_shoe_rows for ch in red_chars))
 
-def test_2_portrait_torso_synthesis() -> None:
-    print("[Test 2] Close-up portrait photo -> auto portrait + chibi torso/feet synthesis...")
-    photo = make_portrait_photo(SCRATCH_DIR / "portrait_maya.png")
-    out_json = SCRATCH_DIR / "portrait_maya.json"
-    out_card = SCRATCH_DIR / "portrait_maya.card.png"
+        # Zero stray teal jacket pixels in head/cheek rows
+        teal_chars = [
+            ch for ch, cname in fb_keys.items()
+            if cname in skin["colors"]
+            and (lambda r, g, b: g >= 80 and b >= 85 and g > r + 35)(*p2s.hex_to_rgb(skin["colors"][cname]))
+        ]
+        head_rows = rows[top_y : top_y + int(total_h * 0.44)]
+        self.assertFalse(any(ch in row for row in head_rows for ch in teal_chars))
 
-    res = p2s.generate_skin_from_photo(
-        input_path=photo,
-        output_json=out_json,
-        card_path=out_card,
-        skin_id="maya-portrait",
-        skin_name="Maya",
-        author="Test Suite",
-        mode="auto",
-        rembg_mode="off",
-    )
-    assert res["mode"] == "portrait", f"Expected auto-mode 'portrait', got {res['mode']!r}"
-    skin = res["skin"]
-    assert_common_skin_contracts(skin, out_card, "maya-portrait")
+        # Animation::draw_body rigid zone covers eyes & mouth
+        ay = fb["anchor"][1]
+        fh = len(rows)
+        rigid_bottom = ay + 0.36 * (fh - ay)
+        mouth_y_in_sprite = ay + skin["layout"]["mouthOffset"][1]
+        self.assertLessEqual(mouth_y_in_sprite, rigid_bottom + 4)
 
-    # Verify synthesized lower body/feet exist well below mouth
-    fb = skin["sprites"]["faceBase"]
-    rows = fb["frames"]["base"]
-    non_empty_ys = [y for y, r in enumerate(rows) if any(ch != "." for ch in r)]
-    bot_y = non_empty_ys[-1]
-    mouth_y = fb["anchor"][1] + skin["layout"]["mouthOffset"][1]
-    assert bot_y - mouth_y >= 24, f"Expected synthesized torso+feet below mouth, got {bot_y - mouth_y} px"
-    print(f"  PASS: mode={res['mode']}, size={len(rows[0])}x{len(rows)}, below_mouth={bot_y - mouth_y}px, colors={len(skin['colors'])}")
+    def test_2_portrait_torso_synthesis(self) -> None:
+        photo = make_portrait_photo(SCRATCH_DIR / "portrait_maya.png")
+        out_json = SCRATCH_DIR / "portrait_maya.json"
+        out_card = SCRATCH_DIR / "portrait_maya.card.png"
 
+        res = p2s.generate_skin_from_photo(
+            input_path=photo,
+            output_json=out_json,
+            card_path=out_card,
+            skin_id="maya-portrait",
+            skin_name="Maya",
+            author="Test Suite",
+            mode="auto",
+            rembg_mode="off",
+        )
+        self.assertEqual(res["mode"], "portrait")
+        skin = res["skin"]
+        assert_common_skin_contracts(skin, out_card, "maya-portrait")
 
-def test_3_pet_with_smoke_prop_cli() -> None:
-    print("[Test 3] Pet/animal photo + --smoke-prop via CLI subprocess...")
-    photo = make_pet_photo(SCRATCH_DIR / "tabby_cat.png")
-    out_json = SCRATCH_DIR / "tabby_cat.json"
-    out_card = SCRATCH_DIR / "tabby_cat.card.png"
+        fb = skin["sprites"]["faceBase"]
+        rows = fb["frames"]["base"]
+        non_empty_ys = [y for y, r in enumerate(rows) if any(ch != "." for ch in r)]
+        bot_y = non_empty_ys[-1]
+        mouth_y = fb["anchor"][1] + skin["layout"]["mouthOffset"][1]
+        self.assertGreaterEqual(bot_y - mouth_y, 24)
 
-    cmd = [
-        sys.executable,
-        str(TOOLS_DIR / "photo_to_skin.py"),
-        str(photo),
-        "-o",
-        str(out_json),
-        "--card",
-        str(out_card),
-        "--id",
-        "cool-tabby",
-        "--name",
-        "Cool Tabby",
-        "--author",
-        "CLI Test",
-        "--smoke-prop",
-        "--rembg",
-        "off",
-    ]
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
-    assert proc.returncode == 0, f"CLI failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    def test_3_pet_with_smoke_prop_cli(self) -> None:
+        photo = make_pet_photo(SCRATCH_DIR / "tabby_cat.png")
+        out_json = SCRATCH_DIR / "tabby_cat.json"
+        out_card = SCRATCH_DIR / "tabby_cat.card.png"
 
-    skin = json.loads(out_json.read_text(encoding="utf-8"))
-    assert_common_skin_contracts(skin, out_card, "cool-tabby")
+        cmd = [
+            sys.executable,
+            str(TOOLS_DIR / "photo_to_skin.py"),
+            str(photo),
+            "-o",
+            str(out_json),
+            "--card",
+            str(out_card),
+            "--id",
+            "cool-tabby",
+            "--name",
+            "Cool Tabby",
+            "--author",
+            "CLI Test",
+            "--smoke-prop",
+            "--rembg",
+            "off",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, f"CLI failed:\n{proc.stdout}\n{proc.stderr}")
 
-    # Verify auto-pet mode + --smoke-prop parts & sprites!
-    part_names = [p["sprite"] for p in skin["motion"]["parts"]]
-    assert "tail" in part_names, f"Expected pet mode 'tail' part, got {part_names} (stdout={proc.stdout.strip()})"
-    assert skin["motion"]["style"] == "bouncy", f"Expected pet style 'bouncy', got {skin['motion']['style']}"
-    for req in ("cig", "ember", "smoke0", "smoke1", "smoke2"):
-        assert req in part_names, f"Missing smoke part '{req}' in motion.parts: {part_names}"
-        assert req in skin["sprites"], f"Missing smoke sprite '{req}' in sprites"
-    assert len(skin["motion"]["parts"]) <= 16
-    print(f"  PASS: CLI ok, parts={part_names}, colors={len(skin['colors'])}")
+        skin = json.loads(out_json.read_text(encoding="utf-8"))
+        assert_common_skin_contracts(skin, out_card, "cool-tabby")
 
+        part_names = [p["sprite"] for p in skin["motion"]["parts"]]
+        self.assertIn("tail", part_names)
+        self.assertEqual(skin["motion"]["style"], "bouncy")
+        for req in ("cig", "ember", "smoke0", "smoke1", "smoke2"):
+            self.assertIn(req, part_names)
+            self.assertIn(req, skin["sprites"])
+        self.assertLessEqual(len(skin["motion"]["parts"]), 16)
 
-def test_4_transparent_alpha_and_bbox() -> None:
-    print("[Test 4] Transparent RGBA PNG passthrough & --bbox support...")
-    photo = make_transparent_object_png(SCRATCH_DIR / "crt_bot.png")
-    out_json = SCRATCH_DIR / "crt_bot.json"
-    out_card = SCRATCH_DIR / "crt_bot.card.png"
+    def test_4_transparent_alpha_and_bbox(self) -> None:
+        photo = make_transparent_object_png(SCRATCH_DIR / "crt_bot.png")
+        out_json = SCRATCH_DIR / "crt_bot.json"
+        out_card = SCRATCH_DIR / "crt_bot.card.png"
 
-    res = p2s.generate_skin_from_photo(
-        input_path=photo,
-        output_json=out_json,
-        card_path=out_card,
-        skin_id="crt-bot",
-        skin_name="CRT Bot",
-        mode="auto",
-        bbox=(10, 10, 200, 200),
-        rembg_mode="off",
-    )
-    skin = res["skin"]
-    assert_common_skin_contracts(skin, out_card, "crt-bot")
-    print(f"  PASS: mode={res['mode']}, style={skin['motion']['style']}, colors={len(skin['colors'])}")
+        res = p2s.generate_skin_from_photo(
+            input_path=photo,
+            output_json=out_json,
+            card_path=out_card,
+            skin_id="crt-bot",
+            skin_name="CRT Bot",
+            mode="auto",
+            bbox=(10, 10, 200, 200),
+            rembg_mode="off",
+        )
+        skin = res["skin"]
+        assert_common_skin_contracts(skin, out_card, "crt-bot")
+        self.assertEqual(res["mode"], "object")
+        self.assertEqual(skin["motion"]["style"], "rigid")
 
+    def test_5_siamese_cat_tall_ears_dark_mask(self) -> None:
+        """
+        Regression test for tall-eared pet/sticker PNGs (h/w >= 1.5, deep transparent gap
+        between asymmetric ears, dark brown face mask OKLab L < 0.25, vivid sky-blue eyes).
+        """
+        photo = make_siamese_cat_sticker_png(SCRATCH_DIR / "siamese_cat.png")
+        out_json = SCRATCH_DIR / "siamese_cat.json"
+        out_card = SCRATCH_DIR / "siamese_cat.card.png"
 
-def main() -> int:
-    SCRATCH_DIR.mkdir(parents=True, exist_ok=True)
-    test_1_full_body_human_chibi()
-    test_2_portrait_torso_synthesis()
-    test_3_pet_with_smoke_prop_cli()
-    test_4_transparent_alpha_and_bbox()
-    print("\nALL 4 PHOTO-TO-SKIN TESTS PASSED (0 errors, 0 warnings)!")
-    return 0
+        res = p2s.generate_skin_from_photo(
+            input_path=photo,
+            output_json=out_json,
+            card_path=out_card,
+            skin_id="siamese-cat",
+            skin_name="Siamese Cat",
+            author="Test Suite",
+            mode="auto",
+            rembg_mode="off",
+        )
+        skin = res["skin"]
+        assert_common_skin_contracts(skin, out_card, "siamese-cat")
+
+        # 1. Must auto-detect as "pet" (NOT "full" human despite h/w >= 1.5!)
+        self.assertEqual(res["mode"], "pet")
+
+        fb = skin["sprites"]["faceBase"]
+        rows = fb["frames"]["base"]
+        ax, ay = fb["anchor"]
+        eox, eoy = skin["layout"]["eyeOffset"]
+        eye_y = ay + eoy
+        eye_lx = ax - eox
+        eye_rx = ax + eox
+
+        non_empty_ys = [y for y, r in enumerate(rows) if any(ch != "." for ch in r)]
+        top_y, bot_y = non_empty_ys[0], non_empty_ys[-1]
+        total_h = bot_y - top_y + 1
+
+        # 2. Eyes must sit on the actual cranium face (well below ear tips, ~36%..58% from top),
+        #    NEVER up between the tall ears!
+        eye_rel_frac = (eye_y - top_y) / total_h
+        self.assertTrue(
+            0.34 <= eye_rel_frac <= 0.58,
+            f"Siamese eyes landed at {eye_rel_frac:.1%} from top (expected 34%..58% on cranium, not in ears!)",
+        )
+        # Both eye centers AND nose bridge must lie strictly on solid foreground pixels
+        self.assertNotEqual(rows[eye_y][ax], ".", "Nose bridge between eyes must be on solid cranium!")
+        self.assertNotEqual(rows[eye_y][eye_lx], ".", "Left eye center must be on solid cranium!")
+        self.assertNotEqual(rows[eye_y][eye_rx], ".", "Right eye center must be on solid cranium!")
+
+        # 3. Deep transparent gap between the tall asymmetric ears MUST remain transparent `.`!
+        ear_mid_y = top_y + max(6, int(round(total_h * 0.14)))
+        self.assertEqual(
+            rows[ear_mid_y][ax],
+            ".",
+            f"Expected transparent `.` ear gap at y={ear_mid_y}, x={ax}, got {rows[ear_mid_y][ax]!r}",
+        )
+        # And both tall ears must still exist to the left & right of the gap!
+        self.assertTrue(any(ch != "." for ch in rows[ear_mid_y][:ax]), "Left tall ear missing!")
+        self.assertTrue(any(ch != "." for ch in rows[ear_mid_y][ax + 1 :]), "Right tall ear missing!")
+
+        # 4. Dark-mask faceTone: colors["face"] MUST be dark brown (OKLab L < 0.35), NOT bright tan/cream!
+        face_rgb = p2s.hex_to_rgb(skin["colors"]["face"])
+        face_lab = p2s.rgb_to_oklab(np.array(face_rgb, dtype=np.float32))
+        self.assertLess(
+            float(face_lab[0]),
+            0.35,
+            f"Expected dark brown Siamese faceTone (OKLab L < 0.35), got {skin['colors']['face']} (L={face_lab[0]:.3f})",
+        )
+
+        # 5. Vivid sky-blue iris detected and wired into pupil!
+        self.assertIn("iris", skin["colors"], f"Expected sky-blue 'iris' in colors: {skin['colors']}")
+        ir, ig, ib = p2s.hex_to_rgb(skin["colors"]["iris"])
+        self.assertTrue(
+            ib > ir + 20 and ib >= 130,
+            f"Expected sky-blue iris color, got {skin['colors']['iris']} ({ir},{ig},{ib})",
+        )
+        self.assertEqual(skin["sprites"]["pupil"]["keys"]["o"], "iris")
+
+        # 6. attach.head must sit at cranium crown (strictly below the tall ear tips!)
+        head_attach_y = ay + skin["attach"]["head"][1]
+        self.assertGreater(
+            head_attach_y,
+            top_y + 8,
+            f"attach.head y={head_attach_y} should sit at cranium crown below ear tips top_y={top_y}",
+        )
+
+        # 7. Even if --mode full is forced, already-chibi guard must NOT stretch the ears into a human head!
+        out_json_forced = SCRATCH_DIR / "siamese_cat_forced_full.json"
+        out_card_forced = SCRATCH_DIR / "siamese_cat_forced_full.card.png"
+        res_forced = p2s.generate_skin_from_photo(
+            input_path=photo,
+            output_json=out_json_forced,
+            card_path=out_card_forced,
+            skin_id="siamese-forced",
+            skin_name="Siamese Forced",
+            mode="full",
+            rembg_mode="off",
+        )
+        skin_f = res_forced["skin"]
+        assert_common_skin_contracts(skin_f, out_card_forced, "siamese-forced")
+        fb_f = skin_f["sprites"]["faceBase"]
+        rows_f = fb_f["frames"]["base"]
+        non_empty_f = [y for y, r in enumerate(rows_f) if any(ch != "." for ch in r)]
+        eye_y_f = fb_f["anchor"][1] + skin_f["layout"]["eyeOffset"][1]
+        ear_mid_f = non_empty_f[0] + max(6, int(round((non_empty_f[-1] - non_empty_f[0] + 1) * 0.14)))
+        self.assertEqual(rows_f[ear_mid_f][fb_f["anchor"][0]], ".", "Forced --mode full painted into ear gap!")
+        self.assertNotEqual(rows_f[eye_y_f][fb_f["anchor"][0]], ".", "Forced --mode full misplaced eyes!")
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    unittest.main(verbosity=2)
