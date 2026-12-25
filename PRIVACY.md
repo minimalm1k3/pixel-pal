@@ -15,7 +15,9 @@ Like any web server, GitHub sees your IP address and the request's user agent (`
 
 ## Local network
 
-The External Display feature is on by default and can be turned off in the settings. While it is on, the app announces itself on your local network so that the Android app can find it. The announcement includes your computer's name, the connection port the current character's name and whether a device is connected.
+The External Display feature is on by default and can be turned off in the settings. While it is on, the app announces itself on your local network so that the Android app can find it. The announcement includes your computer's name, the connection port, the current character's name and whether a device is connected.
+
+An optional iOS Safari web app (PWA) server is off by default and can be enabled in the settings. When enabled, the app serves its self-contained web interface directly over your local network using HTTP and WebSocket on the same external display port so you can pair via QR code or PIN from Safari with zero internet or external CDN requests. When both External Display and the iOS web app are turned off, no local network sockets or listener threads are kept open.
 
 After you pair a device with a QR code or PIN, the app sends it the character's picture, speech bubbles (which can include notification and reminder text and elapsed break time), Pixel Hub data (including recent notifications and clipboard history) and sound effects with their volume levels. This traffic goes directly between your devices and is not encrypted, so use it on a network you trust.
 
@@ -29,10 +31,11 @@ Motion preferences and character animation profiles are stored locally. Reaction
 
 On Windows, settings (including separate volumes for impacts, notifications and clicks), custom characters, achievements, activity statistics, reminders and the optional memory are stored in `%APPDATA%\com.vaban.pixel-pal`. Memory is off until you enable it. Uninstalling the app does not delete this folder; you can delete it yourself.
 
-- **Typing:** the app notices that a key was pressed, not which one, and never records text.
-- **Notifications, media and active windows:** read on your computer so the character can react to them.
+- **Typing:** the app notices that a key was pressed, not which one, and never records text. If you bind `PrtSc` as your screenshot shortcut on Windows while Windows still holds the system `PrintScreen` hotkey, a minimal local fallback hook checks **only** the `PrintScreen` virtual-key code (`0x2C`) and ignores all other keys without ever recording keystrokes.
+- **Notifications, media and active windows:** read on your computer so the character can react to them. If you choose a custom notification audio file, only its local file path is stored and the audio is decoded locally in memory. When notification-sound suppression is enabled on Windows, the app keeps a local backup of the original Windows notification sound settings in `suppressed_notif_sounds.json` strictly so it can restore your system chimes when disabled or closed.
 - **Clipboard:** used for the clipboard history and helper. History and the nine manual text slots are kept in memory until the app closes. Only the shortcut assignments are saved. Slot contents are not included in the External Display protocol. Text copied to the system clipboard can still appear in clipboard history.
-- **Screenshots:** go to your clipboard or to a file you choose.
+- **Screenshots:** go to your clipboard or to a file you choose. If you bind `PrtSc` while Windows still reserves the system `PrintScreen` shortcut, the minimal local fallback hook checks only virtual-key `0x2C` (`PrintScreen`) and passes every other key through untouched.
+- **Smoke Timer:** if enabled, your local schedule, quota settings and daily counters are stored locally in `smoke_timer.json`.
 - **Achievements & wardrobe:** progress counters (active days, time in apps/music/AI editors, breaks, cleanups, background tasks, best typing speed, throws, screenshots, first/last active dates, unlocked tiers, secrets and equipped wardrobe items) stay strictly local in `achievements.json`. Visual effects such as the moon phase are calculated locally with no internet requests.
 - **Crash log:** if the app ever crashes unexpectedly, technical error details (app version, OS, panic message, source location and backtrace) are written locally to `crash.log` in the data folder. It is never uploaded anywhere unless you choose to share it when reporting a bug.
 
@@ -59,6 +62,8 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 
 Внешний экран включён по умолчанию, его можно отключить в настройках. Пока он включён, приложение объявляет о себе в локальной сети, чтобы его нашло приложение для Android. В объявлении есть имя компьютера, порт подключения, имя текущего персонажа и признак того, что устройство уже подключено.
 
+Отдельный сервер веб-приложения для iOS Safari (PWA) по умолчанию выключен и включается в настройках. Когда он включён, приложение отдаёт полностью автономный веб-интерфейс напрямую по вашей локальной сети через HTTP и WebSocket на том же порту внешнего экрана для подключения по QR-коду или PIN, без каких-либо запросов в интернет или к внешним CDN. Когда и Внешний экран, и веб-приложение для iOS выключены, сетевые сокеты и фоновые потоки сервера не удерживаются открытыми.
+
 После подключения устройства по QR-коду или PIN на него передаются изображение персонажа, облачка (в них могут быть текст уведомлений и напоминаний и длительность текущего отдыха), данные Pixel Hub (включая последние уведомления и историю буфера обмена) и звуковые эффекты с указанием громкости. Данные идут напрямую между вашими устройствами и не шифруются, поэтому пользуйтесь этой функцией в сети, которой доверяете.
 
 ## Данные на вашем компьютере
@@ -71,10 +76,11 @@ Open an issue at <https://github.com/vaban-ru/pixel-pal/issues>.
 
 В Windows настройки (включая громкость ударов, уведомлений и кликов), свои персонажи, достижения, статистика активности, напоминания и память хранятся в `%APPDATA%\com.vaban.pixel-pal`. Память выключена, пока вы её не включите. При удалении приложения эта папка остаётся, её можно удалить вручную.
 
-- **Печать:** приложение замечает сам факт нажатия, но не знает, какая клавиша нажата, и не записывает текст.
-- **Уведомления, медиа и активные окна:** читаются на вашем компьютере, чтобы персонаж на них реагировал.
+- **Печать:** приложение замечает сам факт нажатия, но не знает, какая клавиша нажата, и не записывает текст. Если в Windows назначить на скриншот клавишу `PrtSc`, пока системное сочетание `PrintScreen` занято Windows, минимальный локальный резервный хук проверяет **только** виртуальный код клавиши `PrintScreen` (`0x2C`) и игнорирует все остальные клавиши, никогда не записывая нажатия.
+- **Уведомления, медиа и активные окна:** читаются на вашем компьютере, чтобы персонаж на них реагировал. При выборе собственного файла звука уведомления сохраняется только локальный путь к нему, а декодирование выполняется локально в памяти. При включённом подавлении системного звука уведомлений в Windows приложение сохраняет локальную резервную копию исходных звуковых настроек уведомлений Windows в `suppressed_notif_sounds.json` исключительно для восстановления системных звуков при отключении опции или закрытии приложения.
 - **Буфер обмена:** используется для истории и подсказок. История и девять текстовых слотов хранятся в оперативной памяти до закрытия приложения. Сохраняются только назначения горячих клавиш. Содержимое слотов не включается в протокол внешнего экрана. Текст, скопированный в системный буфер, может попасть в историю буфера.
-- **Скриншоты:** попадают в буфер обмена или в выбранный вами файл.
+- **Скриншоты:** попадают в буфер обмена или в выбранный вами файл. Если на скриншот назначена клавиша `PrtSc`, пока её удерживает Windows, локальный резервный хук проверяет только код `0x2C` (`PrintScreen`) и пропускает все остальные клавиши без изменений.
+- **Таймер перекуров (Smoke Timer):** при включении расписание, лимиты и дневные счётчики хранятся только локально в `smoke_timer.json`.
 - **Достижения и гардероб:** счётчики прогресса (дни вместе, время в программах/музыке/ИИ-редакторах, перерывы, уборки, фоновые задачи, лучшая скорость печати, броски, скриншоты, даты первой и последней активности, открытые уровни, секретные ачивки и надетые вещи) хранятся только локально в `achievements.json`. Визуальные эффекты, включая фазу луны, вычисляются локально без обращения в интернет.
 - **Журнал сбоев:** при неожиданном падении технические сведения об ошибке (версия, ОС, текст ошибки, место в коде и стек вызовов) записываются локально в `crash.log` в папке данных. Файл никуда не отправляется — вы можете приложить его к баг-репорту по своему желанию.
 
