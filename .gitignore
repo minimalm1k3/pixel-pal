@@ -8,3 +8,6 @@ android/build/
 android/app/build/
 android/.idea/
 *.apk
+
+__pycache__/
+*.pyc
