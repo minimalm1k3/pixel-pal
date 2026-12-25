@@ -4154,9 +4154,24 @@ impl CompanionState {
                     self.needs_redraw = true;
                 }
             }
-        } else if self.gravity_dropping && self.settings.dock_to_taskbar && self.stuck_wall.is_none() {
-            self.gravity_dropping = false;
-            self.launch_throw_or_drop(wa, 0.0, 0.0);
+        } else if self.settings.dock_to_taskbar
+            && !self.dragging
+            && !self.swipe_out_active
+            && self.stuck_wall.is_none()
+            && wa.work.w > 0
+            && wa.work.h > 0
+        {
+            let docked_y = self.taskbar_dock_y(wa);
+            if self.gravity_dropping || self.win_y < docked_y - 2 {
+                self.gravity_dropping = false;
+                self.launch_throw_or_drop(wa, 0.0, 0.0);
+                pos_changed = true;
+                self.needs_redraw = true;
+            } else if self.win_y > docked_y + 2 {
+                self.snap_to_taskbar(wa);
+                pos_changed = true;
+                self.needs_redraw = true;
+            }
         }
 
         // Update edge-aware side preference
@@ -11323,4 +11338,72 @@ fn pure_cpu_particles_skip_d2d_and_overlay_dib_cache_hits_cleanly() {
     comp.render_main(&ctx, &mut surf);
     assert!(comp.overlay_dib_cache.is_none(), "cache must drop when overlay closes");
     assert_eq!(ctx.draw_count(), 2, "closing overlay returns to pure-CPU fast path");
+}
+
+#[test]
+fn docked_pet_never_hangs_in_mid_air_and_falls_to_taskbar() {
+    let monitor = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 };
+    let work = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+    let wa = MonitorWorkArea { monitor, work };
+
+    // (a) Stranded in mid-air with dock_to_taskbar=true (e.g. from saved posY or interrupted capture)
+    //     must immediately enter gravity physics on tick() and bounce/settle onto taskbar_dock_y.
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    settings.dock_to_taskbar = true;
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+    let docked_y = comp.taskbar_dock_y(wa);
+    comp.win_x = 1225;
+    comp.win_y = docked_y - 240;
+    comp.dragging = false;
+    comp.flying = false;
+    comp.gravity_dropping = false;
+
+    comp.last_tick_at = Instant::now() - Duration::from_millis(16);
+    comp.tick(wa, (100, 100), 0);
+    assert!(comp.flying, "mid-air docked pet must immediately launch gravity drop on tick()");
+
+    for _ in 0..300 {
+        comp.last_tick_at = Instant::now() - Duration::from_millis(16);
+        comp.tick(wa, (100, 100), 0);
+        if !comp.flying {
+            break;
+        }
+    }
+    assert!(!comp.flying, "gravity drop must settle on taskbar");
+    assert_eq!(comp.win_y, docked_y, "pet must land cleanly at taskbar_dock_y");
+
+    // (b) Dragging pet into mid-air via pointer_motion + finish_drag must launch physics & land at docked_y.
+    comp.dragging = true;
+    comp.drag_moved = false;
+    comp.drag_start_cursor = (1225, docked_y);
+    comp.drag_start_win = (1225, docked_y);
+    comp.drag_samples.clear();
+    comp.drag_samples.push_back((Instant::now(), 1225, docked_y));
+    assert!(comp.pointer_motion((1225, docked_y - 220)));
+    assert!(comp.drag_moved);
+    assert!(comp.win_y < docked_y - 100);
+    comp.dragging = false;
+    comp.finish_drag(wa);
+    assert!(comp.flying, "finish_drag from mid-air must launch throw/drop physics");
+
+    for _ in 0..300 {
+        comp.last_tick_at = Instant::now() - Duration::from_millis(16);
+        comp.tick(wa, (100, 100), 0);
+        if !comp.flying {
+            break;
+        }
+    }
+    assert!(!comp.flying);
+    assert_eq!(comp.win_y, docked_y);
+
+    // (c) Wall-stuck pet (stuck_wall = Some(..)) must NOT be pulled off the wall by the gravity invariant.
+    comp.win_y = docked_y - 260;
+    comp.stuck_wall = Some(WallStickSide::Left);
+    comp.flying = false;
+    comp.last_tick_at = Instant::now() - Duration::from_millis(16);
+    comp.tick(wa, (100, 100), 0);
+    assert!(!comp.flying, "wall-stuck pet must stay stuck to wall");
+    assert_eq!(comp.win_y, docked_y - 260);
 }

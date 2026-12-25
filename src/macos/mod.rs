@@ -588,7 +588,9 @@ impl Desktop {
             }
             3 if c.dragging => {
                 c.dragging = false;
-                if c.drag_moved {
+                let had_moved = c.drag_moved;
+                c.drag_moved = false;
+                if had_moved {
                     c.clear_companion_click_suppress();
                     c.finish_drag(wa)
                 } else {

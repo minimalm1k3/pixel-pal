@@ -2111,7 +2111,15 @@ unsafe extern "system" fn main_wnd_proc(
                         let was_resizing = app.companion.hub_resizing.take().is_some();
                         if was_dragging {
                             app.companion.dragging = false;
+                            let had_moved = app.companion.drag_moved;
+                            app.companion.drag_moved = false;
                             app.companion.clear_companion_click_suppress();
+                            if had_moved {
+                                let wa = app.companion.pet_work_area();
+                                app.companion.finish_drag(wa);
+                                app.sync_shared_position();
+                                app.adjust_timer_rate();
+                            }
                         }
                         if was_resizing {
                             app.companion.note_companion_click_up(Instant::now());
