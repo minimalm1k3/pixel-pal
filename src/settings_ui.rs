@@ -3999,33 +3999,55 @@ impl SettingsWindow {
                         false,
                     ) {
                         if self.settings.disable_system_prtsc {
-                            let _ = crate::win_monitor::set_system_prtsc_disabled(true);
-                            self.settings.screenshot_hotkey = "PrintScreen".to_string();
-                            self.settings.screenshot_full_hotkey = "Ctrl+PrintScreen".to_string();
-                            let _ = crate::screenshot::bind_shortcut(
-                                self.bus.main_hwnd(),
-                                crate::screenshot::HOTKEY_ID_REGION,
-                                "PrintScreen",
-                            );
-                            let _ = crate::screenshot::bind_shortcut(
-                                self.bus.main_hwnd(),
-                                crate::screenshot::HOTKEY_ID_FULL,
-                                "Ctrl+PrintScreen",
-                            );
-                            self.commit_settings();
-                            self.set_toast(i18n::tr(
-                                lang,
-                                "Системный PrtSc отключён: назначены PrtSc и Ctrl + PrtSc",
-                                "System PrtSc disabled: bound PrtSc and Ctrl + PrtSc",
-                            ));
+                            match crate::win_monitor::set_system_prtsc_disabled(true) {
+                                Ok(()) => {
+                                    self.settings.screenshot_hotkey = "PrintScreen".to_string();
+                                    self.settings.screenshot_full_hotkey = "Ctrl+PrintScreen".to_string();
+                                    let _ = crate::screenshot::bind_shortcut(
+                                        self.bus.main_hwnd(),
+                                        crate::screenshot::HOTKEY_ID_REGION,
+                                        "PrintScreen",
+                                    );
+                                    let _ = crate::screenshot::bind_shortcut(
+                                        self.bus.main_hwnd(),
+                                        crate::screenshot::HOTKEY_ID_FULL,
+                                        "Ctrl+PrintScreen",
+                                    );
+                                    self.commit_settings();
+                                    self.set_toast(i18n::tr(
+                                        lang,
+                                        "Системный PrtSc отключён: назначены PrtSc и Ctrl + PrtSc",
+                                        "System PrtSc disabled: bound PrtSc and Ctrl + PrtSc",
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.settings.disable_system_prtsc =
+                                        crate::win_monitor::is_system_prtsc_disabled();
+                                    self.set_toast(match lang {
+                                        Lang::Ru => format!("Не удалось изменить реестр: {err}"),
+                                        Lang::En => format!("Failed to update Registry: {err}"),
+                                    });
+                                }
+                            }
                         } else {
-                            let _ = crate::win_monitor::set_system_prtsc_disabled(false);
-                            self.commit_settings();
-                            self.set_toast(i18n::tr(
-                                lang,
-                                "Системное срабатывание PrtSc восстановлено",
-                                "System PrtSc behavior restored",
-                            ));
+                            match crate::win_monitor::set_system_prtsc_disabled(false) {
+                                Ok(()) => {
+                                    self.commit_settings();
+                                    self.set_toast(i18n::tr(
+                                        lang,
+                                        "Системное срабатывание PrtSc восстановлено",
+                                        "System PrtSc behavior restored",
+                                    ));
+                                }
+                                Err(err) => {
+                                    self.settings.disable_system_prtsc =
+                                        crate::win_monitor::is_system_prtsc_disabled();
+                                    self.set_toast(match lang {
+                                        Lang::Ru => format!("Не удалось изменить реестр: {err}"),
+                                        Lang::En => format!("Failed to update Registry: {err}"),
+                                    });
+                                }
+                            }
                         }
                     }
                     let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
@@ -7568,6 +7590,7 @@ fn loword_i16(l: isize) -> f32 {
     ((l as u16) as i16) as f32
 }
 
+#[cfg(windows)]
 fn hiword_i16(l: isize) -> f32 {
     (((l >> 16) as u16) as i16) as f32
 }

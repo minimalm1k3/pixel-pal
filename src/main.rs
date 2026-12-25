@@ -931,7 +931,7 @@ impl AppRuntime {
         if !self.remote_active() {
             return;
         }
-        if self.companion.is_desktop_hidden() {
+        if force_state || self.companion.is_desktop_hidden() {
             let is_asleep = self.companion.render_skin_stage();
             self.remote.push_frame(
                 &self.companion.skin_stage.pixels,
@@ -1292,6 +1292,7 @@ impl AppRuntime {
                             if self.companion.settings.sys_monitor_enabled {
                                 self.sys_force_flag.store(true, Ordering::Relaxed);
                             }
+                            self.companion.needs_redraw = true;
                             self.push_remote_snapshot(true, true);
                             settings_ui::notify_remote_changed();
                         }

@@ -841,16 +841,16 @@ mod tests {
         let val = validate_skin_json(&extracted);
         assert!(val.valid, "{:?}", val.errors);
 
-        // Also test real card from photo_to_skin.py if present on this machine
-        let ext_card = std::path::Path::new(
-            r"C:\Users\Mikel\.gemini\antigravity\brain\90e1ee0f-615e-484e-a90d-fc3eef16a227\scratch\photo_to_skin_tests\human_full.card.png",
-        );
-        if ext_card.is_file() {
-            let bytes = std::fs::read(ext_card).unwrap();
-            let raw = extract_skin_json_from_png(&bytes)
-                .expect("human_full.card.png must contain pixelpal-skin chunk");
-            let v = validate_skin_json(&raw);
-            assert!(v.valid, "human_full.card.png skin must validate: {:?}", v.errors);
+        // Optional external card check when PIXEL_PAL_TEST_PHOTO_CARD is set
+        if let Ok(ext_path) = std::env::var("PIXEL_PAL_TEST_PHOTO_CARD") {
+            let ext_card = std::path::Path::new(&ext_path);
+            if ext_card.is_file() {
+                let bytes = std::fs::read(ext_card).unwrap();
+                let raw = extract_skin_json_from_png(&bytes)
+                    .expect("external card must contain pixelpal-skin chunk");
+                let v = validate_skin_json(&raw);
+                assert!(v.valid, "external card skin must validate: {:?}", v.errors);
+            }
         }
     }
 

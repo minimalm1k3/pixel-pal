@@ -1090,7 +1090,12 @@ fn query_hid_device_count() -> u32 {
 }
 
 #[cfg(windows)]
-fn query_audio_endpoint_count(enumerator: &mut Option<IMMDeviceEnumerator>) -> Option<u32> {
+type AudioEnumState = Option<IMMDeviceEnumerator>;
+#[cfg(target_os = "macos")]
+type AudioEnumState = ();
+
+#[cfg(windows)]
+fn query_audio_endpoint_count(enumerator: &mut AudioEnumState) -> Option<u32> {
     unsafe {
         if enumerator.is_none() {
             *enumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
@@ -1208,7 +1213,7 @@ pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
         let mut battery_mon = BatteryMonitor::new();
         let mut last_drives = query_removable_drives();
         let mut last_hid_count = query_hid_device_count();
-        let mut audio_enum: Option<IMMDeviceEnumerator> = None;
+        let mut audio_enum: AudioEnumState = Default::default();
         let mut last_audio_count = query_audio_endpoint_count(&mut audio_enum);
         let mut last_device_event_at = Instant::now()
             .checked_sub(Duration::from_secs(10))

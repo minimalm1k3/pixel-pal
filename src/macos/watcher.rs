@@ -84,7 +84,7 @@ fn query_removable_drives() -> HashSet<String> {
 fn query_hid_device_count() -> u32 {
     unsafe { pal_devices(false) }
 }
-fn query_audio_endpoint_count() -> Option<u32> {
+fn query_audio_endpoint_count(_state: &mut AudioEnumState) -> Option<u32> {
     Some(unsafe { pal_devices(true) })
 }
 #[allow(non_camel_case_types, non_snake_case)]
