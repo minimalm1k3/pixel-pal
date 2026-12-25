@@ -142,7 +142,7 @@ fn build_self_update_script(staged: &str, target: &str) -> String {
     format!(
         "@echo off\r\n\
          @chcp 65001 >nul\r\n\
-         setlocal\r\n\
+         setlocal DisableDelayedExpansion\r\n\
          set \"DONE=\"\r\n\
          for /L %%I in (1,1,20) do (\r\n\
            if not defined DONE (\r\n\
@@ -151,6 +151,11 @@ fn build_self_update_script(staged: &str, target: &str) -> String {
          )\r\n\
          if defined DONE (start \"\" \"{target_esc}\" & (del \"%~f0\" >nul 2>&1 & exit /b 0)) else (del \"{staged_esc}\" >nul 2>&1 & (del \"%~f0\" >nul 2>&1 & exit /b 1))\r\n"
     )
+}
+
+#[cfg(windows)]
+fn build_cmd_exec_raw_arg(script_path: &str) -> String {
+    format!("/D /S /C \"\"{script_path}\"\"")
 }
 
 #[cfg(windows)]
@@ -207,7 +212,7 @@ pub fn install_update(bus: &EventBus, download_url: String) -> Result<(), String
     fs::write(&script_path, script).map_err(|e| e.to_string())?;
 
     Command::new("cmd.exe")
-        .args(["/C", &script_path.to_string_lossy()])
+        .raw_arg(build_cmd_exec_raw_arg(&script_path.to_string_lossy()))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map_err(|e| format!("Failed to launch updater script: {e}"))?;
@@ -233,17 +238,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn self_update_script_escapes_percent_and_avoids_goto() {
-        let staged = r"C:\Users\100%Pro\AppData\Local\Pixel Pal\pixel-pal.exe.new";
-        let target = r"C:\Users\100%Pro\AppData\Local\Pixel Pal\pixel-pal.exe";
+    fn self_update_script_escapes_percent_disables_delayed_expansion_and_quotes_cmd() {
+        let staged = r"C:\Users\100%Pro! & (Test)\AppData\Local\Pixel Pal\pixel-pal.exe.new";
+        let target = r"C:\Users\100%Pro! & (Test)\AppData\Local\Pixel Pal\pixel-pal.exe";
         let script = build_self_update_script(staged, target);
 
         assert!(
-            script.contains(r"C:\Users\100%%Pro\AppData\Local\Pixel Pal\pixel-pal.exe.new"),
+            script.contains("setlocal DisableDelayedExpansion\r\n"),
+            "script must explicitly disable delayed expansion for paths containing '!'"
+        );
+        assert!(
+            script.contains(
+                r"C:\Users\100%%Pro! & (Test)\AppData\Local\Pixel Pal\pixel-pal.exe.new"
+            ),
             "staged path must escape % as %%"
         );
         assert!(
-            script.contains(r"C:\Users\100%%Pro\AppData\Local\Pixel Pal\pixel-pal.exe"),
+            script.contains(
+                r"C:\Users\100%%Pro! & (Test)\AppData\Local\Pixel Pal\pixel-pal.exe"
+            ),
             "target path must escape % as %%"
         );
         assert!(
@@ -257,5 +270,11 @@ mod tests {
         let last_line = script.lines().rfind(|l| !l.trim().is_empty()).unwrap();
         assert!(last_line.contains(r#"del "%~f0" >nul 2>&1 & exit /b 0"#));
         assert!(last_line.contains(r#"del "%~f0" >nul 2>&1 & exit /b 1"#));
+
+        let script_path = r"C:\Users\A & B (Test)\AppData\Local\Temp\pixel-pal-self-update.cmd";
+        assert_eq!(
+            build_cmd_exec_raw_arg(script_path),
+            format!("/D /S /C \"\"{script_path}\"\"")
+        );
     }
 }

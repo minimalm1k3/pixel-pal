@@ -2286,6 +2286,7 @@ button svg *,
   let settingsOpen = false;
   let pwaSoundEnabled = lsGet(LS_SOUND) !== "0";
   let keepAwakeEnabled = false;
+  let keepAwakeSeq = 0;
   let wakeLockSentinel = null;
   let usePureInflate = (typeof DecompressionStream === "undefined");
   let frameSeq = 0;
@@ -2304,7 +2305,8 @@ button svg *,
   let lastHubSig = "";
   let lastSettingsSig = "";
   let lastLangApplied = "";
-  let optimisticDismissed = []; // [{ sig, remaining, exp, prevCount }]
+  let remoteStateSeq = 0;
+  let optimisticDismissed = []; // [{ sig, targetIndex, stateSeq, remaining, exp, prevCount }]
   const optimisticCopied = new Map(); // sig -> until
   let optimisticPruneTimer = null;
   let flyOutTimer = null;
@@ -2368,6 +2370,21 @@ button svg *,
   }
 
   // ---- Fast Rotation-Safe Tap Helper (zero 300ms / scroll-cancel drop under ±90°!) ----
+  let lastPointerTap = { at: 0, x: 0, y: 0 };
+
+  document.addEventListener("click", (e) => {
+    if (e.detail === 0) return;
+    const tEl = e.target && e.target.nodeType === 1 ? e.target : (e.target && e.target.parentElement);
+    if (tEl && tEl.closest && tEl.closest("input, textarea, select, label")) return;
+    if (
+      Date.now() - lastPointerTap.at < 400 &&
+      Math.hypot(e.clientX - lastPointerTap.x, e.clientY - lastPointerTap.y) < 36
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  }, true);
+
   function bindTap(el, handler, opts) {
     if (!el) return;
     const TAP_SLOP = 18;
@@ -2421,7 +2438,9 @@ button svg *,
       if (wasMoved || el.disabled) return;
       if (selfOnly && e.target !== el) return;
       if (stop) e.stopPropagation();
-      lastTapAt = Date.now();
+      const now = Date.now();
+      lastTapAt = now;
+      lastPointerTap = { at: now, x: e.clientX, y: e.clientY };
       invoke(e);
     });
 
@@ -2843,7 +2862,9 @@ button svg *,
         audioCtx = new Ctx();
         for (const k in soundCache) delete soundCache[k];
       }
-      if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
+      if (audioCtx.state === "suspended" || audioCtx.state === "interrupted") {
+        audioCtx.resume().catch(() => {});
+      }
     } catch (_) {}
   }
 
@@ -2898,8 +2919,10 @@ button svg *,
   function playChipSound(kind, volume) {
     if (!pwaSoundEnabled || volume <= 0) return;
     try {
-      if (!audioCtx || audioCtx.state === "closed") unlockAudio();
-      if (!audioCtx || audioCtx.state === "suspended" || audioCtx.state === "closed") return;
+      if (!audioCtx || audioCtx.state === "closed" || audioCtx.state === "interrupted") {
+        unlockAudio();
+      }
+      if (!audioCtx || audioCtx.state !== "running") return;
       const buf = getSoundBuffer(kind);
       if (!buf) return;
       const src = audioCtx.createBufferSource();
@@ -2916,36 +2939,58 @@ button svg *,
   const noSleepVideo = $("noSleepVideo");
   let noSleepSrcReady = false;
 
-  async function enableKeepAwake() {
-    keepAwakeEnabled = true;
-    if (navigator.wakeLock && navigator.wakeLock.request) {
-      try {
-        const lock = await navigator.wakeLock.request("screen");
-        if (!keepAwakeEnabled) {
-          try { lock.release(); } catch (_) {}
-          return;
-        }
-        wakeLockSentinel = lock;
-        lock.addEventListener("release", () => {
-          if (wakeLockSentinel === lock) wakeLockSentinel = null;
-        });
-      } catch (_) {}
-    }
-    if (!keepAwakeEnabled) return;
+  function startNoSleepVideo() {
     try {
       if (!noSleepSrcReady) {
         noSleepVideo.src = "data:video/mp4;base64," + NOSLEEP_MP4_B64;
         noSleepSrcReady = true;
       }
-      const p = noSleepVideo.play();
-      if (p && p.catch) p.catch(() => {});
+      if (noSleepVideo && noSleepVideo.paused) {
+        const p = noSleepVideo.play();
+        if (p && p.catch) p.catch(() => {});
+      }
     } catch (_) {}
+  }
+
+  async function enableKeepAwake() {
+    keepAwakeEnabled = true;
+    const seq = ++keepAwakeSeq;
+    // Start inline fallback video synchronously before awaiting WakeLock to preserve Safari gesture
+    startNoSleepVideo();
     if (settingsOpen) renderSettingsBody();
     showToast(t("ЭКРАН НЕ УСНЁТ", "KEEP AWAKE: ON"));
+
+    if (navigator.wakeLock && navigator.wakeLock.request) {
+      try {
+        const lock = await navigator.wakeLock.request("screen");
+        if (!keepAwakeEnabled || seq !== keepAwakeSeq) {
+          lock.release().catch(() => {});
+          return;
+        }
+        if (wakeLockSentinel && wakeLockSentinel !== lock) {
+          wakeLockSentinel.release().catch(() => {});
+        }
+        wakeLockSentinel = lock;
+        lock.addEventListener("release", () => {
+          if (wakeLockSentinel === lock) {
+            wakeLockSentinel = null;
+            if (keepAwakeEnabled && seq === keepAwakeSeq) {
+              startNoSleepVideo();
+            }
+          }
+        });
+        try { noSleepVideo.pause(); } catch (_) {}
+      } catch (_) {
+        if (keepAwakeEnabled && seq === keepAwakeSeq) {
+          startNoSleepVideo();
+        }
+      }
+    }
   }
 
   function disableKeepAwake() {
     keepAwakeEnabled = false;
+    keepAwakeSeq++;
     if (wakeLockSentinel) {
       wakeLockSentinel.release().catch(() => {});
       wakeLockSentinel = null;
@@ -3015,6 +3060,7 @@ button svg *,
     if (!url) return;
     const img = new Image();
     img.onload = () => {
+      if (wsStatus === "connected") return;
       petSrcCtx.imageSmoothingEnabled = false;
       petSrcCtx.clearRect(0, 0, petSrcCanvas.width, petSrcCanvas.height);
       petSrcCtx.drawImage(img, 0, 0, petSrcCanvas.width, petSrcCanvas.height);
@@ -3506,7 +3552,7 @@ button svg *,
 
   function connectSocket(pinOverride) {
     clearTimers();
-    cancelPetMotion();
+    resetPetFlyClass();
     if (ws) {
       try {
         ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
@@ -3685,6 +3731,7 @@ button svg *,
       }
 
       case "state": {
+        remoteStateSeq++;
         remoteState = msg;
         const prevLang = lang;
         if (msg.lang === "en" || msg.lang === "ru") {
@@ -3914,11 +3961,12 @@ button svg *,
     }, 1250);
   }
 
-  function closeBubbleOrAlarm(b, origIndex) {
+  function closeBubbleOrAlarm(b, origIndex, rawIndex) {
     const now = Date.now();
     const sig = bubbleFingerprint(b);
     const raw = (remoteState && Array.isArray(remoteState.bubbles)) ? remoteState.bubbles : [];
     const prevCount = countServerBubbleSigs(raw).get(sig) || 1;
+    const targetIndex = typeof rawIndex === "number" ? rawIndex : origIndex;
     const firstAct = Array.isArray(b.actions) && b.actions.length ? b.actions[0] : null;
     if (firstAct && typeof firstAct.id === "string" && firstAct.id.startsWith("alarm:")) {
       const idx = firstAct.id.lastIndexOf(":");
@@ -3927,13 +3975,20 @@ button svg *,
     } else {
       wsSend({ type: "bubble_close", index: origIndex });
     }
-    optimisticDismissed.push({ sig, remaining: 1, exp: now + 1200, prevCount });
+    optimisticDismissed.push({
+      sig,
+      targetIndex,
+      stateSeq: remoteStateSeq,
+      remaining: 1,
+      exp: now + 1200,
+      prevCount,
+    });
     lastBubblesSig = "";
     renderDisplay();
     scheduleOptimisticPrune();
   }
 
-  function makeBubbleMiniButtons(b, origIndex, isCopied, fgSecondary, borderCol) {
+  function makeBubbleMiniButtons(b, origIndex, rawIndex, isCopied, fgSecondary, borderCol) {
     const wrap = document.createElement("div");
     wrap.className = "bubble-mini-btns";
     const p = getPalette();
@@ -3964,7 +4019,7 @@ button svg *,
     xb.style.color = fgSecondary;
     xb.innerHTML = SVG.close;
     xb.setAttribute("aria-label", t("Закрыть", "Close"));
-    bindTap(xb, () => closeBubbleOrAlarm(b, origIndex), { stopPropagation: true });
+    bindTap(xb, () => closeBubbleOrAlarm(b, origIndex, rawIndex), { stopPropagation: true });
     wrap.appendChild(xb);
     return wrap;
   }
@@ -3974,10 +4029,15 @@ button svg *,
     const stack = $("bubblesStack");
     const isLive = wsStatus === "connected";
     const now = Date.now();
+    const exactDismiss = new Map();
     const dismissBudget = new Map();
     for (const e of optimisticDismissed) {
       if (e.exp > now && e.remaining > 0) {
-        dismissBudget.set(e.sig, (dismissBudget.get(e.sig) || 0) + e.remaining);
+        if (e.stateSeq === remoteStateSeq && typeof e.targetIndex === "number") {
+          exactDismiss.set(e.targetIndex, e.sig);
+        } else {
+          dismissBudget.set(e.sig, (dismissBudget.get(e.sig) || 0) + e.remaining);
+        }
       }
     }
 
@@ -3993,15 +4053,21 @@ button svg *,
           continue;
         }
         const sig = bubbleFingerprint(b);
+        const rawIndex = typeof b.index === "number" ? b.index : rawIdx;
+        if (exactDismiss.get(rawIndex) === sig) {
+          exactDismiss.delete(rawIndex);
+          dismissedBefore++;
+          continue;
+        }
         const budget = dismissBudget.get(sig) || 0;
         if (budget > 0) {
           dismissBudget.set(sig, budget - 1);
           dismissedBefore++;
           continue;
         }
-        const origIndex = Math.max(0, (typeof b.index === "number" ? b.index : rawIdx) - dismissedBefore);
+        const origIndex = Math.max(0, rawIndex - dismissedBefore);
         const isCopied = !!(b.copied || ((optimisticCopied.get(sig) || 0) > now));
-        visibleBubbles.push({ b, origIndex, isCopied });
+        visibleBubbles.push({ b, origIndex, rawIndex, isCopied });
       }
     }
 
@@ -4053,7 +4119,7 @@ button svg *,
     if (!hasBubbles) return;
 
     const p = getPalette();
-    visibleBubbles.forEach(({ b, origIndex, isCopied }, visIdx) => {
+    visibleBubbles.forEach(({ b, origIndex, rawIndex, isCopied }, visIdx) => {
       const style = b.style || "normal";
       const isBsod = style === "bsod";
       const isAch = style === "achievement";
@@ -4110,7 +4176,7 @@ button svg *,
           sp.className = "bubble-spacer";
           head.appendChild(sp);
         }
-        head.appendChild(makeBubbleMiniButtons(b, origIndex, isCopied, fgSecondary, borderCol));
+        head.appendChild(makeBubbleMiniButtons(b, origIndex, rawIndex, isCopied, fgSecondary, borderCol));
         card.appendChild(head);
 
         if (b.text && b.text.trim()) {
@@ -4145,7 +4211,7 @@ button svg *,
         txt.style.color = fgPrimary;
         txt.textContent = b.text || "";
         row.appendChild(txt);
-        row.appendChild(makeBubbleMiniButtons(b, origIndex, isCopied, fgSecondary, borderCol));
+        row.appendChild(makeBubbleMiniButtons(b, origIndex, rawIndex, isCopied, fgSecondary, borderCol));
         card.appendChild(row);
       }
 
@@ -5120,21 +5186,37 @@ button svg *,
   window.addEventListener("orientationchange", () => setTimeout(applyRotationLayout, 60));
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" || !document.hidden) {
+      if (audioCtx && (audioCtx.state === "suspended" || audioCtx.state === "interrupted")) {
+        audioCtx.resume().catch(() => {});
+      }
       if (keepAwakeEnabled) {
+        const seq = keepAwakeSeq;
         if (!wakeLockSentinel && navigator.wakeLock && navigator.wakeLock.request) {
           navigator.wakeLock.request("screen").then((lock) => {
-            if (!keepAwakeEnabled) {
-              try { lock.release(); } catch (_) {}
+            if (!keepAwakeEnabled || seq !== keepAwakeSeq) {
+              lock.release().catch(() => {});
               return;
+            }
+            if (wakeLockSentinel && wakeLockSentinel !== lock) {
+              wakeLockSentinel.release().catch(() => {});
             }
             wakeLockSentinel = lock;
             lock.addEventListener("release", () => {
-              if (wakeLockSentinel === lock) wakeLockSentinel = null;
+              if (wakeLockSentinel === lock) {
+                wakeLockSentinel = null;
+                if (keepAwakeEnabled && seq === keepAwakeSeq) {
+                  startNoSleepVideo();
+                }
+              }
             });
-          }).catch(() => {});
-        }
-        if (noSleepVideo && noSleepVideo.paused) {
-          noSleepVideo.play().catch(() => {});
+            try { noSleepVideo.pause(); } catch (_) {}
+          }).catch(() => {
+            if (keepAwakeEnabled && seq === keepAwakeSeq) {
+              startNoSleepVideo();
+            }
+          });
+        } else if (!wakeLockSentinel) {
+          startNoSleepVideo();
         }
       }
       if (shouldReconnect && savedToken && (!ws || ws.readyState === WebSocket.CLOSED)) {
@@ -5326,10 +5408,61 @@ mod tests {
         assert!(INDEX_HTML.contains("zlib adler mismatch"));
         assert!(INDEX_HTML.contains("65521"));
 
-        // AudioContext closed-state recreation & KeepAwake async release guard
+        // AudioContext closed/interrupted handling & KeepAwake async sequence/release guard
         assert!(INDEX_HTML.contains("audioCtx.state === \"closed\""));
-        assert!(INDEX_HTML.contains("if (!keepAwakeEnabled)"));
+        assert!(INDEX_HTML.contains("audioCtx.state === \"interrupted\""));
+        assert!(INDEX_HTML.contains("audioCtx.state !== \"running\""));
+        assert!(INDEX_HTML.contains("let keepAwakeSeq = 0;"));
+        assert!(INDEX_HTML.contains("if (!keepAwakeEnabled || seq !== keepAwakeSeq)"));
         assert!(INDEX_HTML.contains("noSleepVideo.paused"));
+
+        // Touch ghost-click capture guard
+        assert!(INDEX_HTML.contains("let lastPointerTap = { at: 0, x: 0, y: 0 };"));
+        assert!(INDEX_HTML.contains("e.target.nodeType === 1"));
+        assert!(INDEX_HTML.contains("input, textarea, select, label"));
+
+        // Exact (rawIndex, sig) optimistic bubble dismissal on same remoteStateSeq
+        assert!(INDEX_HTML.contains("let remoteStateSeq = 0;"));
+        assert!(INDEX_HTML.contains("remoteStateSeq++;"));
+        assert!(INDEX_HTML.contains("e.stateSeq === remoteStateSeq"));
+        assert!(INDEX_HTML.contains("exactDismiss.get(rawIndex) === sig"));
+
+        // connectSocket resets fly class & loadCachedSleepFrame guards live stream frames
+        let conn_start = INDEX_HTML
+            .find("function connectSocket(pinOverride)")
+            .expect("connectSocket");
+        let conn_head = &INDEX_HTML[conn_start..conn_start + 120];
+        assert!(
+            conn_head.contains("resetPetFlyClass();"),
+            "connectSocket must call resetPetFlyClass()"
+        );
+        let sleep_start = INDEX_HTML
+            .find("function loadCachedSleepFrame()")
+            .expect("loadCachedSleepFrame");
+        let sleep_body = &INDEX_HTML[sleep_start..sleep_start + 300];
+        assert!(
+            sleep_body.contains("if (wsStatus === \"connected\") return;"),
+            "loadCachedSleepFrame onload must bail when already connected"
+        );
+
+        // enableKeepAwake starts fallback video synchronously BEFORE awaiting wakeLock
+        let awake_start = INDEX_HTML
+            .find("async function enableKeepAwake()")
+            .expect("enableKeepAwake");
+        let awake_end = INDEX_HTML[awake_start..]
+            .find("function disableKeepAwake()")
+            .expect("disableKeepAwake");
+        let awake_body = &INDEX_HTML[awake_start..awake_start + awake_end];
+        let play_pos = awake_body
+            .find("startNoSleepVideo();")
+            .expect("startNoSleepVideo before await");
+        let await_pos = awake_body
+            .find("await navigator.wakeLock.request")
+            .expect("await wakeLock");
+        assert!(
+            play_pos < await_pos,
+            "enableKeepAwake must start fallback video synchronously before awaiting wakeLock"
+        );
     }
 
     #[test]

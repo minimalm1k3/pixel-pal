@@ -670,13 +670,18 @@ fn sanitize_macos_afplay_path(path: &Path) -> Result<PathBuf, String> {
 }
 
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
-fn macos_afplay_args(gain: &str, canon: &Path) -> [std::ffi::OsString; 3] {
+fn macos_afplay_args(gain: &str, canon: &Path) -> [std::ffi::OsString; 5] {
     [
         std::ffi::OsString::from("-v"),
         std::ffi::OsString::from(gain),
+        std::ffi::OsString::from("-t"),
+        std::ffi::OsString::from(MAX_CUSTOM_SOUND_SECS.to_string()),
         canon.as_os_str().to_os_string(),
     ]
 }
+
+#[cfg(target_os = "macos")]
+static ACTIVE_MACOS_AFPLAY: Mutex<Option<std::process::Child>> = Mutex::new(None);
 
 #[cfg(target_os = "macos")]
 fn is_supported_macos_audio_file(path: &Path) -> Result<(), String> {
@@ -701,6 +706,15 @@ fn is_supported_macos_audio_file(path: &Path) -> Result<(), String> {
 fn spawn_macos_afplay(path: &Path, volume: u8) -> Result<(), String> {
     let canon = sanitize_macos_afplay_path(path)?;
     is_supported_macos_audio_file(&canon)?;
+
+    // Terminate and reap any previously playing afplay process so rapid bursts never stack.
+    if let Ok(mut slot) = ACTIVE_MACOS_AFPLAY.lock() {
+        if let Some(mut prev) = slot.take() {
+            let _ = prev.kill();
+            let _ = prev.wait();
+        }
+    }
+
     let gain = format!("{:.2}", (volume.min(100) as f32) / 100.0);
     let args = macos_afplay_args(&gain, &canon);
     let mut child = std::process::Command::new("/usr/bin/afplay")
@@ -721,29 +735,50 @@ fn spawn_macos_afplay(path: &Path, volume: u8) -> Result<(), String> {
             }
             Ok(None) => {}
             Err(e) => {
-                let _ = std::thread::Builder::new()
-                    .name("afplay-reaper".into())
-                    .stack_size(64 * 1024)
-                    .spawn(move || {
-                        let _ = child.wait();
-                    });
+                let _ = child.kill();
+                let _ = child.wait();
                 return Err(format!("afplay status check failed: {e}"));
             }
         }
     }
 
-    let _ = std::thread::Builder::new()
-        .name("afplay-reaper".into())
-        .stack_size(64 * 1024)
-        .spawn(move || {
-            let _ = child.wait();
-        });
+    if let Ok(mut slot) = ACTIVE_MACOS_AFPLAY.lock() {
+        if let Some(mut prev) = slot.replace(child) {
+            let _ = prev.kill();
+            let _ = prev.wait();
+        }
+    } else {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn dispatch_macos_afplay_playback(path: PathBuf, volume: u8) -> bool {
+    use std::sync::{mpsc, OnceLock};
+
+    static WORKER_TX: OnceLock<mpsc::SyncSender<(PathBuf, u8)>> = OnceLock::new();
+    let tx = WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(PathBuf, u8)>(4);
+        let _ = std::thread::Builder::new()
+            .name("macos-afplay".into())
+            .stack_size(256 * 1024)
+            .spawn(move || {
+                while let Ok((p, vol)) = rx.recv() {
+                    if spawn_macos_afplay(&p, vol).is_err() {
+                        play_sound(SoundKind::Notify, vol as u32);
+                    }
+                }
+            });
+        tx
+    });
+    tx.try_send((path, volume)).is_ok()
 }
 
 /// Plays a notification sound: custom audio file if configured and decodable,
 /// otherwise falls back cleanly to the built-in 8-bit `SoundKind::Notify` chime.
-/// Never decodes via Media Foundation synchronously on the UI thread.
+/// Never decodes or blocks on the UI thread (uses a bounded background worker on both Windows and macOS).
 pub fn play_notification_sound(volume: u8, custom_path: &str) {
     if volume == 0 {
         return;
@@ -756,11 +791,9 @@ pub fn play_notification_sound(volume: u8, custom_path: &str) {
     let path = Path::new(trimmed);
     #[cfg(target_os = "macos")]
     {
-        if spawn_macos_afplay(path, volume).is_ok() {
-            return;
+        if !dispatch_macos_afplay_playback(path.to_path_buf(), volume) {
+            play_sound(SoundKind::Notify, volume as u32);
         }
-        play_sound(SoundKind::Notify, volume as u32);
-        return;
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1122,9 +1155,12 @@ mod tests {
         );
 
         let args = macos_afplay_args("0.75", &canon);
+        assert_eq!(args.len(), 5);
         assert_eq!(args[0], std::ffi::OsStr::new("-v"));
         assert_eq!(args[1], std::ffi::OsStr::new("0.75"));
-        assert_eq!(args[2], canon.as_os_str());
+        assert_eq!(args[2], std::ffi::OsStr::new("-t"));
+        assert_eq!(args[3], std::ffi::OsStr::new("15"));
+        assert_eq!(args[4], canon.as_os_str());
         assert!(
             !args.iter().any(|a| a == std::ffi::OsStr::new("--")),
             "afplay args must never contain unsupported '--'"

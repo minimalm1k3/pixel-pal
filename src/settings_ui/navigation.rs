@@ -216,6 +216,10 @@ fn normalize(text: &str) -> String {
         .replace(['-', '‑'], " ")
 }
 
+const fn is_windows_only_target(key: K) -> bool {
+    matches!(key, K::PrtSc | K::Banner | K::MuteSysNotif)
+}
+
 fn results(query: &str) -> Vec<(SettingsTab, K)> {
     let query = normalize(query.trim());
     if query.trim().is_empty() {
@@ -226,6 +230,9 @@ fn results(query: &str) -> Vec<(SettingsTab, K)> {
         for page in *pages {
             let section = normalize(page.key.terms());
             for &key in std::iter::once(&page.key).chain(page.targets) {
+                if !cfg!(windows) && is_windows_only_target(key) {
+                    continue;
+                }
                 let terms = normalize(key.terms());
                 let matches = query
                     .split_whitespace()
@@ -572,5 +579,17 @@ mod tests {
         }
         assert!(results("   ").is_empty());
         assert!(results("no_such_setting").is_empty());
+        assert!(is_windows_only_target(K::PrtSc));
+        assert!(is_windows_only_target(K::Banner));
+        assert!(is_windows_only_target(K::MuteSysNotif));
+        assert!(!is_windows_only_target(K::Region));
+        if cfg!(windows) {
+            assert!(results("printscreen").iter().any(|&(_, k)| k == K::PrtSc));
+            assert!(results("toast").iter().any(|&(_, k)| k == K::Banner));
+        } else {
+            assert!(!results("printscreen").iter().any(|&(_, k)| k == K::PrtSc));
+            assert!(!results("toast").iter().any(|&(_, k)| k == K::Banner));
+            assert!(!results("mute system").iter().any(|&(_, k)| k == K::MuteSysNotif));
+        }
     }
 }

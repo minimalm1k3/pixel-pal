@@ -248,6 +248,7 @@ fn read_dword(hkey: HKEY, name: &str) -> Option<u32> {
             Some(&mut len),
         )
         .is_ok()
+            && kind == REG_DWORD
             && len == 4
         {
             Some(u32::from_le_bytes(buf))
@@ -1659,29 +1660,51 @@ fn is_on_fixed_drive(path: &Path) -> bool {
             cch_buffer_length: u32,
         ) -> i32;
     }
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let path_str = target.to_string_lossy();
-    if path_str.starts_with(r"\\?\UNC\")
-        || (path_str.starts_with(r"\\") && !path_str.starts_with(r"\\?\"))
-    {
-        return false;
-    }
-    let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
-    let wide_path = to_wide(clean);
-    let mut vol_buf = [0u16; 260];
-    let ok = unsafe {
-        GetVolumePathNameW(
-            wide_path.as_ptr(),
-            vol_buf.as_mut_ptr(),
-            vol_buf.len() as u32,
-        )
+    let check_fixed = |candidate: &Path| -> bool {
+        let path_str = candidate.to_string_lossy();
+        if path_str.is_empty()
+            || path_str.starts_with(r"\\?\UNC\")
+            || (path_str.starts_with(r"\\") && !path_str.starts_with(r"\\?\"))
+        {
+            return false;
+        }
+        let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+        let wide_path = to_wide(clean);
+        let mut vol_buf = [0u16; 260];
+        let ok = unsafe {
+            GetVolumePathNameW(
+                wide_path.as_ptr(),
+                vol_buf.as_mut_ptr(),
+                vol_buf.len() as u32,
+            )
+        };
+        if ok == 0 {
+            return false;
+        }
+        let drive_type =
+            unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(vol_buf.as_ptr())) };
+        drive_type == DRIVE_FIXED
     };
-    if ok == 0 {
+
+    // First verify the non-canonicalized path itself (or its non-canonicalized parent directory)
+    // sits on a fixed volume so a symlink on a removable/network drive pointing to C:\ is rejected.
+    let raw_ok = check_fixed(path)
+        || path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .is_some_and(check_fixed);
+    if !raw_ok {
         return false;
     }
-    let drive_type =
-        unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(vol_buf.as_ptr())) };
-    drive_type == DRIVE_FIXED
+
+    // Also verify the canonicalized target if it resolves (so a symlink on C:\ pointing to a
+    // removable or network drive is rejected too).
+    if let Ok(target) = std::fs::canonicalize(path) {
+        if !check_fixed(&target) {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn move_files_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
@@ -1958,5 +1981,7 @@ mod tests {
     fn non_fixed_unc_path_rejected_for_silent_recycle() {
         assert!(!is_on_fixed_drive(Path::new(r"\\server\share\test.txt")));
         assert!(!is_on_fixed_drive(Path::new(r"\\?\UNC\server\share\test.txt")));
+        assert!(!is_on_fixed_drive(Path::new("")));
+        assert!(is_on_fixed_drive(&std::env::temp_dir()));
     }
 }

@@ -1,4 +1,6 @@
+use std::cell::Cell;
 use std::ffi::c_void;
+use std::rc::Rc;
 include!("../draw_types.rs");
 include!("../pixel_widgets.rs");
 
@@ -68,15 +70,21 @@ pub struct Format {
     wrap: bool,
     mono: bool,
 }
-pub struct D2dContext;
+pub struct D2dContext {
+    draw_count: Rc<Cell<u32>>,
+}
 impl D2dContext {
     pub fn new() -> Result<Self, String> {
-        Ok(Self)
+        Ok(Self {
+            draw_count: Rc::new(Cell::new(0)),
+        })
     }
     pub fn draw_count(&self) -> u32 {
-        0
+        self.draw_count.get()
     }
-    pub fn reset_draw_count(&self) {}
+    pub fn reset_draw_count(&self) {
+        self.draw_count.set(0);
+    }
     pub fn has_live_factory(&self) -> bool {
         false
     }
@@ -155,6 +163,7 @@ pub struct LayeredSurface {
     pub width: i32,
     pub height: i32,
     scale: i32,
+    draw_count: Rc<Cell<u32>>,
 }
 impl Drop for LayeredSurface {
     fn drop(&mut self) {
@@ -165,7 +174,7 @@ impl LayeredSurface {
     pub fn new(ctx: &D2dContext, width: i32, height: i32) -> Result<Self, String> {
         Self::new_scaled(ctx, width, height, 1)
     }
-    pub fn new_scaled(_: &D2dContext, width: i32, height: i32, scale: i32) -> Result<Self, String> {
+    pub fn new_scaled(ctx: &D2dContext, width: i32, height: i32, scale: i32) -> Result<Self, String> {
         if width <= 0 || height <= 0 {
             return Err("Invalid surface size".into());
         }
@@ -185,6 +194,7 @@ impl LayeredSurface {
             width,
             height,
             scale,
+            draw_count: Rc::clone(&ctx.draw_count),
         })
     }
     pub fn resize_if_needed(&mut self, ctx: &D2dContext, w: i32, h: i32) -> Result<(), String> {
@@ -273,9 +283,6 @@ impl LayeredSurface {
         unsafe { pal_present(std::ptr::null_mut(), id, 0, 0, 0, 0, 0., false) }
     }
     pub fn clear_dib(&self) {
-        self.begin_draw();
-    }
-    pub fn begin_draw(&self) {
         unsafe {
             pal_shape(
                 self.canvas,
@@ -290,7 +297,13 @@ impl LayeredSurface {
             )
         }
     }
-    pub fn begin_draw_no_clear(&self) {}
+    pub fn begin_draw(&self) {
+        self.draw_count.set(self.draw_count.get().saturating_add(1));
+        self.clear_dib();
+    }
+    pub fn begin_draw_no_clear(&self) {
+        self.draw_count.set(self.draw_count.get().saturating_add(1));
+    }
     pub fn end_draw_to_dib(&self) -> Result<(), String> {
         Ok(())
     }

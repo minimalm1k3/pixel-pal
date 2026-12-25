@@ -769,6 +769,10 @@ impl Desktop {
         let redraw = moved || c.needs_redraw || self.hidden != hidden || pulse || scale_changed;
         self.hidden = hidden;
         if hidden {
+            c.dragging = false;
+            c.drag_moved = false;
+            c.hub_resizing = None;
+            c.clear_companion_click_down();
             c.needs_redraw = false;
             for id in 0..3 {
                 LayeredSurface::hide(id)

@@ -3,11 +3,10 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::{Interface, PCWSTR};
+use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
-    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
 };
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -242,20 +241,6 @@ fn sample_net_totals() -> Option<(u64, u64)> {
 struct PrimaryGpuInfo {
     total_vram_bytes: u64,
     luid_token: String,
-    adapter3: Option<IDXGIAdapter3>,
-}
-
-impl PrimaryGpuInfo {
-    fn query_vram_used_bytes(&self) -> Option<u64> {
-        let adapter = self.adapter3.as_ref()?;
-        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
-        unsafe {
-            adapter
-                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
-                .ok()?;
-        }
-        Some(info.CurrentUsage)
-    }
 }
 
 fn detect_primary_gpu() -> Option<PrimaryGpuInfo> {
@@ -278,11 +263,9 @@ fn detect_primary_gpu() -> Option<PrimaryGpuInfo> {
                     let luid = desc.AdapterLuid;
                     let luid_token =
                         format!("luid_0x{:08x}_0x{:08x}", luid.HighPart as u32, luid.LowPart);
-                    let adapter3 = adapter.cast::<IDXGIAdapter3>().ok();
                     best = Some(PrimaryGpuInfo {
                         total_vram_bytes: vram,
                         luid_token,
-                        adapter3,
                     });
                 }
             }
@@ -295,6 +278,7 @@ struct PdhSession {
     query: isize,
     has_disk_io: bool,
     has_gpu: bool,
+    has_vram: bool,
     disk_read: Option<isize>,
     disk_write: Option<isize>,
     /// Filtered GPU Engine counters (3D, VideoDecode, Compute scoped to primary adapter LUID when known),
@@ -303,6 +287,11 @@ struct PdhSession {
     gpu_luid_scoped: bool,
     gpu_uses_unfiltered_fallback: bool,
     empty_gpu_polls: u32,
+    /// System-wide Dedicated VRAM counter (`\GPU Adapter Memory(*{luid}*)\Dedicated Usage`,
+    /// with `\GPU Adapter Memory(*)\Dedicated Usage` fallback); only 1–4 adapter instances (< 1 KB).
+    gpu_vram: Option<isize>,
+    vram_luid_scoped: bool,
+    empty_vram_polls: u32,
     opened_at: Instant,
     /// Reused scratch buffer for `PdhGetFormattedCounterArrayW` (zero per-second heap churn).
     array_scratch: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
@@ -311,12 +300,24 @@ struct PdhSession {
 }
 
 impl PdhSession {
-    fn open(want_disk_io: bool, want_gpu: bool, primary_luid: Option<&str>) -> Option<Self> {
-        Self::open_internal(want_disk_io, want_gpu, primary_luid, false)
+    fn open(
+        want_disk_io: bool,
+        want_gpu: bool,
+        want_vram: bool,
+        primary_luid: Option<&str>,
+    ) -> Option<Self> {
+        let luid = primary_luid.filter(|s| !s.is_empty());
+        Self::open_internal(want_disk_io, want_gpu, want_vram, luid, luid, false)
     }
 
-    fn open_unfiltered_gpu(want_disk_io: bool, want_gpu: bool) -> Option<Self> {
-        Self::open_internal(want_disk_io, want_gpu, None, true)
+    fn open_unfiltered_gpu(
+        want_disk_io: bool,
+        want_gpu: bool,
+        want_vram: bool,
+        vram_luid: Option<&str>,
+    ) -> Option<Self> {
+        let vluid = vram_luid.filter(|s| !s.is_empty());
+        Self::open_internal(want_disk_io, want_gpu, want_vram, None, vluid, true)
     }
 
     unsafe fn counter_definitely_empty(counter: isize) -> bool {
@@ -336,12 +337,16 @@ impl PdhSession {
     fn open_internal(
         want_disk_io: bool,
         want_gpu: bool,
-        primary_luid: Option<&str>,
+        want_vram: bool,
+        gpu_luid: Option<&str>,
+        vram_luid: Option<&str>,
         force_unfiltered_gpu: bool,
     ) -> Option<Self> {
-        if !want_disk_io && !want_gpu {
+        if !want_disk_io && !want_gpu && !want_vram {
             return None;
         }
+        let gpu_luid = gpu_luid.filter(|s| !s.is_empty());
+        let vram_luid = vram_luid.filter(|s| !s.is_empty());
         unsafe {
             let mut query: isize = 0;
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 || query == 0 {
@@ -378,7 +383,7 @@ impl PdhSession {
                         gpu_uses_unfiltered_fallback = true;
                     }
                 } else {
-                    let patterns: [String; 3] = if let Some(luid) = primary_luid {
+                    let patterns: [String; 3] = if let Some(luid) = gpu_luid {
                         gpu_luid_scoped = true;
                         [
                             format!(r"\GPU Engine(*{luid}*engtype_3D*)\Utilization Percentage"),
@@ -408,31 +413,61 @@ impl PdhSession {
                     }
                 }
             }
+            let mut gpu_vram = None;
+            let mut vram_luid_scoped = false;
+            if want_vram {
+                if let Some(luid) = vram_luid {
+                    let pat = format!(r"\GPU Adapter Memory(*{luid}*)\Dedicated Usage");
+                    if let Some(c) = add(query, &pat) {
+                        gpu_vram = Some(c);
+                        vram_luid_scoped = true;
+                    }
+                }
+                if gpu_vram.is_none() {
+                    gpu_vram = add(query, r"\GPU Adapter Memory(*)\Dedicated Usage");
+                    vram_luid_scoped = false;
+                }
+            }
             let _ = PdhCollectQueryData(query);
 
-            // Verify LUID-filtered wildcards actually expand to >0 instances; if all counters
+            // Verify LUID-filtered wildcards actually expand to >0 instances; if counters
             // definitively report 0 instances (e.g. hybrid GPU / driver LUID mismatch), immediately
-            // fall back to non-LUID engine wildcards.
-            if want_gpu && gpu_luid_scoped && !gpu_engines.is_empty() {
-                let all_empty = gpu_engines
+            // fall back to non-LUID wildcards.
+            let gpu_empty = want_gpu
+                && gpu_luid_scoped
+                && !gpu_engines.is_empty()
+                && gpu_engines
                     .iter()
                     .all(|&c| Self::counter_definitely_empty(c));
-                if all_empty {
-                    let _ = PdhCloseQuery(query);
-                    return Self::open_internal(want_disk_io, want_gpu, None, false);
-                }
+            let vram_empty = want_vram
+                && vram_luid_scoped
+                && gpu_vram.is_some_and(|c| Self::counter_definitely_empty(c));
+            if gpu_empty || vram_empty {
+                let _ = PdhCloseQuery(query);
+                return Self::open_internal(
+                    want_disk_io,
+                    want_gpu,
+                    want_vram,
+                    if gpu_empty { None } else { gpu_luid },
+                    if vram_empty { None } else { vram_luid },
+                    force_unfiltered_gpu,
+                );
             }
 
             Some(Self {
                 query,
                 has_disk_io: want_disk_io,
                 has_gpu: want_gpu,
+                has_vram: want_vram,
                 disk_read,
                 disk_write,
                 gpu_engines,
                 gpu_luid_scoped,
                 gpu_uses_unfiltered_fallback,
                 empty_gpu_polls: 0,
+                gpu_vram,
+                vram_luid_scoped,
+                empty_vram_polls: 0,
                 opened_at: Instant::now(),
                 array_scratch: Vec::new(),
                 gpu_engine_totals: HashMap::new(),
@@ -627,6 +662,42 @@ impl PdhSession {
             Some(max_pct as f32)
         }
     }
+
+    fn sample_vram_bytes(&mut self, primary_luid: Option<&str>) -> Option<u64> {
+        let c = self.gpu_vram?;
+        unsafe {
+            let count = self.read_counter_array(c);
+            if count == 0 {
+                self.empty_vram_polls = self.empty_vram_polls.saturating_add(1);
+                return None;
+            }
+            self.empty_vram_polls = 0;
+            let items = &self.array_scratch[..count];
+            let luid_filter = primary_luid.filter(|s| !s.is_empty());
+            let mut luid_matched: Option<u64> = None;
+            let mut fallback_max: Option<u64> = None;
+            for item in items {
+                if item.FmtValue.CStatus > 1 {
+                    continue;
+                }
+                let val = item.FmtValue.Anonymous.doubleValue;
+                if !val.is_finite() || val < 0.0 {
+                    continue;
+                }
+                let bytes = val as u64;
+                fallback_max = Some(fallback_max.map_or(bytes, |m| m.max(bytes)));
+                if let Some(tok) = luid_filter {
+                    if !item.szName.is_null() {
+                        let name = item.szName.to_string().unwrap_or_default().to_lowercase();
+                        if name.contains(tok) {
+                            luid_matched = Some(luid_matched.map_or(bytes, |m| m.max(bytes)));
+                        }
+                    }
+                }
+            }
+            luid_matched.or(fallback_max)
+        }
+    }
 }
 
 impl Drop for PdhSession {
@@ -657,7 +728,7 @@ impl SamplerState {
         };
         let luid = primary_gpu.as_ref().map(|g| g.luid_token.as_str());
         Self {
-            pdh: PdhSession::open(want_disk_io, want_gpu, luid),
+            pdh: PdhSession::open(want_disk_io, want_gpu, want_vram, luid),
             primary_gpu,
             gpu_probed,
             prev_cpu: sample_cpu_times(),
@@ -665,16 +736,19 @@ impl SamplerState {
         }
     }
 
-    fn sync_pdh(&mut self, want_disk_io: bool, want_gpu: bool) {
+    fn sync_pdh(&mut self, want_disk_io: bool, want_gpu: bool, want_vram: bool) {
         let matches = match &self.pdh {
-            Some(p) => p.has_disk_io == want_disk_io && p.has_gpu == want_gpu,
-            None => !want_disk_io && !want_gpu,
+            Some(p) => {
+                p.has_disk_io == want_disk_io && p.has_gpu == want_gpu && p.has_vram == want_vram
+            }
+            None => !want_disk_io && !want_gpu && !want_vram,
         };
         if !matches {
             let had_gpu = self.pdh.as_ref().is_some_and(|p| p.has_gpu);
+            let had_vram = self.pdh.as_ref().is_some_and(|p| p.has_vram);
             let luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
-            self.pdh = PdhSession::open(want_disk_io, want_gpu, luid);
-            if had_gpu && !want_gpu {
+            self.pdh = PdhSession::open(want_disk_io, want_gpu, want_vram, luid);
+            if (had_gpu && !want_gpu) || (had_vram && !want_vram) {
                 crate::win_monitor::trim_process_memory();
             }
         }
@@ -692,12 +766,12 @@ impl SamplerState {
         want_vram: bool,
         want_disk_io: bool,
     ) -> SysMetricsPayload {
-        // Lazy DXGI enumeration FIRST so PDH GPU counters can filter by primary adapter LUID!
+        // Lazy DXGI enumeration FIRST so PDH GPU & VRAM counters can filter by primary adapter LUID!
         if (want_gpu || want_vram) && !self.gpu_probed {
             self.gpu_probed = true;
             self.primary_gpu = detect_primary_gpu();
         }
-        self.sync_pdh(want_disk_io, want_gpu);
+        self.sync_pdh(want_disk_io, want_gpu, want_vram);
 
         // CPU %
         let mut cpu_pct = 0.0f32;
@@ -718,92 +792,129 @@ impl SamplerState {
         // RAM
         let (ram_pct, ram_used_gb, ram_total_gb) = sample_ram();
 
-        // PDH counters (lazy: ONLY GPU engine / Disk IO if requested; auto-reopen on sleep/resume/TDR)
+        // PDH counters (lazy: ONLY GPU engine / Dedicated VRAM / Disk IO if requested; auto-reopen on sleep/resume/TDR)
         let primary_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
         let mut pdh_failed = false;
-        let (gpu_pct, disk_read_mbs, disk_write_mbs) = if let Some(pdh) = self.pdh.as_mut() {
-            if pdh.collect() {
-                let (r, w) = if want_disk_io {
-                    pdh.sample_disk_io()
+        let (gpu_pct, vram_used_bytes, disk_read_mbs, disk_write_mbs) =
+            if let Some(pdh) = self.pdh.as_mut() {
+                if pdh.collect() {
+                    let (r, w) = if want_disk_io {
+                        pdh.sample_disk_io()
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    let g = if want_gpu {
+                        pdh.sample_gpu_pct(primary_luid)
+                    } else {
+                        None
+                    };
+                    let v = if want_vram {
+                        pdh.sample_vram_bytes(primary_luid)
+                    } else {
+                        None
+                    };
+                    (g, v, r, w)
                 } else {
-                    (0.0, 0.0)
-                };
-                let g = if want_gpu {
-                    pdh.sample_gpu_pct(primary_luid)
-                } else {
-                    None
-                };
-                (g, r, w)
+                    pdh_failed = true;
+                    (None, None, 0.0, 0.0)
+                }
             } else {
-                pdh_failed = true;
-                (None, 0.0, 0.0)
-            }
-        } else {
-            (None, 0.0, 0.0)
-        };
+                (None, None, 0.0, 0.0)
+            };
         if pdh_failed {
             if want_gpu || want_vram {
                 self.primary_gpu = detect_primary_gpu();
             }
             let refreshed_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
-            self.pdh = PdhSession::open(want_disk_io, want_gpu, refreshed_luid);
-        } else if want_gpu {
-            enum GpuReopen {
-                None,
-                FallbackUnscoped,
-                FallbackUnfiltered,
-                ReprobeAdapter,
-            }
-            let action = match self.pdh.as_ref() {
-                Some(pdh) if pdh.gpu_luid_scoped && pdh.empty_gpu_polls >= 1 => {
-                    GpuReopen::FallbackUnscoped
+            self.pdh = PdhSession::open(want_disk_io, want_gpu, want_vram, refreshed_luid);
+        } else {
+            let mut reopened = false;
+            if want_gpu {
+                enum GpuReopen {
+                    None,
+                    FallbackUnscoped,
+                    FallbackUnfiltered,
+                    ReprobeAdapter,
                 }
-                Some(pdh)
-                    if !pdh.gpu_luid_scoped
-                        && !pdh.gpu_uses_unfiltered_fallback
-                        && pdh.empty_gpu_polls >= 2 =>
-                {
-                    GpuReopen::FallbackUnfiltered
-                }
-                Some(pdh)
-                    if gpu_pct.is_none()
-                        && pdh.opened_at.elapsed() >= Duration::from_secs(60) =>
-                {
-                    GpuReopen::ReprobeAdapter
-                }
-                _ => GpuReopen::None,
-            };
-            match action {
-                GpuReopen::FallbackUnscoped => {
-                    let prev_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.clone());
-                    self.primary_gpu = detect_primary_gpu();
-                    let new_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
-                    if new_luid.is_some() && new_luid != prev_luid.as_deref() {
-                        self.pdh = PdhSession::open(want_disk_io, want_gpu, new_luid);
-                    } else {
-                        self.pdh = PdhSession::open(want_disk_io, want_gpu, None);
+                let action = match self.pdh.as_ref() {
+                    Some(pdh) if pdh.gpu_luid_scoped && pdh.empty_gpu_polls >= 1 => {
+                        GpuReopen::FallbackUnscoped
                     }
+                    Some(pdh)
+                        if !pdh.gpu_luid_scoped
+                            && !pdh.gpu_uses_unfiltered_fallback
+                            && pdh.empty_gpu_polls >= 2 =>
+                    {
+                        GpuReopen::FallbackUnfiltered
+                    }
+                    Some(pdh)
+                        if gpu_pct.is_none()
+                            && pdh.opened_at.elapsed() >= Duration::from_secs(60) =>
+                    {
+                        GpuReopen::ReprobeAdapter
+                    }
+                    _ => GpuReopen::None,
+                };
+                match action {
+                    GpuReopen::FallbackUnscoped => {
+                        let prev_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.clone());
+                        self.primary_gpu = detect_primary_gpu();
+                        let new_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
+                        if new_luid.is_some() && new_luid != prev_luid.as_deref() {
+                            self.pdh = PdhSession::open(want_disk_io, want_gpu, want_vram, new_luid);
+                        } else {
+                            self.pdh = PdhSession::open_internal(
+                                want_disk_io,
+                                want_gpu,
+                                want_vram,
+                                None,
+                                new_luid,
+                                false,
+                            );
+                        }
+                        reopened = true;
+                    }
+                    GpuReopen::FallbackUnfiltered => {
+                        let vluid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
+                        self.pdh =
+                            PdhSession::open_unfiltered_gpu(want_disk_io, want_gpu, want_vram, vluid);
+                        reopened = true;
+                    }
+                    GpuReopen::ReprobeAdapter => {
+                        self.primary_gpu = detect_primary_gpu();
+                        let new_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
+                        self.pdh = PdhSession::open(want_disk_io, want_gpu, want_vram, new_luid);
+                        reopened = true;
+                    }
+                    GpuReopen::None => {}
                 }
-                GpuReopen::FallbackUnfiltered => {
-                    self.pdh = PdhSession::open_unfiltered_gpu(want_disk_io, want_gpu);
+            }
+            if !reopened && want_vram {
+                let fallback_vram = self
+                    .pdh
+                    .as_ref()
+                    .is_some_and(|pdh| pdh.vram_luid_scoped && pdh.empty_vram_polls >= 1);
+                if fallback_vram {
+                    let gpu_unfiltered = self
+                        .pdh
+                        .as_ref()
+                        .is_some_and(|pdh| pdh.gpu_uses_unfiltered_fallback);
+                    let gpu_luid = if self.pdh.as_ref().is_some_and(|pdh| pdh.gpu_luid_scoped) {
+                        self.primary_gpu.as_ref().map(|g| g.luid_token.as_str())
+                    } else {
+                        None
+                    };
+                    self.pdh = PdhSession::open_internal(
+                        want_disk_io,
+                        want_gpu,
+                        want_vram,
+                        gpu_luid,
+                        None,
+                        gpu_unfiltered,
+                    );
                 }
-                GpuReopen::ReprobeAdapter => {
-                    self.primary_gpu = detect_primary_gpu();
-                    let new_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
-                    self.pdh = PdhSession::open(want_disk_io, want_gpu, new_luid);
-                }
-                GpuReopen::None => {}
             }
         }
-
-        // VRAM via zero-PDH DXGI IDXGIAdapter3::QueryVideoMemoryInfo
-        let vram_used_bytes = if want_vram {
-            self.primary_gpu
-                .as_ref()
-                .and_then(|g| g.query_vram_used_bytes())
-        } else {
-            None
-        };
 
         let (vram_pct, vram_used_gb, vram_total_gb) =
             match (vram_used_bytes, self.primary_gpu.as_ref()) {
@@ -1037,6 +1148,15 @@ mod tests {
 
         let _ = sampler.sample_with_flags(&drives, false, true, false);
         assert!(sampler.gpu_probed, "enabling VRAM must lazily trigger DXGI probe");
+        if let Some(pdh) = sampler.pdh.as_ref() {
+            assert!(pdh.has_vram, "enabling VRAM must open PDH Dedicated Usage counter");
+            assert!(!pdh.has_gpu, "GPU Engine counter must stay closed when GPU is disabled");
+        }
+
+        let m_off = sampler.sample_with_flags(&drives, false, false, false);
+        assert!(sampler.pdh.is_none(), "PDH session must close when GPU, VRAM, and Disk IO are off");
+        assert!(m_off.vram_pct.is_none());
+        assert!(m_off.vram_used_gb.is_none());
     }
 }
 

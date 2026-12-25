@@ -1214,11 +1214,14 @@ impl LayeredSurface {
         if !self.d2d_active.replace(false) {
             return Ok(());
         }
-        if let Some(ref t) = *self.target.borrow() {
-            unsafe {
-                t.rt.EndDraw(None, None)
-                    .map_err(|e| format!("D2D EndDraw failed: {e}"))?;
-            }
+        let res = if let Some(ref t) = *self.target.borrow() {
+            unsafe { t.rt.EndDraw(None, None) }
+        } else {
+            Ok(())
+        };
+        if let Err(e) = res {
+            self.release_d2d_target();
+            return Err(format!("D2D EndDraw failed: {e}"));
         }
         Ok(())
     }

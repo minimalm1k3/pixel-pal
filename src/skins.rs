@@ -418,6 +418,26 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
                     errors.push(format!("Спрайт \"{sp_name}\" должен быть объектом."));
                     continue;
                 };
+                if let Some(anchor_val) = sp_obj.get("anchor") {
+                    if !anchor_val.is_null() {
+                        let valid_pair = anchor_val.as_array().and_then(|arr| {
+                            if arr.len() == 2 {
+                                Some((arr[0].as_i64()?, arr[1].as_i64()?))
+                            } else {
+                                None
+                            }
+                        });
+                        match valid_pair {
+                            Some((ax, ay)) if (-512..=512).contains(&ax) && (-512..=512).contains(&ay) => {}
+                            Some((ax, ay)) => errors.push(format!(
+                                "Спрайт \"{sp_name}\": anchor [{ax}, {ay}] выходит за допустимый диапазон [-512, 512]."
+                            )),
+                            None => errors.push(format!(
+                                "Спрайт \"{sp_name}\": поле \"anchor\" должно быть массивом из двух целых чисел [x, y]."
+                            )),
+                        }
+                    }
+                }
                 if let Some(mirror) = sp_obj.get("mirror").and_then(|v| v.as_str()) {
                     if !sprites.contains_key(mirror) {
                         errors.push(format!(

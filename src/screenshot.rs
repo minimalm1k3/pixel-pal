@@ -459,20 +459,86 @@ include!("hotkeys.rs");
 
 const VK_SNAPSHOT_CODE: u32 = 0x2C;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PrtScLlBinding {
     id: i32,
     mods: u32,
     hwnd: isize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrtScLlAction {
+    PassThrough,
+    Swallow,
+    FireAndSwallow(PrtScLlBinding),
+}
+
+#[derive(Clone, Copy, Default)]
+struct PrtScLlState {
+    down_at: Option<Instant>,
+    passthrough_down: Option<Instant>,
+}
+
+impl PrtScLlState {
+    fn handle_event(
+        &mut self,
+        is_down: bool,
+        is_up: bool,
+        matched: Option<PrtScLlBinding>,
+        now: Instant,
+    ) -> PrtScLlAction {
+        if is_down {
+            let Some(binding) = matched else {
+                self.down_at = None;
+                self.passthrough_down = Some(now);
+                return PrtScLlAction::PassThrough;
+            };
+            self.passthrough_down = None;
+            let already = self
+                .down_at
+                .is_some_and(|t| now.duration_since(t) < PRTSC_DOWN_TTL);
+            self.down_at = Some(now);
+            if already {
+                return PrtScLlAction::Swallow;
+            }
+            return PrtScLlAction::FireAndSwallow(binding);
+        }
+
+        if is_up {
+            if self
+                .passthrough_down
+                .take()
+                .is_some_and(|t| now.duration_since(t) < PRTSC_DOWN_TTL)
+            {
+                self.down_at = None;
+                return PrtScLlAction::PassThrough;
+            }
+            let saw_down = self
+                .down_at
+                .take()
+                .is_some_and(|t| now.duration_since(t) < PRTSC_DOWN_TTL);
+            if saw_down {
+                return PrtScLlAction::Swallow;
+            }
+            if let Some(binding) = matched {
+                return PrtScLlAction::FireAndSwallow(binding);
+            }
+            return PrtScLlAction::PassThrough;
+        }
+
+        PrtScLlAction::PassThrough
+    }
+}
+
 thread_local! {
     static PRTSC_LL_BINDINGS: std::cell::RefCell<Vec<PrtScLlBinding>> = const { std::cell::RefCell::new(Vec::new()) };
     static PRTSC_LL_HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
     static PRTSC_DOWN_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static PRTSC_PASSTHROUGH_DOWN: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-const PRTSC_DOWN_TTL: Duration = Duration::from_millis(1500);
+// Generous expiry only for genuinely lost KEYUP events across Win+L / UAC transitions.
+const PRTSC_DOWN_TTL: Duration = Duration::from_secs(15);
 
 fn is_prtsc_ll_fallback(id: i32) -> bool {
     PRTSC_LL_BINDINGS.with(|v| v.borrow().iter().any(|b| b.id == id))
@@ -535,59 +601,35 @@ unsafe extern "system" fn prtsc_ll_hook_proc(
             .copied()
             .find(|b| b.mods == cur_mods)
     });
-    let Some(binding) = matched else {
-        // If user pressed e.g. Ctrl+PrtSc and released Ctrl before releasing PrtSc,
-        // clear PRTSC_DOWN_AT and swallow the matching orphan KEYUP cleanly (within TTL).
-        if is_up
-            && PRTSC_DOWN_AT.with(|c| {
-                c.replace(None)
-                    .is_some_and(|t| Instant::now().duration_since(t) < PRTSC_DOWN_TTL)
-            })
-        {
-            return LRESULT(1);
-        }
-        return CallNextHookEx(None, code, wparam, lparam);
-    };
 
-    let hk_lparam = LPARAM((((VK_SNAPSHOT_CODE as usize) << 16) | (binding.mods as usize)) as isize);
+    let action = PRTSC_DOWN_AT.with(|down_at| {
+        PRTSC_PASSTHROUGH_DOWN.with(|passthrough_down| {
+            let mut state = PrtScLlState {
+                down_at: down_at.get(),
+                passthrough_down: passthrough_down.get(),
+            };
+            let action = state.handle_event(is_down, is_up, matched, Instant::now());
+            down_at.set(state.down_at);
+            passthrough_down.set(state.passthrough_down);
+            action
+        })
+    });
 
-    if is_down {
-        let now = Instant::now();
-        let already = PRTSC_DOWN_AT.with(|c| {
-            let active = c
-                .get()
-                .is_some_and(|t| now.duration_since(t) < PRTSC_DOWN_TTL);
-            c.set(Some(now));
-            active
-        });
-        if !already {
+    match action {
+        PrtScLlAction::PassThrough => CallNextHookEx(None, code, wparam, lparam),
+        PrtScLlAction::Swallow => LRESULT(1),
+        PrtScLlAction::FireAndSwallow(binding) => {
+            let hk_lparam =
+                LPARAM((((VK_SNAPSHOT_CODE as usize) << 16) | (binding.mods as usize)) as isize);
             let _ = PostMessageW(
                 HWND(binding.hwnd as _),
                 WM_HOTKEY,
                 WPARAM(binding.id as usize),
                 hk_lparam,
             );
+            LRESULT(1)
         }
-        return LRESULT(1);
     }
-    if is_up {
-        let now = Instant::now();
-        let saw_down = PRTSC_DOWN_AT.with(|c| {
-            c.replace(None)
-                .is_some_and(|t| now.duration_since(t) < PRTSC_DOWN_TTL)
-        });
-        if !saw_down {
-            let _ = PostMessageW(
-                HWND(binding.hwnd as _),
-                WM_HOTKEY,
-                WPARAM(binding.id as usize),
-                hk_lparam,
-            );
-        }
-        return LRESULT(1);
-    }
-
-    CallNextHookEx(None, code, wparam, lparam)
 }
 
 fn sync_prtsc_ll_hook() -> bool {
@@ -607,6 +649,7 @@ fn sync_prtsc_ll_hook() -> bool {
         }
         PRTSC_LL_HOOK.with(|h| h.set(0));
         PRTSC_DOWN_AT.with(|c| c.set(None));
+        PRTSC_PASSTHROUGH_DOWN.with(|c| c.set(None));
         true
     } else {
         true
@@ -708,13 +751,11 @@ pub fn bind_shortcut(hwnd: HWND, id: i32, combo: &str) -> bool {
         // after toggling PrintScreenKeyForSnippingEnabled=0 without reboot.
         if vk == VK_SNAPSHOT_CODE {
             let mod_mask = (mods & !MOD_NOREPEAT).0;
-            if old.is_some() && !old_was_ll {
-                if unsafe { UnregisterHotKey(hwnd, id) }.is_err() {
-                    return false;
-                }
-            } else if old_was_ll {
-                remove_prtsc_ll_binding(id);
+            if old.is_some() && !old_was_ll && unsafe { UnregisterHotKey(hwnd, id) }.is_err() {
+                return false;
             }
+            // When replacing an existing LL binding with another VK_SNAPSHOT LL binding,
+            // mutate PRTSC_LL_BINDINGS in place before sync_prtsc_ll_hook() to avoid unhook/re-hook churn.
             PRTSC_LL_BINDINGS.with(|v| {
                 let mut list = v.borrow_mut();
                 list.retain(|b| b.id != id);
@@ -910,6 +951,23 @@ fn prtsc_ll_fallback_installs_and_unhooks_cleanly_when_native_is_busy() {
     assert!(registered(HOTKEY_ID_REGION));
     if held_by_us {
         assert!(is_prtsc_ll_active(), "expected WH_KEYBOARD_LL fallback to be installed");
+        // Replacing an existing LL binding with another VK_SNAPSHOT LL binding must mutate in place
+        // without unhooking and re-hooking WH_KEYBOARD_LL.
+        let hook_before = PRTSC_LL_HOOK.with(|h| h.get());
+        let (mods2, vk2) = parse_hotkey("Ctrl+Shift+PrintScreen").unwrap();
+        if unsafe { RegisterHotKey(hwnd, 1102, mods2, vk2) }.is_ok() {
+            assert!(bind_shortcut(hwnd, HOTKEY_ID_REGION, "Ctrl+Shift+PrintScreen"));
+            assert_eq!(
+                PRTSC_LL_HOOK.with(|h| h.get()),
+                hook_before,
+                "replacing an LL binding with another LL binding must keep the existing hook handle"
+            );
+            assert!(bind_shortcut(hwnd, HOTKEY_ID_REGION, "Ctrl+Alt+PrintScreen"));
+            assert_eq!(PRTSC_LL_HOOK.with(|h| h.get()), hook_before);
+            unsafe {
+                let _ = UnregisterHotKey(hwnd, 1102);
+            }
+        }
         unsafe {
             let _ = UnregisterHotKey(hwnd, 1101);
         }
@@ -927,4 +985,69 @@ fn prtsc_ll_fallback_installs_and_unhooks_cleanly_when_native_is_busy() {
     }
     assert!(bind_shortcut(hwnd, HOTKEY_ID_REGION, ""));
     assert!(!is_prtsc_ll_active());
+}
+
+#[test]
+fn prtsc_ll_state_transitions_handle_unbound_chords_long_holds_and_keyup_only() {
+    let bare = PrtScLlBinding {
+        id: HOTKEY_ID_REGION,
+        mods: 0,
+        hwnd: 42,
+    };
+    let ctrl = PrtScLlBinding {
+        id: HOTKEY_ID_FULL,
+        mods: MOD_CONTROL.0,
+        hwnd: 42,
+    };
+    let t0 = Instant::now();
+
+    // 1. Unbound Alt+PrtSc down -> Alt released -> PrtSc up (now matching bare PrtSc)
+    // must pass through and NEVER fire WM_HOTKEY or swallow KEYUP.
+    let mut st = PrtScLlState::default();
+    assert_eq!(
+        st.handle_event(true, false, None, t0),
+        PrtScLlAction::PassThrough
+    );
+    assert_eq!(
+        st.handle_event(false, true, Some(bare), t0 + Duration::from_millis(200)),
+        PrtScLlAction::PassThrough
+    );
+    // Subsequent bare PrtSc press still fires normally.
+    assert_eq!(
+        st.handle_event(true, false, Some(bare), t0 + Duration::from_millis(500)),
+        PrtScLlAction::FireAndSwallow(bare)
+    );
+    assert_eq!(
+        st.handle_event(false, true, Some(bare), t0 + Duration::from_millis(600)),
+        PrtScLlAction::Swallow
+    );
+
+    // 2. Held PrtSc for > 1.5s (e.g. 2.5s) -> PrtSc up must NOT double-fire.
+    let mut st = PrtScLlState::default();
+    assert_eq!(
+        st.handle_event(true, false, Some(bare), t0),
+        PrtScLlAction::FireAndSwallow(bare)
+    );
+    assert_eq!(
+        st.handle_event(false, true, Some(bare), t0 + Duration::from_millis(2500)),
+        PrtScLlAction::Swallow
+    );
+
+    // 3. Bound Ctrl+PrtSc down -> Ctrl up -> PrtSc up (matching bare or None) must swallow cleanly.
+    let mut st = PrtScLlState::default();
+    assert_eq!(
+        st.handle_event(true, false, Some(ctrl), t0),
+        PrtScLlAction::FireAndSwallow(ctrl)
+    );
+    assert_eq!(
+        st.handle_event(false, true, Some(bare), t0 + Duration::from_millis(300)),
+        PrtScLlAction::Swallow
+    );
+
+    // 4. KEYUP-only PrtSc (Windows suppressed KEYDOWN) must fire once and swallow KEYUP.
+    let mut st = PrtScLlState::default();
+    assert_eq!(
+        st.handle_event(false, true, Some(bare), t0),
+        PrtScLlAction::FireAndSwallow(bare)
+    );
 }

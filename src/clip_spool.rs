@@ -430,7 +430,9 @@ impl ClipSpool {
         max_spool_bytes: u64,
     ) -> Self {
         let max_entries = max_entries.max(1);
-        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+        if has_symlink_parent(&dir)
+            || std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink())
+        {
             return Self {
                 dir,
                 boot_epoch_sec,
@@ -826,7 +828,7 @@ impl ClipSpool {
                                 entry.disk_bytes = byte_len;
                             }
                         }
-                    } else {
+                    } else if matches!(storage, TextStorage::InRam(_)) {
                         entry.disk_bytes = 0;
                     }
                     text_seen += 1;
@@ -856,7 +858,7 @@ impl ClipSpool {
                                 spilled_image = true;
                             }
                         }
-                    } else {
+                    } else if matches!(storage, ImageStorage::InRamPng(_)) {
                         entry.disk_bytes = 0;
                     }
                     image_seen += 1;
@@ -1122,7 +1124,7 @@ impl ClipSpool {
                     if !seen_ids.insert(id) {
                         continue;
                     }
-                    if !is_safe_filename(&file) || !file.starts_with("txt_") {
+                    if !is_safe_filename(&file) || file != format!("txt_{id}.utf8") {
                         continue;
                     }
                     if !seen_files.insert(file.to_ascii_lowercase()) {
@@ -1185,11 +1187,17 @@ impl ClipSpool {
                     {
                         continue;
                     }
-                    if !is_safe_filename(&file) || !file.starts_with("img_") {
+                    if !is_safe_filename(&file) || file != format!("img_{id}.png") {
                         continue;
                     }
                     if !seen_files.insert(file.to_ascii_lowercase()) {
                         continue;
+                    }
+                    let expected_thumb = format!("thumb_{id}.bin");
+                    if let Some(ref tf) = thumb_file {
+                        if !is_safe_filename(tf) || *tf != expected_thumb {
+                            continue;
+                        }
                     }
                     let path = self.dir.join(&file);
                     let Some(file_len) = regular_file_len(&path) else {
@@ -1199,11 +1207,7 @@ impl ClipSpool {
                         continue;
                     }
                     self.next_id = self.next_id.max(id.saturating_add(1));
-                    let safe_tfile = thumb_file.filter(|f| {
-                        is_safe_filename(f)
-                            && f.starts_with("thumb_")
-                            && seen_files.insert(f.to_ascii_lowercase())
-                    });
+                    let safe_tfile = thumb_file.filter(|f| seen_files.insert(f.to_ascii_lowercase()));
                     if image_seen < MAX_IMAGE_IN_RAM
                         && file_len <= self.max_ram_image_png_bytes as u64
                     {
@@ -1338,20 +1342,24 @@ fn regular_file_len(path: &Path) -> Option<u64> {
     }
 }
 
+fn has_symlink_parent(dir: &Path) -> bool {
+    dir.parent().is_some_and(|parent| {
+        std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink())
+    })
+}
+
 fn is_real_non_symlink_dir(dir: &Path) -> bool {
     std::fs::symlink_metadata(dir)
         .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
 }
 
 fn ensure_safe_spool_dir(dir: &Path) -> bool {
+    if has_symlink_parent(dir) {
+        return false;
+    }
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => meta.file_type().is_dir() && !meta.file_type().is_symlink(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent() {
-                if std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return false;
-                }
-            }
             std::fs::create_dir_all(dir).is_ok() && is_real_non_symlink_dir(dir)
         }
         Err(_) => false,
@@ -2292,21 +2300,137 @@ mod tests {
         let spool = ClipSpool::with_dir(dir.clone(), boot);
         assert_eq!(
             spool.len(),
-            3,
-            "distinct IDs aliasing the same txt_ or img_ file must be deduplicated, while unique img_12 loads with its own thumb"
+            2,
+            "entries whose file or thumb_file does not match their id must be rejected on reload"
         );
         assert_eq!(spool.get_text(0).unwrap(), "unique text payload");
         let (_, w, h) = spool.get_image_bgra(1).expect("first image entry loaded");
         assert_eq!((w, h), (2, 2));
-        let (_, w2, h2) = spool.get_image_bgra(2).expect("second unique image entry loaded");
-        assert_eq!((w2, h2), (2, 2));
-        // Entry 12 must NOT have reused entry 10's aliased thumb_10.bin (0xAA) — it must regenerate from white img_12.png (0xFF).
-        match &spool[2].data {
-            ClipData::Image { thumb_pbgra, .. } => {
-                assert_eq!(&thumb_pbgra[0..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+        drop(spool);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oversized_spilled_image_retains_disk_bytes_across_push_text_and_evicts() {
+        let dir = unique_test_dir("oversized_image_retains_disk_bytes");
+        {
+            // Push an oversized image (spilled immediately to disk because PNG > 64 bytes),
+            // then push text items; the image's disk_bytes must NEVER be zeroed and must
+            // still count toward max_spool_bytes eviction!
+            let mut spool = ClipSpool::with_limits(dir.clone(), 1_000_000, 40, MAX_SPOOL_BYTES);
+            spool.max_ram_image_png_bytes = 64;
+
+            let mut state = 0x1234_5678u32;
+            let mut noisy = vec![0u8; 32 * 32 * 4];
+            for px in noisy.as_chunks_mut::<4>().0 {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                px[0] = (state & 0xFF) as u8;
+                px[1] = ((state >> 8) & 0xFF) as u8;
+                px[2] = ((state >> 16) & 0xFF) as u8;
+                px[3] = 255;
             }
-            other => panic!("expected Image for entry 12, got {other:?}"),
+            assert!(spool.push_image(32, 32, noisy, "10:00".into()));
+            let img_disk_bytes = spool.total_disk_bytes();
+            assert!(
+                img_disk_bytes > 64,
+                "oversized image must spill directly to disk with non-zero disk_bytes"
+            );
+
+            // Subsequent push_text runs enforce_tiering() while the spilled image is still at image_seen == 0.
+            assert!(spool.push_text("first note".into(), "10:01".into()));
+            assert_eq!(
+                spool.total_disk_bytes(),
+                img_disk_bytes,
+                "enforce_tiering must NOT zero disk_bytes of an already-OnDisk image"
+            );
+
+            // Lower max_spool_bytes below img_disk_bytes + 1 spilled text and push enough texts
+            // to spill a text entry; the oldest spilled image at the tail must be evicted!
+            spool.max_spool_bytes = img_disk_bytes;
+            assert!(spool.push_text("second note".into(), "10:02".into()));
+            assert!(spool.push_text("third note spilled to disk".into(), "10:03".into()));
+            assert!(
+                spool.total_disk_bytes() <= img_disk_bytes,
+                "max_spool_bytes cap must evict oldest spilled image when disk_bytes exceeds cap"
+            );
+            assert!(
+                !spool.iter().any(|e| matches!(e.data, ClipData::Image { .. })),
+                "tail oversized image must have been evicted to stay within max_spool_bytes"
+            );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_rejects_entries_with_mismatched_filename_or_thumb_id() {
+        let dir = unique_test_dir("reload_mismatched_id_files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let boot = 1_700_000_000i64;
+        std::fs::write(dir.join(BOOT_META_FILE), boot.to_string()).unwrap();
+
+        std::fs::write(dir.join("txt_99.utf8"), "mismatched text file").unwrap();
+        std::fs::write(dir.join("txt_1.utf8"), "matched text file").unwrap();
+        let png_bytes = crate::screenshot::encode_bgra_to_png(&[0xFFu8; 2 * 2 * 4], 2, 2).unwrap();
+        std::fs::write(dir.join("img_88.png"), &png_bytes).unwrap();
+        std::fs::write(dir.join("img_7.png"), &png_bytes).unwrap();
+        let thumb_pbgra = [0xAAu8; 2 * 2 * 4];
+        write_thumb_bin(&dir.join("thumb_77.bin"), 2, 2, &thumb_pbgra).unwrap();
+
+        let index = serde_json::json!({
+            "next_id": 100,
+            "entries": [
+                {
+                    "kind": "text",
+                    "id": 1,
+                    "time_str": "10:00",
+                    "preview": "good",
+                    "char_count": 17,
+                    "hash": 1,
+                    "file": "txt_1.utf8"
+                },
+                {
+                    "kind": "text",
+                    "id": 5,
+                    "time_str": "10:01",
+                    "preview": "bad txt id",
+                    "char_count": 20,
+                    "hash": 5,
+                    "file": "txt_99.utf8"
+                },
+                {
+                    "kind": "image",
+                    "id": 6,
+                    "time_str": "10:02",
+                    "width": 2,
+                    "height": 2,
+                    "hash": 6,
+                    "file": "img_88.png",
+                    "thumb_file": null
+                },
+                {
+                    "kind": "image",
+                    "id": 7,
+                    "time_str": "10:03",
+                    "width": 2,
+                    "height": 2,
+                    "hash": 7,
+                    "file": "img_7.png",
+                    "thumb_file": "thumb_77.bin"
+                }
+            ]
+        });
+        std::fs::write(dir.join(INDEX_FILE), serde_json::to_vec(&index).unwrap()).unwrap();
+
+        let spool = ClipSpool::with_dir(dir.clone(), boot);
+        assert_eq!(
+            spool.len(),
+            1,
+            "only entry with exact id-matching filename must survive reload"
+        );
+        assert_eq!(spool.get_text(0).unwrap(), "matched text file");
         drop(spool);
 
         let _ = std::fs::remove_dir_all(&dir);

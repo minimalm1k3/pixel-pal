@@ -362,7 +362,10 @@ fn compile_sprite_def(
             return Err("mirrored base sprite has empty dimensions".into());
         }
         // Share underlying palette and frame buffers via Arc with zero pixel duplication!
-        let anchor = [base.width - 1 - base.anchor[0], base.anchor[1]];
+        let anchor = [
+            (base.width - 1).saturating_sub(base.anchor[0]).clamp(-512, 512),
+            base.anchor[1].clamp(-512, 512),
+        ];
         let bounds = SpriteBounds {
             min_x: (base.width - 1 - base.bounds.max_x).max(0),
             max_x: (base.width - 1 - base.bounds.min_x).max(0),
@@ -411,7 +414,11 @@ fn compile_sprite_def(
             "sprite frame \"{first_key}\" has empty dimensions {width}x{height}"
         ));
     }
-    let anchor = def.anchor.unwrap_or([width / 2, height / 2]);
+    let raw_anchor = def.anchor.unwrap_or([width / 2, height / 2]);
+    let anchor = [
+        raw_anchor[0].clamp(-512, 512),
+        raw_anchor[1].clamp(-512, 512),
+    ];
 
     let mut local_palette: Vec<Rgba> = vec![Rgba::TRANSPARENT];
     let mut color_to_idx: HashMap<Rgba, u8> = HashMap::new();
@@ -630,10 +637,10 @@ impl CompiledSkin {
         let (rel_left, rel_right, rel_top, rel_bottom) =
             if let Some(fb) = sprites.get(&face_base_name) {
                 (
-                    fb.bounds.min_x - fb.anchor[0],
-                    fb.bounds.max_x - fb.anchor[0],
-                    fb.bounds.min_y - fb.anchor[1],
-                    fb.bounds.max_y - fb.anchor[1],
+                    fb.bounds.min_x.saturating_sub(fb.anchor[0]),
+                    fb.bounds.max_x.saturating_sub(fb.anchor[0]),
+                    fb.bounds.min_y.saturating_sub(fb.anchor[1]),
+                    fb.bounds.max_y.saturating_sub(fb.anchor[1]),
                 )
             } else {
                 (-48, 48, -36, 46)
@@ -644,6 +651,7 @@ impl CompiledSkin {
         // Head attachment: top of silhouette of frame `base`
         let attach_head = custom_attach
             .and_then(|a| a.head)
+            .map(|[x, y]| [x.clamp(-90, 90), y.clamp(-90, 90)])
             .unwrap_or([0, rel_top]);
 
         // Hand attachment: side edge of silhouette in lower third
@@ -688,7 +696,9 @@ impl CompiledSkin {
             .unwrap_or((rel_left, rel_right));
 
         let (attach_hand_left, attach_hand_right) = if let Some([hx, hy]) = custom_attach.and_then(|a| a.hand) {
-            ([-hx.abs(), hy], [hx.abs(), hy])
+            let ax = hx.saturating_abs().clamp(0, 90);
+            let ay = hy.clamp(-90, 90);
+            ([-ax, ay], [ax, ay])
         } else {
             ([computed_l_edge - 6, default_hand_y], [computed_r_edge + 6, default_hand_y])
         };
@@ -696,6 +706,7 @@ impl CompiledSkin {
         // Back attachment: center of silhouette behind body
         let attach_back = custom_attach
             .and_then(|a| a.back)
+            .map(|[x, y]| [x.clamp(-90, 90), y.clamp(-90, 90)])
             .unwrap_or([0, (rel_top + rel_bottom) / 2]);
 
         let mut motion = skin.motion.clone().unwrap_or_default();
@@ -3931,5 +3942,50 @@ mod tests {
             flip_rows_vertical_in_place(&mut actual, w, h, cy);
             assert_eq!(actual, expected, "in-place flip mismatch for cy={cy}");
         }
+    }
+
+    #[test]
+    fn extreme_anchor_and_attach_coords_do_not_overflow_or_panic() {
+        let malicious_json = r##"{
+            "id": "extreme-coords",
+            "name": "Extreme Coords",
+            "colors": { "body": "#7dd3fc" },
+            "attach": { "hand": [-2147483648, 0], "head": [-2147483648, 2147483647], "back": [2147483647, -2147483648] },
+            "sprites": {
+                "faceBase": {
+                    "keys": { "b": "body" },
+                    "anchor": [-2147483648, 0],
+                    "frames": { "base": ["bbbb", "bbbb"] }
+                },
+                "faceMirror": {
+                    "mirror": "faceBase"
+                }
+            }
+        }"##;
+
+        let val = crate::skins::validate_skin_json(malicious_json);
+        assert!(!val.valid, "out-of-range anchor and attach must fail validation");
+        assert!(
+            val.errors.iter().any(|e| e.contains("anchor")),
+            "validation must report anchor range error: {:?}",
+            val.errors
+        );
+
+        let parsed = crate::skins::parse_skin_for_preview(malicious_json, None)
+            .expect("raw preview JSON parses");
+        let compiled = CompiledSkin::try_compile(Arc::new(parsed))
+            .expect("try_compile must clamp extreme anchor/attach without panicking");
+        let fb = compiled.sprites.get("faceBase").expect("faceBase");
+        assert_eq!(fb.anchor, [-512, 0]);
+        assert_eq!(compiled.attach_hand_left, [-90, 0]);
+        assert_eq!(compiled.attach_hand_right, [90, 0]);
+        assert_eq!(compiled.attach_head, [-90, 90]);
+        assert_eq!(compiled.attach_back, [90, -90]);
+
+        let mut stage = PixelStage::new();
+        let anim = crate::motion::Animation::default();
+        let frame = fb.frame("base").unwrap();
+        anim.draw_body(&mut stage, fb, frame, STAGE_CX, STAGE_CY, 1.0, 1.0);
+        render_skin(&mut stage, &compiled, &RenderState::default());
     }
 }

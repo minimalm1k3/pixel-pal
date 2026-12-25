@@ -181,7 +181,7 @@ impl RadialMenuState {
         (1.0 + 0.14 * h) * (1.0 - 0.08 * p)
     }
 
-    /// Steps smooth high-refresh open/close/hover/press animations; returns true while visually animating or visible.
+    /// Steps smooth high-refresh open/close/hover/press animations; returns true only when visual state changed.
     pub fn step(&mut self, active: bool, dt: f32) -> bool {
         self.opening = active;
         let target = if active { 1.0 } else { 0.0 };
@@ -192,6 +192,9 @@ impl RadialMenuState {
         } else if self.progress > target {
             self.progress = (self.progress - dt * speed).max(0.0);
         }
+        let mut changed = (self.progress - prev).abs() > 0.0005
+            || (self.progress >= 1.0 && prev < 1.0)
+            || (self.progress <= 0.001 && prev > 0.001);
         if self.progress <= 0.001 {
             self.reset();
         } else {
@@ -200,16 +203,21 @@ impl RadialMenuState {
                 .iter()
                 .zip(self.hover_progress.iter_mut().zip(self.press_progress.iter_mut()))
             {
+                let prev_h = *ht;
                 let h_dir = if self.hovered_action == Some(action) { 1.0 } else { -1.0 };
                 *ht = (*ht + h_dir * dt / 0.12).clamp(0.0, 1.0);
+                if *ht != prev_h {
+                    changed = true;
+                }
+                let prev_p = *pt;
                 let p_dir = if self.pressed_action == Some(action) { 1.0 } else { -1.0 };
                 *pt = (*pt + p_dir * dt / 0.10).clamp(0.0, 1.0);
+                if *pt != prev_p {
+                    changed = true;
+                }
             }
         }
-        (self.progress - prev).abs() > 0.0005
-            || self.progress > 0.001
-            || self.hover_animating()
-            || self.press_animating()
+        changed
     }
 
     // A mouse-up from the Hub or from a previous menu must never trigger an action.
@@ -1378,4 +1386,53 @@ fn progress_one_reaches_full_targets_and_zero_hit_overlap_across_layouts() {
             }
         }
     }
+}
+
+#[test]
+fn static_open_radial_step_returns_false_once_settled() {
+    let mut menu = RadialMenuState::default();
+    let mut opened_steps = 0;
+    while menu.step(true, 0.04) {
+        opened_steps += 1;
+        assert!(opened_steps < 50, "opening radial must settle");
+    }
+    assert!((menu.progress - 1.0).abs() < 1e-6);
+    assert!(opened_steps > 0);
+    // Subsequent ticks while static open with no hover/press transitions must not force redraws.
+    assert!(!menu.step(true, 0.04));
+    assert!(!menu.step(true, 0.04));
+
+    // Tiny final snap into 1.0 must still return true, then false on the next tick.
+    menu.progress = 0.9998;
+    assert!(menu.step(true, 0.04), "final snap to 1.0 must report changed");
+    assert!(!menu.step(true, 0.04), "settled at 1.0 must report unchanged");
+
+    // Hover and press transitions return true while animating, then false once settled.
+    menu.hovered_action = Some(RadialAction::Screenshot);
+    let mut hover_steps = 0;
+    while menu.step(true, 0.04) {
+        hover_steps += 1;
+        assert!(hover_steps < 50, "hover transition must settle");
+    }
+    assert!(hover_steps > 0);
+    assert!(!menu.step(true, 0.04));
+
+    menu.pressed_action = Some(RadialAction::Screenshot);
+    let mut press_steps = 0;
+    while menu.step(true, 0.04) {
+        press_steps += 1;
+        assert!(press_steps < 50, "press transition must settle");
+    }
+    assert!(press_steps > 0);
+    assert!(!menu.step(true, 0.04));
+
+    // Closing returns true until snapping to 0.0, then false.
+    let mut close_steps = 0;
+    while menu.step(false, 0.04) {
+        close_steps += 1;
+        assert!(close_steps < 50, "closing radial must settle");
+    }
+    assert!(close_steps > 0);
+    assert_eq!(menu.progress, 0.0);
+    assert!(!menu.step(false, 0.04));
 }

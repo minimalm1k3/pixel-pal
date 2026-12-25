@@ -225,7 +225,7 @@ impl RadialVsyncPacer {
             let hwnd_raw = main_hwnd.0 as isize;
             if let Ok(handle) = std::thread::Builder::new()
                 .name("radial-vsync".into())
-                .stack_size(64 * 1024)
+                .stack_size(256 * 1024)
                 .spawn(move || {
                     use windows::Win32::Graphics::Dwm::DwmFlush;
                     let (lock, cvar) = &*state;
@@ -539,6 +539,19 @@ fn run_deferred_actions(actions: DeferredActions) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RadialLayoutKey {
+    bounds: (i32, i32, i32, i32, i32, i32),
+    dpi_bits: u32,
+    lang: i18n::Lang,
+    sys_monitor: bool,
+    dock_to_taskbar: bool,
+    away: bool,
+    top_occupied: bool,
+    bottom_occupied: bool,
+    overlay_bottom_y: Option<i32>,
+}
+
 struct AppRuntime {
     finder: cursor_finder::Finder,
     main_hwnd: HWND,
@@ -554,6 +567,7 @@ struct AppRuntime {
     radial_visible: bool,
     radial_mouse_tracked: bool,
     radial: RadialMenuState,
+    radial_layout_key: Option<RadialLayoutKey>,
     radial_last_step: Instant,
     radial_vsync: RadialVsyncPacer,
     companion: CompanionState,
@@ -973,6 +987,7 @@ pub(super) fn run() {
             radial_visible: false,
             radial_mouse_tracked: false,
             radial: RadialMenuState::default(),
+            radial_layout_key: None,
             radial_last_step: now_init,
             radial_vsync: RadialVsyncPacer::new(),
             companion,
@@ -1289,11 +1304,26 @@ impl AppRuntime {
         self.radial_vsync.set_active(self.main_hwnd, should_pace);
     }
 
+    fn current_radial_layout_key(&self) -> RadialLayoutKey {
+        RadialLayoutKey {
+            bounds: self.companion.pet_screen_bounds(),
+            dpi_bits: self.companion.dpi_scale.to_bits(),
+            lang: self.companion.lang(),
+            sys_monitor: self.companion.settings.sys_monitor_enabled,
+            dock_to_taskbar: self.companion.settings.dock_to_taskbar,
+            away: self.companion.away_started_at.is_some(),
+            top_occupied: self.companion.overlay_occupies_top(),
+            bottom_occupied: self.companion.overlay_occupies_bottom(),
+            overlay_bottom_y: self.companion.overlay_bottom_screen_y(),
+        }
+    }
+
     fn hide_radial_immediate(&mut self) {
         self.radial_mouse_tracked = false;
         self.companion.hovered_radial = false;
         self.companion.radial_bridge = false;
         self.radial.reset();
+        self.radial_layout_key = None;
         self.radial_vsync.set_active(self.main_hwnd, false);
         if self.radial_visible {
             unsafe {
@@ -1313,6 +1343,7 @@ impl AppRuntime {
         }
         let visible_now = !self.companion.is_desktop_hidden() && self.radial.progress > 0.001;
         if !visible_now {
+            self.radial_layout_key = None;
             if self.radial_visible {
                 unsafe {
                     let _ = ShowWindow(self.radial_hwnd, SW_HIDE);
@@ -1331,13 +1362,13 @@ impl AppRuntime {
                 Err(_) => return,
             }
         }
+        let layout_key = self.current_radial_layout_key();
         let radial_surf = self.radial_surf.as_mut().unwrap();
-
-        let bounds = self.companion.pet_screen_bounds();
+        let bounds = layout_key.bounds;
         let wa = win_monitor::get_monitor_work_area_for_point(bounds.0, bounds.1);
-        let top_occupied = self.companion.overlay_occupies_top();
-        let bottom_occupied = self.companion.overlay_occupies_bottom();
-        let overlay_bottom_y = self.companion.overlay_bottom_screen_y();
+        let top_occupied = layout_key.top_occupied;
+        let bottom_occupied = layout_key.bottom_occupied;
+        let overlay_bottom_y = layout_key.overlay_bottom_y;
         if self
             .radial
             .render(
@@ -1346,10 +1377,10 @@ impl AppRuntime {
                 bounds,
                 wa,
                 self.companion.dpi_scale,
-                self.companion.lang(),
-                self.companion.settings.sys_monitor_enabled,
-                self.companion.settings.dock_to_taskbar,
-                self.companion.away_started_at.is_some(),
+                layout_key.lang,
+                layout_key.sys_monitor,
+                layout_key.dock_to_taskbar,
+                layout_key.away,
                 top_occupied,
                 bottom_occupied,
                 overlay_bottom_y,
@@ -1362,6 +1393,7 @@ impl AppRuntime {
                 self.radial.win_y,
                 255,
             );
+            self.radial_layout_key = Some(layout_key);
             if !self.radial_visible {
                 unsafe {
                     let _ = ShowWindow(self.radial_hwnd, SW_SHOWNOACTIVATE);
@@ -1373,6 +1405,12 @@ impl AppRuntime {
 
     fn sync_visibility(&mut self) {
         let visible = !self.companion.is_desktop_hidden();
+        if !visible {
+            self.companion.dragging = false;
+            self.companion.drag_moved = false;
+            self.companion.hub_resizing = None;
+            self.companion.clear_companion_click_down();
+        }
         unsafe {
             let _ = ShowWindow(
                 self.main_hwnd,
@@ -2516,7 +2554,13 @@ unsafe extern "system" fn main_wnd_proc(
                         if app.companion.hud_needs_redraw || moved || radial_just_closed {
                             app.update_hud();
                         }
-                        if radial_busy || moved || radial_just_closed {
+                        let radial_layout_changed = app.radial_visible
+                            && (app.companion.hub_open
+                                || settings_ui::popup_open()
+                                || app.companion.is_desktop_hidden()
+                                || app.radial_layout_key
+                                    != Some(app.current_radial_layout_key()));
+                        if radial_busy || moved || radial_just_closed || radial_layout_changed {
                             app.update_radial();
                         }
                         if app.remote_active() {

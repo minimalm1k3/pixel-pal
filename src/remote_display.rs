@@ -1615,6 +1615,7 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, is_brows
             device_name: String,
             token: String,
             pc_name: String,
+            replaced_existing: bool,
         },
         Rejected {
             reason: &'static str,
@@ -1690,6 +1691,7 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, is_brows
                     let my_id = handle.next_session_id.fetch_add(1, Ordering::AcqRel);
                     handle.active_session_id.store(my_id, Ordering::Release);
                     handle.connected.store(true, Ordering::Release);
+                    let replaced_existing = st.connected_device.is_some();
                     st.active_client_is_pwa = is_pwa;
                     st.connected_device = Some(device_name.clone());
                     {
@@ -1706,6 +1708,7 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, is_brows
                         device_name,
                         token: st.token.clone(),
                         pc_name: st.pc_name.clone(),
+                        replaced_existing,
                     }
                 }
                 Err((reason, pin_rotated)) => AuthDecision::Rejected {
@@ -1717,13 +1720,14 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, is_brows
         }
     };
 
-    let (my_id, device_name, token, pc_name) = match decision {
+    let (my_id, device_name, token, pc_name, replaced_existing) = match decision {
         AuthDecision::Accepted {
             my_id,
             device_name,
             token,
             pc_name,
-        } => (my_id, device_name, token, pc_name),
+            replaced_existing,
+        } => (my_id, device_name, token, pc_name, replaced_existing),
         AuthDecision::Rejected {
             reason,
             close_disabled,
@@ -1756,12 +1760,7 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, is_brows
         "protocolVersion": PROTOCOL_VERSION,
     });
     if ws.send(Message::Text(ok_payload.to_string())).is_err() {
-        let mut st = lock_unpoison(&handle.shared);
-        if handle.active_session_id.load(Ordering::Acquire) == my_id {
-            handle.connected.store(false, Ordering::Release);
-            st.connected_device = None;
-            st.active_client_is_pwa = false;
-        }
+        rollback_failed_auth_ok(&handle, my_id, replaced_existing);
         return;
     }
 
@@ -1783,7 +1782,14 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, is_brows
     let mut last_rx = Instant::now();
     let mut last_ping = Instant::now();
 
-    run_client_loop(&handle, &mut ws, my_id, &mut last_rx, &mut last_ping);
+    run_client_loop(
+        &handle,
+        &mut ws,
+        my_id,
+        is_browser_origin,
+        &mut last_rx,
+        &mut last_ping,
+    );
 
     // Clean up if we are still the active session
     let emitted_disconnect = {
@@ -1804,10 +1810,68 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, is_brows
     }
 }
 
+struct DrainedOutbox {
+    kick: bool,
+    state_msg: Option<Arc<str>>,
+    hub_msg: Option<Arc<str>>,
+    frame_msg: Option<Arc<[u8]>>,
+    sounds: Vec<String>,
+}
+
+enum OutboxDrain {
+    Replaced,
+    Drained(DrainedOutbox),
+}
+
+fn drain_outbox_for_session(handle: &RemoteServerHandle, my_id: u64) -> OutboxDrain {
+    let mut ob = lock_unpoison(&handle.outbox);
+    if handle.active_session_id.load(Ordering::Acquire) != my_id {
+        return OutboxDrain::Replaced;
+    }
+    let kick = ob.kick_active;
+    if kick {
+        ob.kick_active = false;
+    }
+    let state_msg = ob.pending_state.take();
+    let hub_msg = ob.pending_hub.take();
+    let frame_msg = ob.pending_frame.take();
+    let mut sounds = Vec::new();
+    while let Some(s) = ob.pending_sounds.pop_front() {
+        sounds.push(s);
+    }
+    OutboxDrain::Drained(DrainedOutbox {
+        kick,
+        state_msg,
+        hub_msg,
+        frame_msg,
+        sounds,
+    })
+}
+
+fn rollback_failed_auth_ok(handle: &RemoteServerHandle, my_id: u64, replaced_existing: bool) {
+    let emitted_disconnect = {
+        let mut st = lock_unpoison(&handle.shared);
+        if handle.active_session_id.load(Ordering::Acquire) == my_id {
+            handle.connected.store(false, Ordering::Release);
+            st.connected_device = None;
+            st.active_client_is_pwa = false;
+            replaced_existing
+        } else {
+            false
+        }
+    };
+    if emitted_disconnect {
+        handle
+            .bus
+            .send(AppEvent::RemoteCommand(RemoteCommand::ClientDisconnected));
+    }
+}
+
 fn run_client_loop(
     handle: &RemoteServerHandle,
     ws: &mut WebSocket<PrefixedStream>,
     my_id: u64,
+    is_pwa: bool,
     last_rx: &mut Instant,
     last_ping: &mut Instant,
 ) {
@@ -1821,9 +1885,7 @@ fn run_client_loop(
         }
         let disabled_for_me = {
             let st = lock_unpoison(&handle.shared);
-            if !st.any_enabled() {
-                true
-            } else if st.active_client_is_pwa {
+            if is_pwa {
                 !st.ios_pwa_enabled
             } else {
                 !st.enabled
@@ -1837,21 +1899,20 @@ fn run_client_loop(
             break 'client_loop;
         }
 
-        // Drain outbox
-        let (kick, state_msg, hub_msg, frame_msg, sounds) = {
-            let mut ob = lock_unpoison(&handle.outbox);
-            let kick = ob.kick_active;
-            if kick {
-                ob.kick_active = false;
-            }
-            let st = ob.pending_state.take();
-            let hb = ob.pending_hub.take();
-            let fr = ob.pending_frame.take();
-            let mut snds = Vec::new();
-            while let Some(s) = ob.pending_sounds.pop_front() {
-                snds.push(s);
-            }
-            (kick, st, hb, fr, snds)
+        // Drain outbox while guarding session ownership under the outbox lock
+        let OutboxDrain::Drained(DrainedOutbox {
+            kick,
+            state_msg,
+            hub_msg,
+            frame_msg,
+            sounds,
+        }) = drain_outbox_for_session(handle, my_id)
+        else {
+            let _ = ws.close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "replaced".into(),
+            }));
+            break 'client_loop;
         };
 
         if kick {
@@ -2771,5 +2832,134 @@ mod tests {
             );
             th.join().unwrap();
         }
+    }
+
+    #[test]
+    fn replaced_session_does_not_steal_outbox_snapshots_or_kick_active() {
+        let (bus, _rx) = EventBus::new();
+        let handle = RemoteServerHandle::new(bus, true, 0, String::new(), "Test".into());
+        let old_id = 1u64;
+        let new_id = 2u64;
+        handle.active_session_id.store(new_id, Ordering::Release);
+
+        {
+            let mut ob = lock_unpoison(&handle.outbox);
+            ob.kick_active = true;
+            ob.pending_state = Some(Arc::from(r#"{"type":"state"}"#));
+            ob.pending_hub = Some(Arc::from(r#"{"type":"hub"}"#));
+            ob.pending_frame = Some(Arc::from(vec![1u8, 2, 3, 4]));
+            ob.pending_sounds
+                .push_back(r#"{"type":"sound","kind":"click"}"#.to_string());
+        }
+
+        assert!(
+            matches!(
+                drain_outbox_for_session(&handle, old_id),
+                OutboxDrain::Replaced
+            ),
+            "replaced session must get OutboxDrain::Replaced without draining outbox"
+        );
+
+        {
+            let ob = lock_unpoison(&handle.outbox);
+            assert!(
+                ob.kick_active,
+                "replaced session must not clear kick_active for the new session"
+            );
+            assert!(
+                ob.pending_state.is_some(),
+                "replaced session must not steal pending_state"
+            );
+            assert!(
+                ob.pending_hub.is_some(),
+                "replaced session must not steal pending_hub"
+            );
+            assert!(
+                ob.pending_frame.is_some(),
+                "replaced session must not steal pending_frame"
+            );
+            assert_eq!(
+                ob.pending_sounds.len(),
+                1,
+                "replaced session must not steal pending_sounds"
+            );
+        }
+
+        match drain_outbox_for_session(&handle, new_id) {
+            OutboxDrain::Drained(drained) => {
+                assert!(drained.kick);
+                assert!(drained.state_msg.is_some());
+                assert!(drained.hub_msg.is_some());
+                assert!(drained.frame_msg.is_some());
+                assert_eq!(drained.sounds.len(), 1);
+            }
+            OutboxDrain::Replaced => panic!("active session must drain its own outbox"),
+        }
+        assert!(!lock_unpoison(&handle.outbox).kick_active);
+    }
+
+    #[test]
+    fn failed_auth_ok_rollback_emits_disconnect_when_replacing_existing_session() {
+        let (bus, rx) = EventBus::new();
+        let handle = RemoteServerHandle::new(bus, true, 0, String::new(), "Test".into());
+
+        // Case 1: Fresh client (no existing session) fails auth_ok -> clears state, no ClientDisconnected
+        let id1 = 1u64;
+        handle.active_session_id.store(id1, Ordering::Release);
+        handle.connected.store(true, Ordering::Release);
+        {
+            let mut st = lock_unpoison(&handle.shared);
+            st.connected_device = Some("Phone A".into());
+            st.active_client_is_pwa = true;
+        }
+        rollback_failed_auth_ok(&handle, id1, false);
+        assert!(!handle.is_connected());
+        assert!(lock_unpoison(&handle.shared).connected_device.is_none());
+        assert!(!lock_unpoison(&handle.shared).active_client_is_pwa);
+        assert!(
+            rx.try_recv().is_err(),
+            "fresh failed auth_ok must not emit spurious ClientDisconnected"
+        );
+
+        // Case 2: Replacing client fails auth_ok while still active -> clears state AND emits ClientDisconnected
+        let id2 = 2u64;
+        handle.active_session_id.store(id2, Ordering::Release);
+        handle.connected.store(true, Ordering::Release);
+        {
+            let mut st = lock_unpoison(&handle.shared);
+            st.connected_device = Some("Phone B".into());
+            st.active_client_is_pwa = true;
+        }
+        rollback_failed_auth_ok(&handle, id2, true);
+        assert!(!handle.is_connected());
+        assert!(lock_unpoison(&handle.shared).connected_device.is_none());
+        assert!(!lock_unpoison(&handle.shared).active_client_is_pwa);
+        assert!(
+            matches!(
+                rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+                AppEvent::RemoteCommand(RemoteCommand::ClientDisconnected)
+            ),
+            "failed replacing auth_ok must emit ClientDisconnected so PC UI does not stay stuck"
+        );
+
+        // Case 3: Replacing client fails auth_ok AFTER a newer session already took over -> no-op
+        let id3 = 3u64;
+        handle.active_session_id.store(id3, Ordering::Release);
+        handle.connected.store(true, Ordering::Release);
+        {
+            let mut st = lock_unpoison(&handle.shared);
+            st.connected_device = Some("Phone C".into());
+            st.active_client_is_pwa = false;
+        }
+        rollback_failed_auth_ok(&handle, id2, true);
+        assert!(handle.is_connected());
+        assert_eq!(
+            lock_unpoison(&handle.shared).connected_device.as_deref(),
+            Some("Phone C")
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "stale failed auth_ok rollback must not clear newer session or emit ClientDisconnected"
+        );
     }
 }

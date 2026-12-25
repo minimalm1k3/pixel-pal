@@ -2896,6 +2896,87 @@ mod tests {
             "Pixelate must average checkerboard into mid-gray (bgra={mid_gray_bgra}, png={mid_gray_png})"
         );
     }
+
+    #[test]
+    fn reediting_sole_text_annotation_rebuilds_undo_chrome() {
+        use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let (bus, _rx) = EventBus::new();
+        let w = 480i32;
+        let h = 360i32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.as_chunks_mut::<4>().0 {
+            *px = [30, 40, 50, 255];
+        }
+        let cap = ScreenCapture {
+            vx: -10000,
+            vy: -10000,
+            width: w,
+            height: h,
+            bgra,
+            monitors: vec![MonitorRect { x: 0, y: 0, w, h }],
+            cursor_x: 200,
+            cursor_y: 180,
+        };
+        open_editor(HWND::default(), bus, Lang::En, cap, false).expect("open_editor");
+        let hwnd = SHOT_STATE.with(|c| c.borrow().as_ref().unwrap().hwnd);
+        let mk_lparam = |x: i32, y: i32| LPARAM(((y as u16 as isize) << 16) | (x as u16 as isize));
+
+        unsafe {
+            // Select region [40..400, 40..300]
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), mk_lparam(40, 40));
+            SendMessageW(hwnd, WM_MOUSEMOVE, WPARAM(0), mk_lparam(400, 300));
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), mk_lparam(400, 300));
+            // Select Text tool ('T' = 0x54), place and type "HELLO", commit with Enter
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x54), LPARAM(0));
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), mk_lparam(120, 140));
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), mk_lparam(120, 140));
+            for ch in b"HELLO" {
+                SendMessageW(hwnd, WM_CHAR, WPARAM(*ch as usize), LPARAM(0));
+            }
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x0D), LPARAM(0));
+        }
+        let undo_enabled_before = SHOT_STATE.with(|c| {
+            let st = c.borrow();
+            let st = st.as_ref().unwrap();
+            assert_eq!(st.annotations.len(), 1);
+            assert!(st.typing_text.is_none());
+            st.tools_panel
+                .local_hits
+                .iter()
+                .any(|h| h.action == UiAction::Undo)
+        });
+        assert!(
+            undo_enabled_before,
+            "Undo hit must be enabled when 1 committed annotation exists"
+        );
+
+        // Click the sole text annotation without dragging to pop it back into typing_text
+        unsafe {
+            SendMessageW(hwnd, WM_LBUTTONDOWN, WPARAM(0), mk_lparam(130, 148));
+            SendMessageW(hwnd, WM_LBUTTONUP, WPARAM(0), mk_lparam(130, 148));
+        }
+        let undo_enabled_after = SHOT_STATE.with(|c| {
+            let st = c.borrow();
+            let st = st.as_ref().unwrap();
+            assert_eq!(st.annotations.len(), 0);
+            assert!(st.typing_text.is_some());
+            st.tools_panel
+                .local_hits
+                .iter()
+                .any(|h| h.action == UiAction::Undo)
+        });
+        unsafe {
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+            SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
+        }
+        assert!(
+            !undo_enabled_after,
+            "Undo hit must be disabled after popping the sole text annotation back into typing_text"
+        );
+    }
 }
 
 enum EditorInput {Double,Down,Move,Up,Cancel,Wheel,Text,Key}
@@ -3238,6 +3319,7 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                             if let Annotation::Text { x: tx, y: ty, text, color, size } = st.annotations.remove(index) {
                                 st.typing_text = Some(ActiveTextEdit { x: tx, y: ty, text, color, size });
                                 st.annot_dirty = true;
+                                st.chrome_dirty = true;
                             }
                         }
                     }

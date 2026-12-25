@@ -815,8 +815,8 @@ impl Animation {
     ) {
         let [ax, ay] = sp.anchor;
         let a = self.pose;
-        let bottom = (frame.height - ay).max(1) as f32;
-        let origin = cx - ax;
+        let bottom = frame.height.saturating_sub(ay).max(1) as f32;
+        let origin = cx.saturating_sub(ax);
         let speed = if self.cue.event == "typing" {
             self.cue.speed * 11.
         } else {
@@ -832,16 +832,33 @@ impl Animation {
             lifts[x] = phase.sin() * a.wave + step.max(0.) * a.feet;
             bends[x] = a.fold * (dx * 0.12).sin();
         }
-        for y in (ay - cy).max(0)..(frame.height + 12).min(STAGE_H as i32 - cy + ay) {
-            let f = (((y - ay) as f32 / bottom - 0.36) * 1.6).clamp(0., 1.);
-            let wave = ((y - ay) as f32 * 0.11 - time * speed).sin() * a.wave;
-            for x in (origin - 24).max(0)..(origin + frame.width + 24).min(STAGE_W as i32) {
-                let ix = x - origin + ((bends[x as usize] - wave) * f).round() as i32;
-                let iy = y + (lifts[x as usize] * f).round() as i32;
+        let y_start = ay.saturating_sub(cy).max(0);
+        let y_end = frame
+            .height
+            .saturating_add(12)
+            .min((STAGE_H as i32).saturating_sub(cy).saturating_add(ay));
+        let x_start = origin.saturating_sub(24).max(0);
+        let x_end = origin
+            .saturating_add(frame.width)
+            .saturating_add(24)
+            .min(STAGE_W as i32);
+        for y in y_start..y_end {
+            let dy_anchor = y.saturating_sub(ay) as f32;
+            let f = ((dy_anchor / bottom - 0.36) * 1.6).clamp(0., 1.);
+            let wave = (dy_anchor * 0.11 - time * speed).sin() * a.wave;
+            for x in x_start..x_end {
+                let ix = x
+                    .saturating_sub(origin)
+                    .saturating_add(((bends[x as usize] - wave) * f).round() as i32);
+                let iy = y.saturating_add((lifts[x as usize] * f).round() as i32);
                 if (0..frame.width).contains(&ix) && (0..frame.height).contains(&iy) {
                     let src = sp.pixel_at(frame, ix, iy);
                     if src.3 != 0 {
-                        stage.blend_px(x, cy + y - ay, src.with_alpha(alpha))
+                        stage.blend_px(
+                            x,
+                            cy.saturating_add(y).saturating_sub(ay),
+                            src.with_alpha(alpha),
+                        )
                     }
                 }
             }

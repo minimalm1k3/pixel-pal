@@ -1414,7 +1414,13 @@ impl CompanionState {
             achievements::equipped_in(&self.achievements, achievements::EquipSlot::Head),
             self.wearing_headphones(),
         );
-        let motion_lift = self.motion.anim.pose.dy.min(0.0).round() as i32;
+        // Use a static worst-case vertical margin for the skin's movement style instead of live
+        // `motion.anim.pose.dy` so open overlays never bounce under the cursor or bust OverlayDibCache.
+        let motion_lift = match self.compiled_skin.motion.style.as_str() {
+            "floating" => -8,
+            "rigid" => 0,
+            _ => -2,
+        };
         let levitate_pad = if !self.is_effectively_asleep()
             && !self.break_reminded
             && achievements::equipped_in(&self.achievements, achievements::EquipSlot::Aura)
@@ -6597,6 +6603,7 @@ impl CompanionState {
             false
         };
 
+        let mut overlay_render_ok = true;
         if cache_hit {
             if let Some(ref cache) = self.overlay_dib_cache {
                 self.hub_rect = cache.hub_rect;
@@ -6616,20 +6623,23 @@ impl CompanionState {
 
             surf.begin_draw();
 
+            let mut hub_ok = true;
             if self.hub_open {
-                self.draw_pixel_hub(
-                    ctx,
-                    surf,
-                    w,
-                    head_top_px,
-                    feet,
-                    card_bg,
-                    card_border,
-                    card_shadow,
-                    text_primary,
-                    text_muted,
-                    accent,
-                );
+                hub_ok = self
+                    .draw_pixel_hub(
+                        ctx,
+                        surf,
+                        w,
+                        head_top_px,
+                        feet,
+                        card_bg,
+                        card_border,
+                        card_shadow,
+                        text_primary,
+                        text_muted,
+                        accent,
+                    )
+                    .is_ok();
             } else if rest.is_some() || !visible_bubbles.is_empty() {
                 let mut anchor = BubbleAnchor::Pet { head: head_top_px, feet };
                 if let Some(sec) = rest {
@@ -6673,22 +6683,28 @@ impl CompanionState {
                 );
             }
 
-            let _ = surf.end_draw_to_dib();
-            let overlay_hits = self.hit_zones[pet_hit_count..].to_vec();
-            let hover_sig = Self::compute_overlay_hover_sig(&overlay_hits, self.cursor_local);
-            let bgra = surf.copy_bgra_bytes();
-            self.overlay_dib_cache = Some(OverlayDibCache {
-                sig: overlay_sig,
-                hover_sig,
-                width: surf.width,
-                height: surf.height,
-                hit_zones: overlay_hits,
-                hub_rect: self.hub_rect,
-                hub_max_scroll: self.hub_max_scroll,
-                overlay_below_pet: self.overlay_below_pet,
-                last_top_overlay_bottom_y: self.last_top_overlay_bottom_y,
-                bgra,
-            });
+            let flush_ok = surf.end_draw_to_dib().is_ok();
+            let end_ok = hub_ok && flush_ok;
+            if end_ok {
+                let overlay_hits = self.hit_zones[pet_hit_count..].to_vec();
+                let hover_sig = Self::compute_overlay_hover_sig(&overlay_hits, self.cursor_local);
+                let bgra = surf.copy_bgra_bytes();
+                self.overlay_dib_cache = Some(OverlayDibCache {
+                    sig: overlay_sig,
+                    hover_sig,
+                    width: surf.width,
+                    height: surf.height,
+                    hit_zones: overlay_hits,
+                    hub_rect: self.hub_rect,
+                    hub_max_scroll: self.hub_max_scroll,
+                    overlay_below_pet: self.overlay_below_pet,
+                    last_top_overlay_bottom_y: self.last_top_overlay_bottom_y,
+                    bgra,
+                });
+            } else {
+                self.overlay_dib_cache = None;
+                overlay_render_ok = false;
+            }
         }
 
         // 3) Composite floating pixel-art particles & animated pet UNDERNEATH the overlay (`DstOver`).
@@ -6700,7 +6716,7 @@ impl CompanionState {
         if self.swipe_out_active {
             self.hit_zones.clear();
         }
-        self.needs_redraw = false;
+        self.needs_redraw = !overlay_render_ok;
     }
 
     fn is_hovered(&self, r: UiRect) -> bool {
@@ -6738,7 +6754,7 @@ impl CompanionState {
     }
 
     fn draw_rest_timer(
-        &self,
+        &mut self,
         ctx: &D2dContext,
         surf: &mut LayeredSurface,
         head: f32,
@@ -6758,6 +6774,13 @@ impl CompanionState {
         let y = if below { (feet + 10.0 * d).round() } else { above };
         if y + h > surf.height as f32 - 6.0 * d {
             return None;
+        }
+        if !below {
+            let bot_screen = self.win_y + (y + h + 6.0 * d).ceil() as i32;
+            self.last_top_overlay_bottom_y = Some(
+                self.last_top_overlay_bottom_y
+                    .map_or(bot_screen, |prev| prev.max(bot_screen)),
+            );
         }
         let green = ColorF::rgb(74, 222, 128);
         let tail_x = win_w * 0.5 + (self.win_x - self.main_surface_x()) as f32;
@@ -7171,7 +7194,7 @@ impl CompanionState {
         text_primary: ColorF,
         text_muted: ColorF,
         accent: ColorF,
-    ) {
+    ) -> Result<(), String> {
         let d = self.dpi_scale;
         let lang = self.lang();
         let now = Instant::now();
@@ -7208,16 +7231,16 @@ impl CompanionState {
         let fs_sec = base_fs * 0.80;
         let fs_stat = base_fs * 0.88;
 
-        let Ok(fmt_tab) = ctx.make_text_format("Consolas", fs_tab, true, false, TextAlign::Center, true, false) else { return; };
-        let Ok(fmt_meta_l) = ctx.make_text_format("Consolas", fs_meta, true, false, TextAlign::Left, true, false) else { return; };
-        let Ok(fmt_meta_t) = ctx.make_text_format("Consolas", fs_meta, false, true, TextAlign::Left, true, false) else { return; };
-        let Ok(fmt_meta_r) = ctx.make_text_format("Consolas", fs_meta, false, true, TextAlign::Right, true, false) else { return; };
-        let Ok(fmt_text) = ctx.make_text_format("Consolas", fs_text, false, false, TextAlign::Left, false, true) else { return; };
-        let Ok(fmt_empty) = ctx.make_text_format("Consolas", fs_empty, false, false, TextAlign::Center, false, true) else { return; };
-        let Ok(fmt_footer) = ctx.make_text_format("Consolas", fs_footer, true, false, TextAlign::Center, true, false) else { return; };
-        let Ok(fmt_sec) = ctx.make_text_format("Consolas", fs_sec, true, false, TextAlign::Left, true, false) else { return; };
-        let Ok(fmt_stat_l) = ctx.make_text_format("Consolas", fs_stat, false, false, TextAlign::Left, true, false) else { return; };
-        let Ok(fmt_stat_r) = ctx.make_text_format("Consolas", fs_stat, true, false, TextAlign::Right, true, false) else { return; };
+        let fmt_tab = ctx.make_text_format("Consolas", fs_tab, true, false, TextAlign::Center, true, false)?;
+        let fmt_meta_l = ctx.make_text_format("Consolas", fs_meta, true, false, TextAlign::Left, true, false)?;
+        let fmt_meta_t = ctx.make_text_format("Consolas", fs_meta, false, true, TextAlign::Left, true, false)?;
+        let fmt_meta_r = ctx.make_text_format("Consolas", fs_meta, false, true, TextAlign::Right, true, false)?;
+        let fmt_text = ctx.make_text_format("Consolas", fs_text, false, false, TextAlign::Left, false, true)?;
+        let fmt_empty = ctx.make_text_format("Consolas", fs_empty, false, false, TextAlign::Center, false, true)?;
+        let fmt_footer = ctx.make_text_format("Consolas", fs_footer, true, false, TextAlign::Center, true, false)?;
+        let fmt_sec = ctx.make_text_format("Consolas", fs_sec, true, false, TextAlign::Left, true, false)?;
+        let fmt_stat_l = ctx.make_text_format("Consolas", fs_stat, false, false, TextAlign::Left, true, false)?;
+        let fmt_stat_r = ctx.make_text_format("Consolas", fs_stat, true, false, TextAlign::Right, true, false)?;
 
         // --- 1. Pre-measure header & footer chrome BEFORE sizing card_h so tabs/list NEVER overflow ---
         let notifs_lbl = if self.notif_history.is_empty() {
@@ -8351,7 +8374,7 @@ impl CompanionState {
 
         // Blit visible clipboard thumbnails directly into DIB after flushing D2D (zero CopyFromMemory!)
         if !pending_thumbs.is_empty() {
-            let _ = surf.end_draw_to_dib();
+            surf.end_draw_to_dib()?;
             let clip = Some([inner_x, list_y, inner_x + item_w, list_bottom]);
             for (clip_idx, ox, oy, dw, dh) in pending_thumbs {
                 if let Some(item) = self.clip_history.get(clip_idx) {
@@ -8377,6 +8400,7 @@ impl CompanionState {
                 }
             }
         }
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10323,6 +10347,17 @@ impl CompanionState {
         } else {
             "coding".to_string()
         };
+        let today_key = crate::smoke_timer::active_date_key(chrono::Local::now());
+        let smoke_stale = !self.smoke_timer.data.day.is_empty()
+            && self.smoke_timer.data.day < today_key;
+        let (smoke_smoked, smoke_skipped) = if smoke_stale {
+            (0, 0)
+        } else {
+            (
+                self.smoke_timer.data.smoked_today,
+                self.smoke_timer.data.skipped_today,
+            )
+        };
         DailyWrappedInput {
             lang,
             date_label,
@@ -10335,15 +10370,22 @@ impl CompanionState {
             avg_cpm: avg_cpm(today),
             night_work_sec: self.achievements.today.night_work_sec,
             smoke_enabled: self.settings.smoke_timer_enabled,
-            smoke_smoked: self.smoke_timer.data.smoked_today,
+            smoke_smoked,
             smoke_limit: self.settings.smoke_daily_limit,
-            smoke_skipped: self.smoke_timer.data.skipped_today,
+            smoke_skipped,
         }
     }
 
     pub fn copy_daily_wrapped_card(&mut self) {
         let now = Instant::now();
         let lang = self.lang();
+        self.smoke_timer.roll_day_if_needed(
+            chrono::Local::now(),
+            self.settings.smoke_timer_enabled,
+            self.settings.smoke_daily_limit,
+            self.settings.smoke_wake_hour,
+            self.settings.smoke_sleep_hour,
+        );
         let input = self.build_daily_wrapped_input();
         let equipped = EquippedSlots::from_map(&self.achievements.equipped);
         let (bgra, w, h) = viral_cards::render_daily_wrapped_bgra(&self.compiled_skin, &equipped, &input);
@@ -11496,4 +11538,102 @@ fn docked_pet_never_hangs_in_mid_air_and_falls_to_taskbar() {
     comp.tick(wa, (100, 100), 0);
     assert!(!comp.flying, "wall-stuck pet must stay stuck to wall");
     assert_eq!(comp.win_y, docked_y - 260);
+}
+
+#[test]
+fn head_top_and_overlay_dib_cache_stay_invariant_across_motion_ticks() {
+    let monitor = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 };
+    let work = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+    let wa = MonitorWorkArea { monitor, work };
+
+    for skin_id in ["friendly-ghost", "clawd"] {
+        let ctx = D2dContext::new().expect("D2dContext::new");
+        let (bus, _rx) = EventBus::new();
+        let mut settings = AppSettings::default();
+        settings.active_skin_id = skin_id.to_string();
+        settings.sound_enabled = false;
+        settings.memory.consent = Some(true);
+        let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+        comp.bubbles.clear();
+        let mut surf = LayeredSurface::new(&ctx, comp.win_w, comp.win_h).expect("LayeredSurface::new");
+
+        comp.show_bubble(BubbleState {
+            badge: "Test".to_string(),
+            title: String::new(),
+            text: "Steady overlay".to_string(),
+            color_swatch: None,
+            accent_border: None,
+            actions: vec![],
+            copyable_text: None,
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: None,
+            is_break: false,
+            id: 42,
+        });
+
+        let initial_head_top = comp.head_top_virtual_y();
+        comp.render_main(&ctx, &mut surf);
+        assert_eq!(ctx.draw_count(), 1, "{skin_id}: initial render draws overlay once");
+        assert!(comp.overlay_dib_cache.is_some());
+
+        let mut min_dy = comp.motion.anim.pose.dy;
+        let mut max_dy = comp.motion.anim.pose.dy;
+        let mut t = Instant::now();
+        for _ in 0..30 {
+            t += Duration::from_millis(50);
+            comp.motion_tick(wa, (400, 400), 0, t, 0.05);
+            min_dy = min_dy.min(comp.motion.anim.pose.dy);
+            max_dy = max_dy.max(comp.motion.anim.pose.dy);
+            assert_eq!(
+                comp.head_top_virtual_y(),
+                initial_head_top,
+                "{skin_id}: head_top_virtual_y must stay invariant across animated motion frames"
+            );
+            comp.render_main(&ctx, &mut surf);
+        }
+        assert!(
+            (max_dy - min_dy).abs() > 0.1,
+            "{skin_id}: expected animated pose.dy variation during motion_tick (min={min_dy}, max={max_dy})"
+        );
+        assert_eq!(
+            ctx.draw_count(),
+            1,
+            "{skin_id}: OverlayDibCache must keep hitting across animated pet frames"
+        );
+    }
+}
+
+#[test]
+fn rest_timer_above_pet_records_top_overlay_bottom_y_and_wrapped_rolls_stale_smoke() {
+    let ctx = D2dContext::new().expect("D2dContext::new");
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    settings.memory.consent = Some(true);
+    settings.smoke_timer_enabled = true;
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+    comp.bubbles.clear();
+    comp.last_wa = MonitorWorkArea {
+        monitor: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+        work: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 },
+    };
+    comp.win_x = 800;
+    comp.win_y = 500;
+    comp.away_started_at = Some(Instant::now() - Duration::from_secs(90));
+    let mut surf = LayeredSurface::new(&ctx, comp.win_w, comp.win_h).expect("LayeredSurface::new");
+    comp.render_main(&ctx, &mut surf);
+    assert!(
+        comp.last_top_overlay_bottom_y.is_some(),
+        "draw_rest_timer placed above pet must record last_top_overlay_bottom_y"
+    );
+
+    // Stale yesterday smoke counts must not leak into DailyWrappedInput.
+    comp.smoke_timer.data.day = "2020-01-01".to_string();
+    comp.smoke_timer.data.smoked_today = 9;
+    comp.smoke_timer.data.skipped_today = 4;
+    let wrapped = comp.build_daily_wrapped_input();
+    assert_eq!(wrapped.smoke_smoked, 0);
+    assert_eq!(wrapped.smoke_skipped, 0);
 }

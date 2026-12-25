@@ -1196,32 +1196,91 @@ fn execute_media_action_blocking(parsed: MediaAction) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
+const MAX_IN_FLIGHT_MEDIA_CTRL: usize = 2;
+#[cfg(windows)]
+static IN_FLIGHT_MEDIA_CTRL: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(windows)]
+struct MediaCtrlSlotGuard;
+
+#[cfg(windows)]
+impl MediaCtrlSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut cur = IN_FLIGHT_MEDIA_CTRL.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_IN_FLIGHT_MEDIA_CTRL {
+                return None;
+            }
+            match IN_FLIGHT_MEDIA_CTRL.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MediaCtrlSlotGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_MEDIA_CTRL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+#[cfg(windows)]
+struct MediaCtrlComGuard(bool);
+
+#[cfg(windows)]
+impl MediaCtrlComGuard {
+    fn init_mta() -> Self {
+        let owned = unsafe {
+            let hr = windows::Win32::System::Com::CoInitializeEx(
+                None,
+                windows::Win32::System::Com::COINIT_MULTITHREADED,
+            );
+            hr == windows::Win32::Foundation::S_OK
+                || hr == windows::Win32::Foundation::S_FALSE
+        };
+        Self(owned)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for MediaCtrlComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                windows::Win32::System::Com::CoUninitialize();
+            }
+        }
+    }
+}
+
 /// Dispatches SMTC media control onto a short-lived worker thread with a brief timeout so
 /// WinRT `.get()` never blocks the STA UI thread if a browser media endpoint hangs.
 #[cfg(windows)]
 pub fn control_media(action: &str) -> Result<(), String> {
     let parsed = parse_media_action(action)
         .ok_or_else(|| format!("Unknown media action: {action}"))?;
+    let Some(slot_guard) = MediaCtrlSlotGuard::try_acquire() else {
+        return Err("Too many concurrent media control requests".to_string());
+    };
 
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::Builder::new()
         .name("media-ctrl".into())
         .stack_size(256 * 1024)
         .spawn(move || {
-            let com_owned = unsafe {
-                let hr = windows::Win32::System::Com::CoInitializeEx(
-                    None,
-                    windows::Win32::System::Com::COINIT_MULTITHREADED,
-                );
-                hr == windows::Win32::Foundation::S_OK
-                    || hr == windows::Win32::Foundation::S_FALSE
-            };
+            let _slot = slot_guard;
+            let _com = MediaCtrlComGuard::init_mta();
             let res = execute_media_action_blocking(parsed);
-            if com_owned {
-                unsafe {
-                    windows::Win32::System::Com::CoUninitialize();
-                }
-            }
             let _ = tx.send(res);
         })
         .map_err(|e| format!("Failed to spawn media control worker: {e}"))?;
@@ -1691,6 +1750,21 @@ mod tests {
             sid.starts_with("S-1-"),
             "expected Windows SID starting with S-1-, got {sid}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn media_ctrl_slot_guard_caps_concurrency() {
+        let g1 = MediaCtrlSlotGuard::try_acquire().expect("slot 1");
+        let g2 = MediaCtrlSlotGuard::try_acquire().expect("slot 2");
+        assert!(
+            MediaCtrlSlotGuard::try_acquire().is_none(),
+            "must cap concurrent media-ctrl workers at MAX_IN_FLIGHT_MEDIA_CTRL"
+        );
+        drop(g1);
+        let g3 = MediaCtrlSlotGuard::try_acquire().expect("slot freed after drop");
+        drop(g2);
+        drop(g3);
     }
 }
 

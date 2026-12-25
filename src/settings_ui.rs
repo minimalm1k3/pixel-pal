@@ -628,6 +628,7 @@ pub fn open_or_focus(
         return;
     }
 
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut settings = shared_settings.lock().unwrap().clone();
     #[cfg(windows)]
     {
@@ -771,6 +772,10 @@ pub fn open_or_focus(
         if !is_files && slot.with_borrow_mut(|slot| {
             if let Some(win) = slot {
                 if let Some(t)=tab { win.navigate(t,None); win.sync_preview_flag(); }
+                win.settings = shared_settings.lock().unwrap().clone();
+                win.last_synced_scale = win.settings.scale;
+                win.ignored_apps_text = win.settings.ignored_apps.join(", ");
+                win.daily_stats = DailyStatsStore::load().data;
                 win.personal.focus=true;
                 win.dirty=true;
                 return true;
@@ -3254,18 +3259,12 @@ impl SettingsWindow {
             self.apply_studio_skin_name_to_json();
         }
         if json_changed {
-            if self.studio_json.trim().is_empty() {
-                self.studio_name_edited = false;
-                self.studio_skin_name.clear();
-                self.revalidate_studio();
-            } else if self.studio_name_edited && !self.studio_skin_name.trim().is_empty() {
-                self.apply_studio_skin_name_to_json();
-            } else {
-                self.revalidate_studio();
-                self.sync_studio_name_from_json();
-            }
+            self.on_studio_json_changed();
         }
         if do_save_skin {
+            if self.studio_name_edited && !self.studio_skin_name.trim().is_empty() {
+                self.apply_studio_skin_name_to_json();
+            }
             let res = validate_skin_json(&self.studio_json);
             if res.valid {
                 if let Some(skin) = res.skin {
@@ -3290,24 +3289,50 @@ impl SettingsWindow {
         }
     }
 
+    fn strip_markdown_json_fence(raw: &str) -> &str {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("```") {
+            if let Some(first_nl) = trimmed.find('\n') {
+                let after_open = &trimmed[first_nl + 1..];
+                if let Some(close_idx) = after_open.rfind("```") {
+                    return after_open[..close_idx].trim();
+                }
+            }
+        }
+        trimmed
+    }
+
+    fn on_studio_json_changed(&mut self) {
+        self.studio_name_edited = false;
+        if self.studio_json.trim().is_empty() {
+            self.studio_skin_name.clear();
+            self.revalidate_studio();
+        } else {
+            self.revalidate_studio();
+            self.sync_studio_name_from_json();
+        }
+    }
+
     fn sync_studio_name_from_json(&mut self) {
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(&self.studio_json) {
+        let cleaned = Self::strip_markdown_json_fence(&self.studio_json);
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(cleaned) {
             if let Some(name) = val.get("name").and_then(|v| v.as_str()) {
                 self.studio_skin_name = name.to_string();
                 return;
             }
         }
-        if self.studio_json.trim().is_empty() {
+        if cleaned.is_empty() {
             self.studio_skin_name.clear();
         }
     }
 
     fn apply_studio_skin_name_to_json(&mut self) {
         let trimmed = self.studio_skin_name.trim().to_string();
-        if self.studio_json.trim().is_empty() || trimmed.is_empty() {
+        let cleaned = Self::strip_markdown_json_fence(&self.studio_json);
+        if cleaned.is_empty() || trimmed.is_empty() {
             return;
         }
-        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&self.studio_json) {
+        if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(cleaned) {
             if let Some(obj) = val.as_object_mut() {
                 obj.insert(
                     "name".to_string(),
@@ -4187,44 +4212,94 @@ impl SettingsWindow {
                         if self.settings.disable_system_prtsc {
                             match crate::win_monitor::set_system_prtsc_disabled(true) {
                                 Ok(()) => {
-                                    self.settings.screenshot_hotkey = "PrintScreen".to_string();
-                                    self.settings.screenshot_full_hotkey = "Ctrl+PrintScreen".to_string();
-                                    // Commit settings FIRST so shared_settings has PrintScreen before any timer tick.
-                                    self.commit_settings();
+                                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                                        MOD_CONTROL, MOD_NOREPEAT,
+                                    };
                                     let main_hwnd = self.bus.main_hwnd();
-                                    let _ = crate::screenshot::bind_shortcut(
-                                        main_hwnd,
-                                        crate::screenshot::HOTKEY_ID_FULL,
-                                        "Ctrl+PrintScreen",
-                                    );
+                                    let prtsc_region = Some((MOD_NOREPEAT, 0x2C));
+                                    let prtsc_full = Some((MOD_NOREPEAT | MOD_CONTROL, 0x2C));
+                                    // Unbind swapped/conflicting old slots first so they cannot block each other.
+                                    if crate::screenshot::parse_hotkey(&self.settings.screenshot_hotkey)
+                                        == prtsc_full
+                                        && crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_REGION,
+                                            "",
+                                        )
+                                    {
+                                        self.settings.screenshot_hotkey.clear();
+                                    }
+                                    if crate::screenshot::parse_hotkey(
+                                        &self.settings.screenshot_full_hotkey,
+                                    ) == prtsc_region
+                                        && crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_FULL,
+                                            "",
+                                        )
+                                    {
+                                        self.settings.screenshot_full_hotkey.clear();
+                                    }
+                                    let mut region_ok = false;
+                                    let mut full_ok = false;
                                     // Windows 11 explorer.exe releases VK_SNAPSHOT asynchronously (~30-250ms)
                                     // after WM_SETTINGCHANGE("Keyboard"); micro-retry up to 250ms to claim
                                     // native kernel RegisterHotKey immediately instead of leaving WH_KEYBOARD_LL active.
                                     for attempt in 0..10 {
-                                        let _ = crate::screenshot::bind_shortcut(
-                                            main_hwnd,
-                                            crate::screenshot::HOTKEY_ID_REGION,
-                                            "PrintScreen",
-                                        );
-                                        if crate::screenshot::is_prtsc_ll_active() {
-                                            let _ = crate::screenshot::bind_shortcut(
+                                        if !region_ok || crate::screenshot::is_prtsc_ll_active() {
+                                            region_ok = crate::screenshot::bind_shortcut(
+                                                main_hwnd,
+                                                crate::screenshot::HOTKEY_ID_REGION,
+                                                "PrintScreen",
+                                            );
+                                        }
+                                        if !full_ok || crate::screenshot::is_prtsc_ll_active() {
+                                            full_ok = crate::screenshot::bind_shortcut(
                                                 main_hwnd,
                                                 crate::screenshot::HOTKEY_ID_FULL,
                                                 "Ctrl+PrintScreen",
                                             );
                                         }
-                                        if !crate::screenshot::is_prtsc_ll_active() {
+                                        if region_ok
+                                            && full_ok
+                                            && !crate::screenshot::is_prtsc_ll_active()
+                                        {
                                             break;
                                         }
                                         if attempt < 9 {
                                             std::thread::sleep(Duration::from_millis(25));
                                         }
                                     }
-                                    self.set_toast(i18n::tr(
-                                        lang,
-                                        "Системный PrtSc отключён: назначены PrtSc и Ctrl + PrtSc",
-                                        "System PrtSc disabled: bound PrtSc and Ctrl + PrtSc",
-                                    ));
+                                    if region_ok {
+                                        self.settings.screenshot_hotkey = "PrintScreen".to_string();
+                                    }
+                                    if full_ok {
+                                        self.settings.screenshot_full_hotkey =
+                                            "Ctrl+PrintScreen".to_string();
+                                    }
+                                    self.commit_settings();
+                                    self.set_toast(match (region_ok, full_ok) {
+                                        (true, true) => i18n::tr(
+                                            lang,
+                                            "Системный PrtSc отключён: назначены PrtSc и Ctrl + PrtSc",
+                                            "System PrtSc disabled: bound PrtSc and Ctrl + PrtSc",
+                                        ),
+                                        (true, false) => i18n::tr(
+                                            lang,
+                                            "Системный PrtSc отключён: назначен PrtSc, но Ctrl + PrtSc занят",
+                                            "System PrtSc disabled: bound PrtSc, but Ctrl + PrtSc is unavailable",
+                                        ),
+                                        (false, true) => i18n::tr(
+                                            lang,
+                                            "Системный PrtSc отключён: назначен Ctrl + PrtSc, но PrtSc занят",
+                                            "System PrtSc disabled: bound Ctrl + PrtSc, but PrtSc is unavailable",
+                                        ),
+                                        (false, false) => i18n::tr(
+                                            lang,
+                                            "Системный PrtSc отключён, но не удалось назначить PrtSc и Ctrl + PrtSc",
+                                            "System PrtSc disabled, but failed to bind PrtSc and Ctrl + PrtSc",
+                                        ),
+                                    });
                                 }
                                 Err(err) => {
                                     self.settings.disable_system_prtsc =
@@ -4242,8 +4317,10 @@ impl SettingsWindow {
                                         MOD_CONTROL, MOD_NOREPEAT,
                                     };
                                     let main_hwnd = self.bus.main_hwnd();
-                                    let mut reverted = false;
-                                    let mut bind_failed = false;
+                                    let mut region_reset_default = false;
+                                    let mut region_unbound = false;
+                                    let mut full_unbound = false;
+                                    let mut unbind_failed = false;
                                     if crate::screenshot::parse_hotkey(&self.settings.screenshot_hotkey)
                                         == Some((MOD_NOREPEAT, 0x2C))
                                     {
@@ -4253,38 +4330,61 @@ impl SettingsWindow {
                                             "Alt+Shift+S",
                                         ) {
                                             self.settings.screenshot_hotkey = "Alt+Shift+S".to_string();
-                                            reverted = true;
+                                            region_reset_default = true;
+                                        } else if crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_REGION,
+                                            "",
+                                        ) {
+                                            self.settings.screenshot_hotkey.clear();
+                                            region_unbound = true;
                                         } else {
-                                            bind_failed = true;
+                                            unbind_failed = true;
                                         }
                                     }
-                                    if crate::screenshot::parse_hotkey(
-                                        &self.settings.screenshot_full_hotkey,
-                                    ) == Some((MOD_NOREPEAT | MOD_CONTROL, 0x2C))
-                                    {
+                                    if matches!(
+                                        crate::screenshot::parse_hotkey(
+                                            &self.settings.screenshot_full_hotkey,
+                                        ),
+                                        Some((m, 0x2C))
+                                            if m == (MOD_NOREPEAT | MOD_CONTROL)
+                                                || m == MOD_NOREPEAT
+                                    ) {
                                         if crate::screenshot::bind_shortcut(
                                             main_hwnd,
                                             crate::screenshot::HOTKEY_ID_FULL,
                                             "",
                                         ) {
                                             self.settings.screenshot_full_hotkey.clear();
-                                            reverted = true;
+                                            full_unbound = true;
                                         } else {
-                                            bind_failed = true;
+                                            unbind_failed = true;
                                         }
                                     }
                                     self.commit_settings();
-                                    self.set_toast(if bind_failed {
+                                    self.set_toast(if unbind_failed {
                                         i18n::tr(
                                             lang,
-                                            "Системный PrtSc восстановлен, но не удалось переназначить хоткей скриншота",
-                                            "System PrtSc restored, but failed to rebind screenshot hotkey",
+                                            "Системный PrtSc восстановлен, но не удалось освободить хоткей скриншота",
+                                            "System PrtSc restored, but failed to release screenshot hotkey",
                                         )
-                                    } else if reverted {
+                                    } else if region_unbound {
+                                        i18n::tr(
+                                            lang,
+                                            "Системный PrtSc восстановлен; PrtSc отвязан (Alt + Shift + S занят)",
+                                            "System PrtSc restored; PrintScreen unbound (Alt + Shift + S is unavailable)",
+                                        )
+                                    } else if region_reset_default {
                                         i18n::tr(
                                             lang,
                                             "Системный PrtSc восстановлен; хоткей области сброшен на Alt + Shift + S",
                                             "System PrtSc restored; area hotkey reset to Alt + Shift + S",
+                                        )
+                                    } else if full_unbound {
+                                        i18n::tr(
+                                            lang,
+                                            "Системный PrtSc восстановлен; Ctrl + PrtSc отвязан",
+                                            "System PrtSc restored; Ctrl + PrtSc unbound",
                                         )
                                     } else {
                                         i18n::tr(
@@ -9539,6 +9639,36 @@ mod tests {
         win.apply_studio_skin_name_to_json();
         let parsed: serde_json::Value = serde_json::from_str(&win.studio_json).unwrap();
         assert_eq!(parsed.get("name").and_then(|v| v.as_str()), Some("Кибер Кот"));
+
+        // 1b. Markdown-fenced ```json syncs studio_skin_name, and editing JSON does NOT overwrite or reformat the buffer.
+        let compact_fenced = format!(
+            "```json\n{}\n```",
+            include_str!("../skins/clawd.json").trim()
+        );
+        win.studio_name_edited = true;
+        win.studio_skin_name = "Edited Before Paste".to_string();
+        win.studio_json = compact_fenced.clone();
+        win.on_studio_json_changed();
+        assert!(
+            !win.studio_name_edited,
+            "editing JSON must reset studio_name_edited"
+        );
+        assert_eq!(
+            win.studio_json, compact_fenced,
+            "editing JSON must never reformat or overwrite the user's buffer"
+        );
+        assert_eq!(
+            win.studio_skin_name, "Clawd",
+            "fenced ```json must still populate studio_skin_name"
+        );
+        // Editing the name field on fenced JSON still strips fences and updates the name.
+        win.studio_skin_name = "Fenced Cat".to_string();
+        win.apply_studio_skin_name_to_json();
+        let reparsed: serde_json::Value = serde_json::from_str(&win.studio_json).unwrap();
+        assert_eq!(
+            reparsed.get("name").and_then(|v| v.as_str()),
+            Some("Fenced Cat")
+        );
 
         // 2. Render Skins, Studio, Wardrobe, Achievements (expanded), and Breaks (disabled & enabled Smoke Timer)
         // at both narrow 680px and default 940px widths; also verify studio_compiled is lazy & dropped off Studio tab.

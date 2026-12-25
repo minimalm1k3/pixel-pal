@@ -679,6 +679,7 @@ pub(crate) fn encode_png_bytes_streaming(
     let info = reader.info();
     let w = info.width;
     let h = info.height;
+    let interlaced = info.interlaced;
     let (color_type, _) = reader.output_color_type();
     if !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
         return None;
@@ -686,35 +687,61 @@ pub(crate) fn encode_png_bytes_streaming(
     if (w as u64).checked_mul(h as u64)? > 36_000_000 {
         return None;
     }
-    if !matches!(
-        color_type,
-        png::ColorType::Rgba
-            | png::ColorType::Rgb
-            | png::ColorType::GrayscaleAlpha
-            | png::ColorType::Grayscale
-    ) {
-        return None;
-    }
+    let bpp: usize = match color_type {
+        png::ColorType::Rgba => 4,
+        png::ColorType::Rgb => 3,
+        png::ColorType::GrayscaleAlpha => 2,
+        png::ColorType::Grayscale => 1,
+        _ => return None,
+    };
 
     let mut thumb = crate::clip_spool::StreamingThumbBuilder::new(w, h);
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
     hash = fnv1a_step(hash, &w.to_le_bytes());
     hash = fnv1a_step(hash, &h.to_le_bytes());
     let row_hash_step = (h / 64).max(1);
-    let mut y = 0u32;
-    while let Some(row) = reader.next_row().ok()? {
-        if y >= h {
-            break;
+    if interlaced {
+        const MAX_INTERLACED_BUF_BYTES: usize = 64 * 1024 * 1024;
+        let row_bytes = (w as usize).checked_mul(bpp)?;
+        let expected_bytes = row_bytes.checked_mul(h as usize)?;
+        let buf_len = reader.output_buffer_size();
+        if buf_len == 0
+            || buf_len > MAX_INTERLACED_BUF_BYTES
+            || expected_bytes > MAX_INTERLACED_BUF_BYTES
+            || buf_len < expected_bytes
+        {
+            return None;
         }
-        let data = row.data();
-        thumb.push_row_png(y, data, color_type);
-        if y.is_multiple_of(row_hash_step) || y + 1 == h {
-            hash = fnv1a_step(hash, data);
+        let mut frame_buf = vec![0u8; buf_len];
+        let out_info = reader.next_frame(&mut frame_buf).ok()?;
+        let frame_bytes = &frame_buf[..out_info.buffer_size()];
+        if frame_bytes.len() < expected_bytes {
+            return None;
         }
-        y += 1;
-    }
-    if y != h {
-        return None;
+        for y in 0..h {
+            let start = (y as usize) * row_bytes;
+            let row_slice = &frame_bytes[start..start + row_bytes];
+            thumb.push_row_png(y, row_slice, color_type);
+            if y.is_multiple_of(row_hash_step) || y + 1 == h {
+                hash = fnv1a_step(hash, row_slice);
+            }
+        }
+    } else {
+        let mut y = 0u32;
+        while let Some(row) = reader.next_row().ok()? {
+            if y >= h {
+                break;
+            }
+            let data = row.data();
+            thumb.push_row_png(y, data, color_type);
+            if y.is_multiple_of(row_hash_step) || y + 1 == h {
+                hash = fnv1a_step(hash, data);
+            }
+            y += 1;
+        }
+        if y != h {
+            return None;
+        }
     }
 
     let (thumb_pbgra, thumb_w, thumb_h) = thumb.finish();
@@ -1445,12 +1472,20 @@ fn is_sensitive_key_name(raw_key: &str) -> bool {
         "PASSWD",
         "SECRET",
         "SECRETKEY",
+        "SECRETACCESSKEY",
         "CLIENTSECRET",
         "APIKEY",
+        "APITOKEN",
         "ACCESSTOKEN",
         "AUTHTOKEN",
         "REFRESHTOKEN",
+        "BOTTOKEN",
+        "SESSIONTOKEN",
+        "GITHUBTOKEN",
+        "BEARERTOKEN",
         "PRIVATEKEY",
+        "SIGNINGKEY",
+        "ENCRYPTIONKEY",
         "DATABASEURL",
     ];
     SENSITIVE_SUFFIXES
@@ -1492,7 +1527,9 @@ fn is_sensitive_assignment_line(line: &str) -> bool {
             continue;
         }
 
-        if matches!(b, b'"' | b'\'' | b'`') {
+        if matches!(b, b'"' | b'`')
+            || (b == b'\'' && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric()))
+        {
             in_quote = Some(b);
             i += 1;
             continue;
@@ -1582,7 +1619,8 @@ fn is_sensitive_assignment_line(line: &str) -> bool {
             (s[val_start..j].trim(), j)
         };
 
-        if is_sensitive_key_name(lhs)
+        let lhs_sensitive = is_sensitive_key_name(lhs);
+        if lhs_sensitive
             && !val.is_empty()
             && !matches!(val, "{" | "[")
             && !is_placeholder_value(val)
@@ -1590,7 +1628,11 @@ fn is_sensitive_assignment_line(line: &str) -> bool {
             return true;
         }
 
-        i = next_i.max(i + 1);
+        i = if lhs_sensitive {
+            next_i.max(i + 1)
+        } else {
+            i + 1
+        };
     }
 
     false
@@ -1655,6 +1697,10 @@ fn scan_auth_header_line(line: &str) -> Option<SecretKind> {
             "basic ".len()
         } else if rest_low.starts_with("token ") {
             "token ".len()
+        } else if rest_low.starts_with("apikey ") {
+            "apikey ".len()
+        } else if rest_low.starts_with("api-key ") {
+            "api-key ".len()
         } else {
             continue;
         };
@@ -1698,6 +1744,58 @@ fn scan_auth_header_line(line: &str) -> Option<SecretKind> {
             found_jwt = true;
         } else if is_plausible_bearer_token(tok) {
             return Some(SecretKind::ApiKey);
+        }
+    }
+
+    // 3. Scan API-key / auth-token HTTP headers (plain, curl-quoted, or JSON-quoted).
+    const KEY_HEADERS: &[&str] = &["x-api-key", "x-auth-token", "api-key"];
+    for hdr in KEY_HEADERS {
+        let mut hdr_from = 0usize;
+        while let Some(rel) = low[hdr_from..].find(hdr) {
+            let pos = hdr_from + rel;
+            let end = pos + hdr.len();
+            hdr_from = end;
+
+            let boundary_before = pos == 0
+                || !(bytes[pos - 1].is_ascii_alphanumeric()
+                    || matches!(bytes[pos - 1], b'_' | b'-'));
+            if !boundary_before {
+                continue;
+            }
+
+            let mut j = end;
+            if j < bytes.len() && matches!(bytes[j], b'"' | b'\'' | b'`') {
+                j += 1;
+            }
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j >= bytes.len() || bytes[j] != b':' {
+                continue;
+            }
+            j += 1;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_whitespace() || matches!(bytes[j], b'"' | b'\'' | b'`'))
+            {
+                j += 1;
+            }
+
+            let tok_part = &line[j..];
+            let tok_end = tok_part
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | '}' | ']')
+                })
+                .unwrap_or(tok_part.len());
+            let tok = &tok_part[..tok_end];
+            if tok.len() < 8 || is_placeholder_value(tok) {
+                continue;
+            }
+            if is_raw_jwt_token(tok) {
+                found_jwt = true;
+            } else {
+                return Some(SecretKind::ApiKey);
+            }
         }
     }
 
@@ -3033,6 +3131,91 @@ mod dib_tests {
         assert_eq!(&encoded.thumb_pbgra[br..br + 4], &[0, 255, 0, 255]);
     }
 
+    #[test]
+    fn encode_png_bytes_streaming_decodes_adam7_interlaced_png() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use std::io::Write as _;
+
+        let w = 16u32;
+        let h = 16u32;
+        // Build a valid Adam7-interlaced 16x16 RGBA PNG: top half Red, bottom half Blue.
+        let passes: [(u32, u32, u32, u32); 7] = [
+            (0, 8, 0, 8),
+            (4, 8, 0, 8),
+            (0, 4, 4, 8),
+            (2, 4, 0, 4),
+            (0, 2, 2, 4),
+            (1, 2, 0, 2),
+            (0, 1, 1, 2),
+        ];
+        let mut raw_idat = Vec::new();
+        for (x0, dx, y0, dy) in passes {
+            let mut y = y0;
+            while y < h {
+                raw_idat.push(0u8); // filter type None
+                let mut x = x0;
+                while x < w {
+                    if y < h / 2 {
+                        raw_idat.extend_from_slice(&[255, 0, 0, 255]); // Red RGBA
+                    } else {
+                        raw_idat.extend_from_slice(&[0, 0, 255, 255]); // Blue RGBA
+                    }
+                    x += dx;
+                }
+                y += dy;
+            }
+        }
+        let mut zlib = ZlibEncoder::new(Vec::new(), Compression::default());
+        zlib.write_all(&raw_idat).unwrap();
+        let compressed = zlib.finish().unwrap();
+
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    if (crc & 1) != 0 {
+                        crc = (crc >> 1) ^ 0xEDB8_8320;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            crc ^ 0xFFFF_FFFF
+        };
+        let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]| {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            let mut body = Vec::with_capacity(4 + payload.len());
+            body.extend_from_slice(tag);
+            body.extend_from_slice(payload);
+            out.extend_from_slice(&body);
+            out.extend_from_slice(&crc32(&body).to_be_bytes());
+        };
+
+        let mut png_bytes = Vec::new();
+        png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 1]); // 8-bit RGBA, interlace=Adam7 (1)
+        push_chunk(&mut png_bytes, b"IHDR", &ihdr);
+        push_chunk(&mut png_bytes, b"IDAT", &compressed);
+        push_chunk(&mut png_bytes, b"IEND", &[]);
+
+        let encoded = encode_png_bytes_streaming(png_bytes)
+            .expect("must decode Adam7 interlaced PNG cleanly");
+        assert_eq!((encoded.width, encoded.height), (w, h));
+        assert!(encoded.thumb_w > 0 && encoded.thumb_h > 0);
+        // Top-left thumbnail pixel must be Red (BGRA 0, 0, 255, 255)
+        assert_eq!(&encoded.thumb_pbgra[0..4], &[0, 0, 255, 255]);
+        // Bottom-right thumbnail pixel must be Blue (BGRA 255, 0, 0, 255)
+        let br = ((encoded.thumb_h as usize - 1) * encoded.thumb_w as usize
+            + (encoded.thumb_w as usize - 1))
+            * 4;
+        assert_eq!(&encoded.thumb_pbgra[br..br + 4], &[255, 0, 0, 255]);
+    }
+
     #[cfg(windows)]
     #[test]
     fn encode_hbitmap_streaming_preserves_32bpp_translucent_alpha() {
@@ -3208,6 +3391,48 @@ mod dib_tests {
             "Bearer of bad news",
             "Bearer token placeholder",
             r#"{"user":"alice","note":"hello, world","api_key":"changeme"}"#,
+        ];
+        for sample in safe {
+            assert!(
+                !contains_secret(sample),
+                "contains_secret must NOT flag safe text: {sample}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_filter_closes_contraction_header_and_suffix_bypasses() {
+        let must_block = [
+            r#"curl -H "X-API-Key: my_secret_12345" https://api.example.com"#,
+            r#"curl -H 'X-Auth-Token: tok_secret_987654' https://api.example.com"#,
+            r#"curl -H "API-Key: prod_api_key_987654" https://api.example.com"#,
+            r#"curl -H "Authorization: ApiKey my_apikey_secret_12345" https://api.example.com"#,
+            "Here's the config: DB_PASSWORD=super_secret_pw",
+            "It's ready: API_TOKEN=prod_api_token_987654",
+            "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+            "BOT_TOKEN=123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11",
+            "GITHUB_TOKEN=custom_github_token_987654321",
+            "SESSION_TOKEN=sess_secret_987654321",
+            "BEARER_TOKEN=bearer_secret_987654321",
+            "SIGNING_KEY=hmac_signing_key_987654",
+            "ENCRYPTION_KEY=aes_encryption_key_987654",
+        ];
+        for sample in must_block {
+            assert!(
+                contains_secret(sample),
+                "contains_secret must detect: {sample}"
+            );
+            assert!(
+                should_exclude_from_clipboard_history(sample),
+                "should_exclude_from_clipboard_history must exclude: {sample}"
+            );
+        }
+
+        let safe = [
+            r#"curl -H "X-API-Key: changeme" https://api.example.com"#,
+            r#"curl -H 'X-Auth-Token: <token>' https://api.example.com"#,
+            "Here's the config: DB_PASSWORD=changeme",
+            "Here's a normal sentence without secrets",
         ];
         for sample in safe {
             assert!(

@@ -68,16 +68,9 @@ fn publish_snapshot(data: &SmokeTimerData) {
 /// once `SmokeTimer` is loaded, rolling over stale logical days in memory without writing disk.
 pub fn current_smoke_snapshot() -> SmokeSnapshot {
     let today_key = active_date_key(Local::now());
-    let mut snap = if let Ok(guard) = SHARED_SNAPSHOT.lock() {
-        if let Some(ref s) = *guard {
-            s.clone()
-        } else {
-            SmokeSnapshot::from(&SmokeTimer::load().data)
-        }
-    } else {
-        SmokeSnapshot::from(&SmokeTimer::load().data)
-    };
-    if !snap.day.is_empty() && snap.day != today_key {
+    let cached = SHARED_SNAPSHOT.lock().ok().and_then(|g| g.clone());
+    let mut snap = cached.unwrap_or_else(|| SmokeSnapshot::from(&SmokeTimer::load().data));
+    if !snap.day.is_empty() && snap.day < today_key {
         if snap.smoked_today > 0 || snap.skipped_today > 0 {
             snap.history
                 .insert(snap.day.clone(), (snap.smoked_today, snap.skipped_today));
@@ -203,7 +196,7 @@ impl SmokeTimer {
         sleep_hour: u8,
     ) -> bool {
         let key = active_date_key(now);
-        if self.data.day == key {
+        if self.data.day >= key {
             return false;
         }
         if !self.data.day.is_empty() && (self.data.smoked_today > 0 || self.data.skipped_today > 0)
@@ -253,7 +246,12 @@ impl SmokeTimer {
             }
             return;
         }
-        if self.data.next_due_ts.is_none() {
+        let max_ahead = equal_interval_sec(limit, wake_hour, sleep_hour);
+        let needs_schedule = match self.data.next_due_ts {
+            None => true,
+            Some(due) => due > now.timestamp().saturating_add(max_ahead),
+        };
+        if needs_schedule {
             self.data.next_due_ts =
                 compute_next_due_ts(now, self.data.smoked_today, limit, wake_hour, sleep_hour);
             self.save();
@@ -345,7 +343,12 @@ impl SmokeTimer {
         sleep_hour: u8,
     ) -> SmokeSnapshot {
         self.roll_day_if_needed(now, true, daily_limit, wake_hour, sleep_hour);
-        self.data.next_due_ts = Some(now.timestamp() + (mins.max(1) as i64) * 60);
+        let limit = daily_limit.clamp(1, 60);
+        if self.data.smoked_today >= limit {
+            self.data.next_due_ts = None;
+        } else {
+            self.data.next_due_ts = Some(now.timestamp() + (mins.max(1) as i64) * 60);
+        }
         self.save();
         self.snapshot()
     }
@@ -579,5 +582,67 @@ mod tests {
         timer.roll_day_if_needed(local_at(end.year(), end.month(), end.day(), 12, 0), true, 10, 9, 23);
         assert_eq!(timer.data.history.len(), MAX_HISTORY_DAYS);
         assert!(!timer.data.history.contains_key("2026-01-01"));
+    }
+
+    #[test]
+    fn cold_current_smoke_snapshot_does_not_deadlock() {
+        {
+            let mut guard = SHARED_SNAPSHOT.lock().unwrap();
+            *guard = None;
+        }
+        let snap = current_smoke_snapshot();
+        assert!(!snap.day.is_empty(), "cold snapshot must populate logical day without deadlocking");
+    }
+
+    #[test]
+    fn backward_clock_jump_preserves_history_and_reschedules_far_future_due() {
+        let after_roll = local_at(2026, 5, 10, 4, 30);
+        let interval = equal_interval_sec(10, 9, 23); // 84 min
+        let mut timer = SmokeTimer::from_data(SmokeTimerData::default(), after_roll);
+        timer.record_smoked(after_roll, 10, 9, 23);
+        timer.record_smoked(after_roll, 10, 9, 23);
+        assert_eq!(timer.data.day, "2026-05-10");
+        assert_eq!(timer.data.smoked_today, 2);
+        let orig_due = timer.data.next_due_ts.unwrap();
+        assert_eq!(orig_due, after_roll.timestamp() + interval);
+
+        // Clock jumps backward across the 04:00 rollover boundary (logical day 2026-05-09).
+        let jumped_back = local_at(2026, 5, 10, 2, 30);
+        assert_eq!(active_date_key(jumped_back), "2026-05-09");
+        assert!(
+            !timer.roll_day_if_needed(jumped_back, true, 10, 9, 23),
+            "backward clock jump must not roll logical day backward"
+        );
+        assert_eq!(timer.data.day, "2026-05-10");
+        assert_eq!(timer.data.smoked_today, 2);
+        assert!(timer.data.history.is_empty(), "backward jump must not archive/reset today");
+
+        // ensure_scheduled must clamp/reschedule next_due_ts that is now > equal_interval ahead.
+        timer.ensure_scheduled(jumped_back, true, 10, 9, 23);
+        assert_eq!(
+            timer.data.next_due_ts,
+            Some(jumped_back.timestamp() + interval),
+            "far-future next_due_ts after backward clock jump must be rescheduled"
+        );
+    }
+
+    #[test]
+    fn delay_minutes_clears_next_due_when_daily_quota_exhausted() {
+        let t0 = local_at(2026, 5, 10, 12, 0);
+        let mut timer = SmokeTimer::from_data(
+            SmokeTimerData {
+                day: active_date_key(t0),
+                smoked_today: 5,
+                next_due_ts: Some(t0.timestamp()),
+                ..Default::default()
+            },
+            t0,
+        );
+        let snap = timer.delay_minutes(t0, 15, 5, 9, 23);
+        assert_eq!(
+            snap.next_due_ts, None,
+            "delay_minutes must not schedule a phantom due time once daily quota is exhausted"
+        );
+        assert_eq!(timer.data.next_due_ts, None);
     }
 }
