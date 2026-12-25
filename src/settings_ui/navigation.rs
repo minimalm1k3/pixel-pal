@@ -52,6 +52,7 @@ const GROUPS: &[(K, &[Page])] = &[
                     K::Rest,
                     K::Escalate,
                     K::Test,
+                    K::SmokeTimer,
                 ],
             },
             Page {
@@ -89,7 +90,7 @@ const GROUPS: &[(K, &[Page])] = &[
                 tab: SettingsTab::Screenshots,
                 icon: NavIcon::Screenshots,
                 key: K::Screenshots,
-                targets: &[K::Region, K::Full, K::Editor],
+                targets: &[K::PrtSc, K::Region, K::Full, K::Editor],
             },
             Page {
                 tab: SettingsTab::Finder,
@@ -138,6 +139,8 @@ const GROUPS: &[(K, &[Page])] = &[
                 targets: &[
                     K::Notify,
                     K::Banner,
+                    K::MuteSysNotif,
+                    K::CustomSound,
                     K::Bubble,
                     K::Grouping,
                     K::Font,
@@ -148,7 +151,7 @@ const GROUPS: &[(K, &[Page])] = &[
                 tab: SettingsTab::Remote,
                 icon: NavIcon::Remote,
                 key: K::Remote,
-                targets: &[K::Pair, K::Mode, K::Audio],
+                targets: &[K::Pair, K::IosPwa, K::Mode, K::Audio],
             },
             Page {
                 tab: SettingsTab::Updates,
@@ -261,7 +264,16 @@ fn results(query: &str) -> Vec<(SettingsTab, K)> {
 
 impl SettingsWindow {
     pub(super) fn navigate(&mut self, tab: SettingsTab, target: Option<K>) {
+        let prev = self.tab;
         self.tab = tab;
+        if prev != tab
+            && matches!(prev, SettingsTab::Studio | SettingsTab::Wardrobe)
+        {
+            self.studio_tex = None;
+            self.wardrobe_tex = None;
+            self.anim_frames_since_sw_reset = 0;
+            self.reset_sw_renderer();
+        }
         self.search = Search {
             target,
             reset_scroll: true,

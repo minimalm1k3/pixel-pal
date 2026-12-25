@@ -274,6 +274,21 @@ pub fn capture_registered_shortcut(id: i32) -> bool {
     })
 }
 
+enum PendingFileDialog {
+    ImportSkin,
+    ExportSkinJson {
+        name: String,
+        id: String,
+        raw: String,
+    },
+    ExportSkinCardPng {
+        name: String,
+        id: String,
+        bytes: Vec<u8>,
+    },
+    PickNotificationSound,
+}
+
 mod personal;
 mod popup;
 mod navigation;
@@ -293,9 +308,11 @@ struct SettingsWindow {
     force_metrics_flag: Arc<AtomicBool>,
     remote: RemoteServerHandle,
     qr_cache: Option<(String, TextureHandle)>,
+    remote_qr_ios: bool,
 
     ctx: Context,
     sw: EguiSoftwareRender,
+    anim_frames_since_sw_reset: u32,
     fb: Vec<[u8; 4]>,
     width: usize,
     height: usize,
@@ -303,6 +320,7 @@ struct SettingsWindow {
     last_dark_titlebar: Option<bool>,
     start_time: Instant,
     pending_events: Vec<Event>,
+    pending_dialog: Option<PendingFileDialog>,
     cursor_pos: Pos2,
     cursor_icon: egui::CursorIcon,
     tracking_mouse_leave: bool,
@@ -310,6 +328,7 @@ struct SettingsWindow {
     // UI state
     tab: SettingsTab,
     settings: AppSettings,
+    last_synced_scale: f64,
     achievements: AchievementsData,
     period: period::Filter,
     daily_stats: DailyStatsData,
@@ -364,9 +383,25 @@ pub fn popup_open() -> bool {
 
 pub fn push_sys_metrics(m: &SysMetricsPayload) {
     SETTINGS_WIN.with(|c| {
-        if let Some(win) = c.borrow_mut().as_mut() {
-            win.last_metrics = Some(m.clone());
-            if win.tab == SettingsTab::Monitor {
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                win.last_metrics = Some(m.clone());
+                if win.tab == SettingsTab::Monitor {
+                    win.dirty = true;
+                    #[cfg(windows)]
+                    unsafe {
+                        let _ = InvalidateRect(win.hwnd, None, false);
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn notify_remote_changed() {
+    SETTINGS_WIN.with(|c| {
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
                 win.dirty = true;
                 #[cfg(windows)]
                 unsafe {
@@ -377,26 +412,16 @@ pub fn push_sys_metrics(m: &SysMetricsPayload) {
     });
 }
 
-pub fn notify_remote_changed() {
-    SETTINGS_WIN.with(|c| {
-        if let Some(win) = c.borrow_mut().as_mut() {
-            win.dirty = true;
-            #[cfg(windows)]
-            unsafe {
-                let _ = InvalidateRect(win.hwnd, None, false);
-            }
-        }
-    });
-}
-
 pub fn push_achievements(data: &AchievementsData) {
     SETTINGS_WIN.with(|c| {
-        if let Some(win) = c.borrow_mut().as_mut() {
-            win.achievements = data.clone();
-            win.dirty = true;
-            #[cfg(windows)]
-            unsafe {
-                let _ = InvalidateRect(win.hwnd, None, false);
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                win.achievements = data.clone();
+                win.dirty = true;
+                #[cfg(windows)]
+                unsafe {
+                    let _ = InvalidateRect(win.hwnd, None, false);
+                }
             }
         }
     });
@@ -415,9 +440,36 @@ pub fn invitation_shown() {
 
 pub fn push_dnd(dnd: bool) {
     SETTINGS_WIN.with(|c| {
-        if let Some(win) = c.borrow_mut().as_mut() {
-            if win.settings.dnd != dnd {
-                win.settings.dnd = dnd;
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                if win.settings.dnd != dnd {
+                    win.settings.dnd = dnd;
+                    win.dirty = true;
+                    #[cfg(windows)]
+                    unsafe {
+                        let _ = InvalidateRect(win.hwnd, None, false);
+                    }
+                }
+            }
+        }
+    });
+}
+
+pub fn push_smoke_settings(
+    enabled: bool,
+    answered: bool,
+    daily_limit: u32,
+    wake_hour: u8,
+    sleep_hour: u8,
+) {
+    SETTINGS_WIN.with(|c| {
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                win.settings.smoke_timer_enabled = enabled;
+                win.settings.smoke_prompt_answered = answered;
+                win.settings.smoke_daily_limit = daily_limit;
+                win.settings.smoke_wake_hour = wake_hour;
+                win.settings.smoke_sleep_hour = sleep_hour;
                 win.dirty = true;
                 #[cfg(windows)]
                 unsafe {
@@ -472,6 +524,7 @@ pub fn set_active_skin(id: &str) {
                 if let Some(win) = guard.as_mut() {
                     win.settings.active_skin_id = id.to_string();
                     win.studio_compiled = Some(CompiledSkin::compile(crate::skins::load_single_skin(id)));
+                    win.wardrobe_compiled = None;
                     win.acc_thumbs.clear();
                 }
             }
@@ -482,13 +535,16 @@ pub fn set_active_skin(id: &str) {
 
 pub fn reload_skins() {
     SETTINGS_WIN.with(|c| {
-        if let Some(win) = c.borrow_mut().as_mut() {
-            win.skins = load_all_skins();
-            win.skin_thumbs.clear();
-            win.dirty = true;
-            #[cfg(windows)]
-            unsafe {
-                let _ = InvalidateRect(win.hwnd, None, false);
+        if let Ok(mut guard) = c.try_borrow_mut() {
+            if let Some(win) = guard.as_mut() {
+                win.skins = load_all_skins();
+                win.skin_thumbs.clear();
+                win.wardrobe_compiled = None;
+                win.dirty = true;
+                #[cfg(windows)]
+                unsafe {
+                    let _ = InvalidateRect(win.hwnd, None, false);
+                }
             }
         }
     });
@@ -531,20 +587,24 @@ pub fn open_or_focus(
         }
     }
     #[cfg(windows)]
-    let existing = slot.with(|c| c.borrow().as_ref().map(|w| w.hwnd));
+    let existing = slot.with(|c| c.try_borrow().ok().and_then(|g| g.as_ref().map(|w| w.hwnd)));
     #[cfg(windows)]
     if let Some(hwnd) = existing {
         slot.with(|c| {
-            if let Some(win) = c.borrow_mut().as_mut() {
-                if let Some(t) = tab {
-                    win.navigate(t, None);
-                    win.personal.focus = true;
-                    win.sync_preview_flag();
+            if let Ok(mut guard) = c.try_borrow_mut() {
+                if let Some(win) = guard.as_mut() {
+                    if let Some(t) = tab {
+                        win.navigate(t, None);
+                        win.personal.focus = true;
+                        win.sync_preview_flag();
+                    }
+                    win.settings = shared_settings.lock().unwrap().clone();
+                    win.settings.disable_system_prtsc = crate::win_monitor::is_system_prtsc_disabled();
+                    win.last_synced_scale = win.settings.scale;
+                    win.ignored_apps_text = win.settings.ignored_apps.join(", ");
+                    win.daily_stats = DailyStatsStore::load().data;
+                    win.dirty = true;
                 }
-                win.settings = shared_settings.lock().unwrap().clone();
-                win.ignored_apps_text = win.settings.ignored_apps.join(", ");
-                win.daily_stats = DailyStatsStore::load().data;
-                win.dirty = true;
             }
         });
         unsafe {
@@ -559,7 +619,11 @@ pub fn open_or_focus(
         return;
     }
 
-    let settings = shared_settings.lock().unwrap().clone();
+    let mut settings = shared_settings.lock().unwrap().clone();
+    #[cfg(windows)]
+    {
+        settings.disable_system_prtsc = crate::win_monitor::is_system_prtsc_disabled();
+    }
     let start_tab = tab.unwrap_or(SettingsTab::Skins);
 
     #[cfg(windows)]
@@ -705,7 +769,7 @@ pub fn open_or_focus(
     };
     {
         let ctx = Context::default();
-        install_fonts(&ctx);
+        install_fonts(&ctx, quick || is_files);
         let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
             .with_caching(true)
             .with_allow_raster_opt(true);
@@ -721,6 +785,8 @@ pub fn open_or_focus(
             .map(|r| CompiledSkin::compile(r.skin.clone()));
 
         let ignored_apps_text = settings.ignored_apps.join(", ");
+        let remote_qr_ios = settings.ios_pwa_enabled && !settings.remote_display_enabled;
+        let last_synced_scale = settings.scale;
         let mut win = Box::new(SettingsWindow {
             popup,
             search: navigation::Search::new(),
@@ -732,8 +798,10 @@ pub fn open_or_focus(
             force_metrics_flag,
             remote,
             qr_cache: None,
+            remote_qr_ios,
             ctx,
             sw,
+            anim_frames_since_sw_reset: 0,
             fb: vec![[39, 30, 21, 255]; w * h],
             width: w,
             height: h,
@@ -741,11 +809,13 @@ pub fn open_or_focus(
             last_dark_titlebar: None,
             start_time: Instant::now(),
             pending_events: Vec::new(),
+            pending_dialog: None,
             cursor_pos: Pos2::ZERO,
             cursor_icon: egui::CursorIcon::Default,
             tracking_mouse_leave: false,
             tab: start_tab,
             settings,
+            last_synced_scale,
             achievements,
             period: Default::default(),
             daily_stats: if quick {
@@ -816,50 +886,8 @@ fn read_first_font(paths: &[&str]) -> Option<Vec<u8>> {
     paths.iter().find_map(|p| std::fs::read(p).ok())
 }
 
-fn install_fonts(ctx: &Context) {
-    let mut fonts = FontDefinitions::default();
-    let ui_paths: &[&str] = if cfg!(windows) {
-        &[r"C:\Windows\Fonts\segoeui.ttf"]
-    } else {
-        &[
-            "/System/Library/Fonts/SFNS.ttf",
-            "/System/Library/Fonts/Supplemental/Arial.ttf",
-        ]
-    };
-    if let Some(bytes) = read_first_font(ui_paths) {
-        fonts
-            .font_data
-            .insert("segoeui".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .insert(0, "segoeui".to_owned());
-    }
-    let sym_paths: &[&str] = if cfg!(windows) {
-        &[r"C:\Windows\Fonts\seguisym.ttf"]
-    } else {
-        &[
-            "/System/Library/Fonts/Apple Symbols.ttf",
-            "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-            "/Library/Fonts/Arial Unicode.ttf",
-        ]
-    };
-    if let Some(bytes) = read_first_font(sym_paths) {
-        fonts
-            .font_data
-            .insert("seguisym".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Proportional)
-            .or_default()
-            .push("seguisym".to_owned());
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .push("seguisym".to_owned());
-    }
+fn install_fonts(ctx: &Context, minimal_popup: bool) {
+    let mut fonts = FontDefinitions::empty();
     let mono_paths: &[&str] = if cfg!(windows) {
         &[r"C:\Windows\Fonts\consola.ttf"]
     } else {
@@ -868,17 +896,6 @@ fn install_fonts(ctx: &Context) {
             "/System/Library/Fonts/Supplemental/Courier New.ttf",
         ]
     };
-    if let Some(bytes) = read_first_font(mono_paths) {
-        fonts
-            .font_data
-            .insert("consola".to_owned(), Arc::new(FontData::from_owned(bytes)));
-        fonts
-            .families
-            .entry(FontFamily::Monospace)
-            .or_default()
-            .insert(0, "consola".to_owned());
-    }
-    let mut families = fonts.families[&FontFamily::Monospace].clone();
     let hub_paths: &[&str] = if cfg!(windows) {
         &[r"C:\Windows\Fonts\consolab.ttf"]
     } else {
@@ -887,12 +904,138 @@ fn install_fonts(ctx: &Context) {
             "/System/Library/Fonts/SFNSMono.ttf",
         ]
     };
-    if let Some(bytes) = read_first_font(hub_paths) {
-        fonts.font_data.insert("hub".into(), Arc::new(FontData::from_owned(bytes)));
-        families.insert(0, "hub".into());
+    let ui_paths: &[&str] = if cfg!(windows) {
+        &[r"C:\Windows\Fonts\segoeui.ttf"]
+    } else {
+        &[
+            "/System/Library/Fonts/SFNS.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ]
+    };
+
+    if minimal_popup {
+        let has_mono = if let Some(bytes) = read_first_font(mono_paths) {
+            fonts
+                .font_data
+                .insert("consola".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push("consola".to_owned());
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("consola".to_owned());
+            true
+        } else {
+            false
+        };
+        if !has_mono {
+            if let Some(bytes) = read_first_font(ui_paths) {
+                fonts
+                    .font_data
+                    .insert("segoeui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .push("segoeui".to_owned());
+                fonts
+                    .families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .push("segoeui".to_owned());
+            }
+        }
+        let mut hub_fams = fonts
+            .families
+            .get(&FontFamily::Monospace)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(bytes) = read_first_font(hub_paths) {
+            fonts
+                .font_data
+                .insert("hub".into(), Arc::new(FontData::from_owned(bytes)));
+            hub_fams.insert(0, "hub".into());
+        }
+        fonts
+            .families
+            .insert(FontFamily::Name("hub".into()), hub_fams);
+    } else {
+        if let Some(bytes) = read_first_font(ui_paths) {
+            fonts
+                .font_data
+                .insert("segoeui".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("segoeui".to_owned());
+        }
+        let sym_paths: &[&str] = if cfg!(windows) {
+            &[r"C:\Windows\Fonts\seguisym.ttf"]
+        } else {
+            &[
+                "/System/Library/Fonts/Apple Symbols.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+                "/Library/Fonts/Arial Unicode.ttf",
+            ]
+        };
+        if let Some(bytes) = read_first_font(sym_paths) {
+            fonts
+                .font_data
+                .insert("seguisym".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Proportional)
+                .or_default()
+                .push("seguisym".to_owned());
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push("seguisym".to_owned());
+        }
+        if let Some(bytes) = read_first_font(mono_paths) {
+            fonts
+                .font_data
+                .insert("consola".to_owned(), Arc::new(FontData::from_owned(bytes)));
+            fonts
+                .families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .insert(0, "consola".to_owned());
+            if !fonts.font_data.contains_key("segoeui") {
+                fonts
+                    .families
+                    .entry(FontFamily::Proportional)
+                    .or_default()
+                    .insert(0, "consola".to_owned());
+            }
+        }
+        let mut families = fonts
+            .families
+            .get(&FontFamily::Monospace)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(bytes) = read_first_font(hub_paths) {
+            fonts
+                .font_data
+                .insert("hub".into(), Arc::new(FontData::from_owned(bytes)));
+            families.insert(0, "hub".into());
+        }
+        fonts
+            .families
+            .insert(FontFamily::Name("hub".into()), families);
     }
-    fonts.families.insert(FontFamily::Name("hub".into()), families);
-    ctx.set_fonts(fonts);
+
+    if fonts.font_data.is_empty() {
+        ctx.set_fonts(FontDefinitions::default());
+    } else {
+        ctx.set_fonts(fonts);
+    }
 }
 
 // ============================================================================
@@ -1859,22 +2002,38 @@ impl SettingsWindow {
         true
     }
 
+    fn sync_live_desktop_fields(&mut self, force_scale: bool) {
+        if let Ok(live) = self.shared_settings.lock() {
+            self.settings.pos_x = live.pos_x;
+            self.settings.pos_y = live.pos_y;
+            self.settings.hub_width = live.hub_width;
+            self.settings.hub_height = live.hub_height;
+            if live.smoke_prompt_answered {
+                self.settings.smoke_prompt_answered = true;
+            }
+            if force_scale || (self.settings.scale - self.last_synced_scale).abs() < 1e-6 {
+                self.settings.scale = live.scale;
+            }
+        }
+        self.last_synced_scale = self.settings.scale;
+    }
+
+    fn reset_sw_renderer(&mut self) {
+        self.sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+            .with_caching(true)
+            .with_allow_raster_opt(true);
+    }
+
     fn commit_settings(&mut self) {
-        self.settings.scale = self.settings.scale.clamp(0.5, 2.5);
-        self.settings.opacity = self.settings.opacity.clamp(0.25, 1.0);
-        self.settings.break_interval_min = self.settings.break_interval_min.clamp(1, 240);
-        self.settings.idle_reset_min = self.settings.idle_reset_min.clamp(1, 30);
-        self.settings.away_grace_sec = self.settings.away_grace_sec.clamp(0, 60);
-        self.settings.min_break_min = self.settings.min_break_min.clamp(1, 15);
-        self.settings.escalate_after_min = self.settings.escalate_after_min.clamp(1, 60);
-        self.settings.bubble_font_size = self.settings.bubble_font_size.clamp(10, 22);
-        self.settings.sys_monitor_interval_sec = self.settings.sys_monitor_interval_sec.clamp(1, 5);
+        self.sync_live_desktop_fields(false);
+        self.settings.clamp_fields();
 
         let _ = storage::save_settings(&self.settings);
         {
             let mut g = self.shared_settings.lock().unwrap();
             *g = self.settings.clone();
         }
+        self.last_synced_scale = self.settings.scale;
         self.bus
             .send(AppEvent::SettingsUpdated(self.settings.clone()));
         #[cfg(target_os = "macos")]
@@ -1901,24 +2060,38 @@ impl SettingsWindow {
         tex
     }
 
+    fn ensure_wardrobe_compiled(&mut self) {
+        let active_id = self.settings.active_skin_id.clone();
+        let needs_recompile = self
+            .wardrobe_compiled
+            .as_ref()
+            .map(|(id, _)| id != &active_id)
+            .unwrap_or(true);
+        if needs_recompile {
+            let skin = self
+                .skins
+                .iter()
+                .find(|s| s.id == active_id)
+                .or_else(|| self.skins.first())
+                .map(|r| r.skin.clone())
+                .unwrap_or_else(|| crate::skins::load_single_skin("clawd"));
+            self.wardrobe_compiled = Some((active_id, CompiledSkin::compile(skin)));
+        }
+    }
+
     fn ensure_acc_thumb(&mut self, acc_id: &str, unlocked: bool) -> TextureHandle {
         let key = format!("{}_{}_{}", self.settings.active_skin_id, acc_id, unlocked);
         if let Some(h) = self.acc_thumbs.get(&key) {
             return h.clone();
         }
-        let skin = self
-            .skins
-            .iter()
-            .find(|s| s.id == self.settings.active_skin_id)
-            .or_else(|| self.skins.first())
-            .map(|r| r.skin.clone())
-            .unwrap_or_else(|| crate::skins::load_single_skin("clawd"));
-        let compiled = CompiledSkin::compile(skin);
+        self.ensure_wardrobe_compiled();
         let mut stage = PixelStage::new();
         let mut st = RenderState::default();
         st.equipped = EquippedSlots::single_item(acc_id);
         st.mood = CompanionMood::Happy;
-        render_skin(&mut stage, &compiled, &st);
+        if let Some((_, ref compiled)) = self.wardrobe_compiled {
+            render_skin(&mut stage, compiled, &st);
+        }
         let mut rgba = stage.to_rgba_scaled(62, 56);
         if !unlocked {
             // Subtle grayscale + dimmed alpha matching `.ach-card:not(.unlocked) .ach-preview`
@@ -2044,22 +2217,7 @@ impl SettingsWindow {
     }
 
     fn update_wardrobe_preview(&mut self) {
-        let active_id = self.settings.active_skin_id.clone();
-        let needs_recompile = self
-            .wardrobe_compiled
-            .as_ref()
-            .map(|(id, _)| id != &active_id)
-            .unwrap_or(true);
-        if needs_recompile {
-            let skin = self
-                .skins
-                .iter()
-                .find(|s| s.id == active_id)
-                .or_else(|| self.skins.first())
-                .map(|r| r.skin.clone())
-                .unwrap_or_else(|| crate::skins::load_single_skin("clawd"));
-            self.wardrobe_compiled = Some((active_id, CompiledSkin::compile(skin)));
-        }
+        self.ensure_wardrobe_compiled();
         let Some((_, ref comp)) = self.wardrobe_compiled else {
             return;
         };
@@ -2106,7 +2264,7 @@ impl SettingsWindow {
             .unwrap_or(false);
         self.search.expire()
             || update_busy
-            || matches!(self.tab, SettingsTab::Skins | SettingsTab::Studio | SettingsTab::Wardrobe)
+            || matches!(self.tab, SettingsTab::Studio | SettingsTab::Wardrobe)
             || (matches!(self.tab, SettingsTab::Reminders | SettingsTab::Quick | SettingsTab::Memory)
                 && self.personal.refresh())
             || self.dirty
@@ -2119,8 +2277,18 @@ impl SettingsWindow {
         }
         if self.tab == SettingsTab::Studio {
             self.update_studio_preview();
+            self.anim_frames_since_sw_reset += 1;
+            if self.anim_frames_since_sw_reset >= 120 {
+                self.anim_frames_since_sw_reset = 0;
+                self.reset_sw_renderer();
+            }
         } else if self.tab == SettingsTab::Wardrobe {
             self.update_wardrobe_preview();
+            self.anim_frames_since_sw_reset += 1;
+            if self.anim_frames_since_sw_reset >= 120 {
+                self.anim_frames_since_sw_reset = 0;
+                self.reset_sw_renderer();
+            }
         }
 
         let dark = self.tab == SettingsTab::Quick || self.is_dark();
@@ -2429,6 +2597,21 @@ impl SettingsWindow {
                     self.navigate(tab, None);
                 }
             }
+            if self.tab == SettingsTab::Skins {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Импорт .json / .png", "Import .json / .png"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.pending_dialog = Some(PendingFileDialog::ImportSkin);
+                    }
+                });
+            }
         });
         ui.add_space(14.);
         match self.tab {
@@ -2495,10 +2678,11 @@ impl SettingsWindow {
             );
         }
 
-        // 4-column flat skin cards (click whole card to activate; circular export/del buttons top-right)
+        // 4-column flat skin cards (click whole card to activate; circular export/card/del buttons top-right)
         let skins_clone = self.skins.clone();
         let mut clicked_skin: Option<SkinRecord> = None;
         let mut export_skin: Option<SkinRecord> = None;
+        let mut export_card_skin: Option<SkinRecord> = None;
         let mut ask_delete: Option<(String, String)> = None;
 
         let avail_w = ui.available_width();
@@ -2523,15 +2707,22 @@ impl SettingsWindow {
                         Pos2::new(rect.right() - 34.0, rect.top() + 8.0),
                         Vec2::new(26.0, 26.0),
                     );
-                    let del_r = Rect::from_min_size(
+                    let card_r = Rect::from_min_size(
                         Pos2::new(rect.right() - 64.0, rect.top() + 8.0),
+                        Vec2::new(26.0, 26.0),
+                    );
+                    let del_r = Rect::from_min_size(
+                        Pos2::new(rect.right() - 94.0, rect.top() + 8.0),
                         Vec2::new(26.0, 26.0),
                     );
                     let ptr_pos = ui.ctx().pointer_hover_pos();
                     let over_exp = ptr_pos.map(|p| exp_r.contains(p)).unwrap_or(false);
+                    let over_card = ptr_pos.map(|p| card_r.contains(p)).unwrap_or(false);
                     let over_del = !rec.builtin && ptr_pos.map(|p| del_r.contains(p)).unwrap_or(false);
                     if over_exp {
                         resp = resp.on_hover_text(i18n::tr(lang, "Выгрузить .json", "Export .json"));
+                    } else if over_card {
+                        resp = resp.on_hover_text(i18n::tr(lang, "PNG-карточка (.card.png)", "PNG Card (.card.png)"));
                     } else if over_del {
                         resp = resp.on_hover_text(i18n::tr(lang, "Удалить скин", "Delete skin"));
                     }
@@ -2587,7 +2778,7 @@ impl SettingsWindow {
                         pal.ink_muted,
                     );
 
-                    // Circular Export button
+                    // Circular Export JSON button
                     p.circle_filled(
                         exp_r.center(),
                         13.0,
@@ -2599,6 +2790,20 @@ impl SettingsWindow {
                         "↓",
                         egui::FontId::proportional(13.0),
                         if over_exp { Color32::WHITE } else { pal.ink_secondary },
+                    );
+
+                    // Circular PNG Trading Card button
+                    p.circle_filled(
+                        card_r.center(),
+                        13.0,
+                        if over_card { pal.accent } else { pal.field_bg },
+                    );
+                    p.text(
+                        card_r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "P",
+                        egui::FontId::monospace(11.5),
+                        if over_card { Color32::WHITE } else { pal.accent },
                     );
 
                     // Circular Delete button (custom skins only)
@@ -2620,6 +2825,8 @@ impl SettingsWindow {
                     if resp.clicked() {
                         if over_exp {
                             export_skin = Some(rec.clone());
+                        } else if over_card {
+                            export_card_skin = Some(rec.clone());
                         } else if over_del {
                             ask_delete = Some((rec.id.clone(), rec.name.clone()));
                         } else {
@@ -2636,21 +2843,33 @@ impl SettingsWindow {
         if let Some(rec) = clicked_skin {
             self.settings.active_skin_id = rec.id.clone();
             self.studio_compiled = Some(CompiledSkin::compile(rec.skin));
+            self.wardrobe_compiled = None;
             self.acc_thumbs.clear();
             self.commit_settings();
         }
         if let Some(rec) = export_skin {
-            let fname = format!("{}.json", rec.id);
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(&fname)
-                .add_filter("Pixel Pal Skin (JSON)", &["json"])
-                .save_file()
-            {
-                if std::fs::write(&path, &rec.raw_json).is_ok() {
-                    self.set_toast(match lang {
-                        Lang::Ru => format!("Скин «{}» выгружен в .json", rec.name),
-                        Lang::En => format!("Exported «{}» as .json", rec.name),
+            self.pending_dialog = Some(PendingFileDialog::ExportSkinJson {
+                name: rec.name,
+                id: rec.id,
+                raw: rec.raw_json,
+            });
+        }
+        if let Some(rec) = export_card_skin {
+            let compiled = CompiledSkin::compile(rec.skin);
+            match crate::viral_cards::encode_skin_trading_card_png(&rec.raw_json, &compiled) {
+                Ok(bytes) => {
+                    self.pending_dialog = Some(PendingFileDialog::ExportSkinCardPng {
+                        name: rec.name,
+                        id: rec.id,
+                        bytes,
                     });
+                }
+                Err(_) => {
+                    self.set_toast(i18n::tr(
+                        lang,
+                        "Не удалось создать PNG-карточку",
+                        "Failed to create PNG Card",
+                    ));
                 }
             }
         }
@@ -2664,8 +2883,11 @@ impl SettingsWindow {
         // Studio Card (buttons in header right, 2-col body: JSON left, sunken preview right)
         let mut do_copy_prompt = false;
         let mut do_load_file = false;
+        let mut do_export_card = false;
         let mut do_save_skin = false;
         let mut json_changed = false;
+
+        let can_export_card = self.studio_compiled.is_some();
 
         tg_card(
             ui,
@@ -2673,14 +2895,25 @@ impl SettingsWindow {
             i18n::tr(lang, "Создать или загрузить скин", "Create or Import Skin"),
             i18n::tr(
                 lang,
-                "Скопируй промпт → отправь в нейросеть с описанием → вставь JSON ниже.",
-                "Copy the prompt → send it to an AI with your description → paste the JSON below.",
+                "Скопируй промпт → отправь в нейросеть с описанием → вставь JSON ниже или загрузи .json / .card.png.",
+                "Copy the prompt → send it to an AI with your description → paste JSON below or load .json / .card.png.",
             ),
             |ui| {
                 if tg_capsule_btn(
                     ui,
                     pal,
-                    i18n::tr(lang, "Загрузить .json", "Load .json"),
+                    i18n::tr(lang, "PNG-карточка", "PNG Card"),
+                    BtnKind::Secondary,
+                    can_export_card,
+                )
+                .clicked()
+                {
+                    do_export_card = true;
+                }
+                if tg_capsule_btn(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Загрузить .json / .png", "Load .json / .png"),
                     BtnKind::Secondary,
                     true,
                 )
@@ -2943,13 +3176,43 @@ impl SettingsWindow {
             }
         }
         if do_load_file {
-            if let Some(path) = rfd::FileDialog::new()
-                .add_filter("JSON", &["json"])
-                .pick_file()
-            {
-                if let Ok(txt) = std::fs::read_to_string(path) {
-                    self.studio_json = txt;
-                    self.revalidate_studio();
+            self.pending_dialog = Some(PendingFileDialog::ImportSkin);
+        }
+        if do_export_card {
+            let export_source = if !self.studio_json.trim().is_empty() && self.studio_errors.is_empty() {
+                let res = validate_skin_json(&self.studio_json);
+                res.skin.map(|sk| {
+                    let id = sk.id.clone();
+                    let name = sk.name.clone();
+                    let compiled = CompiledSkin::compile(Arc::new(sk));
+                    (name, id, res.cleaned_json, compiled)
+                })
+            } else {
+                self.skins
+                    .iter()
+                    .find(|r| r.id == self.settings.active_skin_id)
+                    .or_else(|| self.skins.first())
+                    .map(|rec| {
+                        let compiled = CompiledSkin::compile(rec.skin.clone());
+                        (rec.name.clone(), rec.id.clone(), rec.raw_json.clone(), compiled)
+                    })
+            };
+            if let Some((name, id, raw_json, compiled)) = export_source {
+                match crate::viral_cards::encode_skin_trading_card_png(&raw_json, &compiled) {
+                    Ok(bytes) => {
+                        self.pending_dialog = Some(PendingFileDialog::ExportSkinCardPng {
+                            name,
+                            id,
+                            bytes,
+                        });
+                    }
+                    Err(_) => {
+                        self.set_toast(i18n::tr(
+                            lang,
+                            "Не удалось создать PNG-карточку",
+                            "Failed to create PNG Card",
+                        ));
+                    }
                 }
             }
         }
@@ -3150,11 +3413,7 @@ impl SettingsWindow {
 
         if do_away {
             self.bus.send(AppEvent::ToggleAwayBreak);
-            let grace = self.settings.away_grace_sec;
-            self.set_toast(match lang {
-                Lang::Ru => format!("Перерыв запущен — отсчёт начнётся через {grace} сек"),
-                Lang::En => format!("Break started — idle tracking begins in {grace}s"),
-            });
+            self.set_toast(i18n::tr(lang, "Перерыв переключён", "Break toggled"));
         }
 
         if test_soft {
@@ -3167,8 +3426,259 @@ impl SettingsWindow {
             self.bus.send(AppEvent::ResetBreakTimer);
             self.set_toast(i18n::tr(lang, "Таймер перерыва перезапущен", "Break timer restarted"));
         }
+
+        // Smoke Timer Card
+        let mut smoke_changed = false;
+        let mut do_smoke_off_sched = false;
+        let mut do_smoke_prompt = false;
+        self.search.anchor(ui, K::SmokeTimer);
+        tg_card(
+            ui,
+            pal,
+            i18n::tr(lang, "Таймер перекуров (Smoke Timer)", "Smoke Timer"),
+            i18n::tr(
+                lang,
+                "Равномерно распределяет дневной лимит по активным часам дня. Можно отказаться от перекура и копить сэкономленные.",
+                "Evenly paces your daily quota across waking hours. Skip breaks when offered to build your saved streak.",
+            ),
+            |_| {},
+            |ui| {
+                if tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Разрешения на перекур от персонажа", "Companion-paced smoke approvals"),
+                    i18n::tr(
+                        lang,
+                        "Персонаж подскажет, когда можно выйти на перекур, а в остальное время напомнит подождать",
+                        "Companion notifies you when a smoke break is due and paces the rest of the day",
+                    ),
+                    &mut self.settings.smoke_timer_enabled,
+                    false,
+                ) {
+                    if self.settings.smoke_timer_enabled {
+                        self.settings.smoke_prompt_answered = true;
+                    }
+                    changed = true;
+                    smoke_changed = true;
+                }
+
+                // Daily limit stepper + quick chips
+                tg_centered_row(ui, 36.0, |ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(lang, "Лимит сигарет в день", "Daily smoke limit"))
+                            .size(13.5)
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if personal::chip(ui, pal, "+", false).clicked()
+                            && self.settings.smoke_daily_limit < 60
+                        {
+                            self.settings.smoke_daily_limit += 1;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                        ui.label(
+                            RichText::new(self.settings.smoke_daily_limit.to_string())
+                                .size(15.0)
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        if personal::chip(ui, pal, "−", false).clicked()
+                            && self.settings.smoke_daily_limit > 1
+                        {
+                            self.settings.smoke_daily_limit -= 1;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    for preset in [5u32, 10, 15, 20] {
+                        let lbl = preset.to_string();
+                        if personal::chip(ui, pal, &lbl, self.settings.smoke_daily_limit == preset)
+                            .clicked()
+                            && self.settings.smoke_daily_limit != preset
+                        {
+                            self.settings.smoke_daily_limit = preset;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                    }
+                });
+                ui.add_space(12.0);
+
+                // Active waking hours row
+                tg_centered_row(ui, 36.0, |ui| {
+                    ui.label(
+                        RichText::new(i18n::tr(lang, "Активные часы дня", "Active waking hours"))
+                            .size(13.5)
+                            .color(pal.ink),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if personal::chip(ui, pal, "+", false).clicked() {
+                            self.settings.smoke_sleep_hour =
+                                (self.settings.smoke_sleep_hour + 1) % 24;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("{:02}:00", self.settings.smoke_sleep_hour))
+                                .size(13.5)
+                                .monospace()
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        if personal::chip(ui, pal, "−", false).clicked() {
+                            self.settings.smoke_sleep_hour =
+                                (self.settings.smoke_sleep_hour + 23) % 24;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                        ui.label(RichText::new("—").size(13.5).color(pal.ink_muted));
+                        if personal::chip(ui, pal, "+", false).clicked() {
+                            self.settings.smoke_wake_hour =
+                                (self.settings.smoke_wake_hour + 1) % 24;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("{:02}:00", self.settings.smoke_wake_hour))
+                                .size(13.5)
+                                .monospace()
+                                .strong()
+                                .color(pal.accent),
+                        );
+                        if personal::chip(ui, pal, "−", false).clicked() {
+                            self.settings.smoke_wake_hour =
+                                (self.settings.smoke_wake_hour + 23) % 24;
+                            changed = true;
+                            smoke_changed = true;
+                        }
+                    });
+                });
+                ui.add_space(12.0);
+
+                // Live status summary box
+                let snap = crate::smoke_timer::current_smoke_snapshot();
+                let limit = self.settings.smoke_daily_limit.clamp(1, 60);
+                let next_lbl = if snap.smoked_today >= limit {
+                    i18n::tr(lang, "Лимит исчерпан до утра", "Daily limit reached until morning")
+                        .to_string()
+                } else if let Some(ts) = snap.next_due_ts {
+                    if ts <= chrono::Local::now().timestamp() {
+                        i18n::tr(lang, "Доступно сейчас", "Available now").to_string()
+                    } else {
+                        crate::smoke_timer::format_time_hhmm(ts)
+                    }
+                } else {
+                    i18n::tr(lang, "Доступно сейчас", "Available now").to_string()
+                };
+
+                egui::Frame::NONE
+                    .fill(pal.surface_sunken)
+                    .stroke(Stroke::new(1.0_f32, pal.border))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::symmetric(14, 10))
+                    .show(ui, |ui| {
+                        ui.set_width((ui.available_width() - 2.0).max(160.0));
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(i18n::tr(lang, "Сегодня:", "Today:"))
+                                    .size(12.5)
+                                    .color(pal.ink_muted),
+                            );
+                            ui.label(
+                                RichText::new(format!("{} / {limit}", snap.smoked_today))
+                                    .size(13.0)
+                                    .strong()
+                                    .color(if snap.smoked_today >= limit {
+                                        pal.danger
+                                    } else {
+                                        pal.ink
+                                    }),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(&next_lbl)
+                                        .size(12.5)
+                                        .strong()
+                                        .color(pal.accent),
+                                );
+                                ui.label(
+                                    RichText::new(i18n::tr(lang, "Следующий:", "Next allowed:"))
+                                        .size(12.5)
+                                        .color(pal.ink_muted),
+                                );
+                            });
+                        });
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(match lang {
+                                Lang::Ru => format!(
+                                    "Пропущено / сэкономлено: {} (всего: {})",
+                                    snap.skipped_today, snap.total_skipped
+                                ),
+                                Lang::En => format!(
+                                    "Skipped / saved: {} (total: {})",
+                                    snap.skipped_today, snap.total_skipped
+                                ),
+                            })
+                            .size(12.5)
+                            .color(pal.success),
+                        );
+                    });
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Покурил вне графика", "Smoked off-schedule"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_smoke_off_sched = true;
+                    }
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Опрос от персонажа", "Character question"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        do_smoke_prompt = true;
+                    }
+                });
+            },
+        );
+
         if changed {
             self.commit_settings();
+        }
+        if smoke_changed {
+            self.bus.send(AppEvent::SmokeStateChanged);
+        }
+        if do_smoke_off_sched {
+            self.bus.send(AppEvent::SmokeLogOffSchedule);
+            self.set_toast(i18n::tr(
+                lang,
+                "Перекур вне графика записан",
+                "Off-schedule smoke logged",
+            ));
+        }
+        if do_smoke_prompt {
+            self.bus.send(AppEvent::SmokePromptTrigger);
+            self.set_toast(i18n::tr(
+                lang,
+                "Персонаж сейчас спросит про перекуры",
+                "Character will ask about smoking",
+            ));
         }
     }
 
@@ -3191,6 +3701,8 @@ impl SettingsWindow {
         let mut changed = false;
         #[cfg(windows)]
         let mut toast_supp_changed = false;
+        #[cfg(windows)]
+        let mut notif_sound_supp_changed = false;
         let mut send_test = false;
 
         tg_card(
@@ -3201,14 +3713,20 @@ impl SettingsWindow {
             |_| {},
             |ui| {
                 self.search.anchor(ui, K::Notify);
-                changed |= tg_switch_row(
+                if tg_switch_row(
                     ui,
                     pal,
                     if cfg!(target_os = "macos") { i18n::mac_text(lang,"react") } else { i18n::tr(lang, "Реагировать на уведомления Windows", "React to Windows notifications") },
                     if cfg!(windows) { i18n::tr(lang, "Эмоция + облачко с названием приложения и текстом", "Show an expression and bubble with app name and message") } else { i18n::mac_text(lang,"banners") },
                     &mut self.settings.notifications_enabled,
                     false,
-                );
+                ) {
+                    changed = true;
+                    #[cfg(windows)]
+                    {
+                        notif_sound_supp_changed = true;
+                    }
+                }
                 #[cfg(target_os = "macos")]
                 if self.settings.notifications_enabled && tg_capsule_btn(ui,pal,i18n::mac_text(lang,"access"),BtnKind::Secondary,true).clicked() {
                     let _ = std::process::Command::new("/usr/bin/open").arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").spawn();
@@ -3231,9 +3749,102 @@ impl SettingsWindow {
                     changed = true;
                     toast_supp_changed = true;
                 }
+                #[cfg(windows)]
+                self.search.anchor(ui, K::MuteSysNotif);
+                #[cfg(windows)]
+                if tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Выключать звук системных уведомлений", "Mute system notification sounds"),
+                    i18n::tr(
+                        lang,
+                        "Автоматически отключает стандартные звуки уведомлений Windows, пока включены уведомления в Pixel Pal",
+                        "Automatically silences Windows notification chimes while Pixel Pal notifications are enabled",
+                    ),
+                    &mut self.settings.mute_system_notification_sound,
+                    true,
+                ) {
+                    changed = true;
+                    notif_sound_supp_changed = true;
+                }
 
                 let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
                 ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                ui.add_space(12.0);
+
+                // Custom Notification Sound row
+                self.search.anchor(ui, K::CustomSound);
+                let custom_trimmed = self.settings.custom_notification_sound.trim();
+                let current_sound_name = if custom_trimmed.is_empty() {
+                    i18n::tr(lang, "Встроенный 8-бит синтезатор", "Built-in 8-bit synth").to_string()
+                } else {
+                    std::path::Path::new(custom_trimmed)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(custom_trimmed)
+                        .to_string()
+                };
+                ui.label(
+                    RichText::new(i18n::tr(lang, "Свой звук уведомлений", "Custom notification sound"))
+                        .size(14.0)
+                        .color(pal.ink),
+                );
+                ui.add_space(2.0);
+                ui.label(
+                    RichText::new(current_sound_name)
+                        .size(12.5)
+                        .color(if custom_trimmed.is_empty() { pal.ink_muted } else { pal.accent }),
+                );
+                ui.add_space(8.0);
+                ui.horizontal_wrapped(|ui| {
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Выбрать файл…", "Choose file…"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.pending_dialog = Some(PendingFileDialog::PickNotificationSound);
+                    }
+                    if tg_capsule_btn(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Прослушать", "Preview"),
+                        BtnKind::Secondary,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        crate::sound::play_notification_sound(
+                            self.settings.notification_volume.max(35) as u8,
+                            &self.settings.custom_notification_sound,
+                        );
+                    }
+                    if !self.settings.custom_notification_sound.trim().is_empty()
+                        && tg_capsule_btn(
+                            ui,
+                            pal,
+                            i18n::tr(lang, "Сбросить", "Reset"),
+                            BtnKind::DangerSoft,
+                            true,
+                        )
+                        .clicked()
+                    {
+                        self.settings.custom_notification_sound.clear();
+                        changed = true;
+                        self.set_toast(i18n::tr(
+                            lang,
+                            "Восстановлен встроенный 8-бит звук",
+                            "Restored built-in 8-bit synth",
+                        ));
+                    }
+                });
+                ui.add_space(12.0);
+
+                let (sep_r2, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep_r2, 0.0, pal.border);
                 ui.add_space(12.0);
 
                 self.search.anchor(ui, K::Bubble);
@@ -3325,6 +3936,12 @@ impl SettingsWindow {
                 self.settings.replace_windows_toasts,
             );
         }
+        #[cfg(windows)]
+        if notif_sound_supp_changed {
+            crate::win_monitor::set_windows_notification_sounds_suppressed(
+                self.settings.notifications_enabled && self.settings.mute_system_notification_sound,
+            );
+        }
         if changed {
             self.commit_settings();
         }
@@ -3366,6 +3983,56 @@ impl SettingsWindow {
                 }
             },
             |ui| {
+                #[cfg(windows)]
+                {
+                    self.search.anchor(ui, K::PrtSc);
+                    if tg_switch_row(
+                        ui,
+                        pal,
+                        i18n::tr(lang, "Отключить системный перехват PrtSc", "Disable system PrtSc capture"),
+                        i18n::tr(
+                            lang,
+                            "Отключает срабатывание системных Ножниц Windows в реестре и выставляет PrtSc / Ctrl + PrtSc",
+                            "Disables Windows Snipping Tool on Print Screen in Registry and sets PrtSc / Ctrl + PrtSc",
+                        ),
+                        &mut self.settings.disable_system_prtsc,
+                        false,
+                    ) {
+                        if self.settings.disable_system_prtsc {
+                            let _ = crate::win_monitor::set_system_prtsc_disabled(true);
+                            self.settings.screenshot_hotkey = "PrintScreen".to_string();
+                            self.settings.screenshot_full_hotkey = "Ctrl+PrintScreen".to_string();
+                            let _ = crate::screenshot::bind_shortcut(
+                                self.bus.main_hwnd(),
+                                crate::screenshot::HOTKEY_ID_REGION,
+                                "PrintScreen",
+                            );
+                            let _ = crate::screenshot::bind_shortcut(
+                                self.bus.main_hwnd(),
+                                crate::screenshot::HOTKEY_ID_FULL,
+                                "Ctrl+PrintScreen",
+                            );
+                            self.commit_settings();
+                            self.set_toast(i18n::tr(
+                                lang,
+                                "Системный PrtSc отключён: назначены PrtSc и Ctrl + PrtSc",
+                                "System PrtSc disabled: bound PrtSc and Ctrl + PrtSc",
+                            ));
+                        } else {
+                            let _ = crate::win_monitor::set_system_prtsc_disabled(false);
+                            self.commit_settings();
+                            self.set_toast(i18n::tr(
+                                lang,
+                                "Системное срабатывание PrtSc восстановлено",
+                                "System PrtSc behavior restored",
+                            ));
+                        }
+                    }
+                    let (sep_r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                    ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                    ui.add_space(10.0);
+                }
+
                 let region_busy = !self.settings.screenshot_hotkey.is_empty()
                     && !crate::screenshot::registered(crate::screenshot::HOTKEY_ID_REGION);
                 let full_busy = !self.settings.screenshot_full_hotkey.is_empty()
@@ -4263,12 +4930,25 @@ impl SettingsWindow {
         let lang_code = lang.as_str();
 
         // Card 1: Today
+        let mut do_share_daily_card = false;
         tg_card(
             ui,
             pal,
             i18n::tr(lang, "Сегодня", "Today"),
             &format_day_label(&today.date, lang_code),
-            |_| {},
+            |ui| {
+                if tg_capsule_btn(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Поделиться карточкой дня (PNG)", "Share Daily Card (PNG)"),
+                    BtnKind::Primary,
+                    true,
+                )
+                .clicked()
+                {
+                    do_share_daily_card = true;
+                }
+            },
             |ui| {
                 let avail_w = ui.available_width();
                 let gap = 12.0;
@@ -4661,6 +5341,14 @@ impl SettingsWindow {
             },
         );
 
+        if do_share_daily_card {
+            self.bus.send(AppEvent::CopyDailyCard);
+            self.set_toast(i18n::tr(
+                lang,
+                "Карточка дня скопирована в буфер обмена!",
+                "Daily card copied to clipboard!",
+            ));
+        }
         if changed { self.commit_settings(); }
     }
 
@@ -5864,16 +6552,17 @@ impl SettingsWindow {
         tg_page_header(
             ui,
             pal,
-            i18n::tr(lang, "Внешний экран (Android)", "External Display (Android)"),
+            i18n::tr(lang, "Внешний экран (Android / iOS)", "External Display (Android / iOS)"),
             i18n::tr(
                 lang,
-                "Выведите помощника на старый Android-телефон или планшет по локальной сети Wi-Fi.",
-                "Show your companion on an old Android phone or tablet over local Wi-Fi.",
+                "Выведите помощника на Android-телефон, iPhone или iPad по локальной сети Wi-Fi.",
+                "Show your companion on an Android phone, iPhone, or iPad over local Wi-Fi.",
             ),
         );
 
         let mut changed = false;
         let st = self.remote.status();
+        let any_enabled = self.settings.remote_display_enabled || self.settings.ios_pwa_enabled;
 
         // Card 1: Connection & Pairing
         tg_card(
@@ -5891,7 +6580,7 @@ impl SettingsWindow {
                             dev
                         ),
                     )
-                } else if st.enabled && st.running {
+                } else if any_enabled && st.running {
                     (
                         pal.accent,
                         i18n::tr(lang, "Ожидание устройства", "Waiting for device").to_string(),
@@ -5912,7 +6601,7 @@ impl SettingsWindow {
             },
             |ui| {
                 self.search.anchor(ui, K::Pair);
-                changed |= tg_switch_row(
+                if tg_switch_row(
                     ui,
                     pal,
                     i18n::tr(lang, "Включить сервер внешнего экрана", "Enable external display server"),
@@ -5923,7 +6612,33 @@ impl SettingsWindow {
                     ),
                     &mut self.settings.remote_display_enabled,
                     false,
-                );
+                ) {
+                    self.remote.set_enabled(self.settings.remote_display_enabled);
+                    if self.settings.remote_display_enabled && !self.settings.ios_pwa_enabled {
+                        self.remote_qr_ios = false;
+                    }
+                    changed = true;
+                }
+
+                self.search.anchor(ui, K::IosPwa);
+                if tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(lang, "Веб-сервер PWA для iOS (Safari)", "iOS PWA Web Server (Safari)"),
+                    i18n::tr(
+                        lang,
+                        "Локальный сервер внешнего экрана со StandBy-режимом и синхронизацией по QR-коду",
+                        "Local external screen server with StandBy mode and QR-code LAN sync",
+                    ),
+                    &mut self.settings.ios_pwa_enabled,
+                    true,
+                ) {
+                    self.remote.set_ios_pwa_enabled(self.settings.ios_pwa_enabled);
+                    if self.settings.ios_pwa_enabled {
+                        self.remote_qr_ios = true;
+                    }
+                    changed = true;
+                }
 
                 if let Some(ref err) = st.last_error {
                     ui.add(
@@ -5941,140 +6656,352 @@ impl SettingsWindow {
                     ui.add_space(6.0);
                 }
 
-                if self.settings.remote_display_enabled {
+                if self.settings.remote_display_enabled || self.settings.ios_pwa_enabled {
                     ui.add_space(4.0);
-                    let avail_w = ui.available_width();
-                    let qr_box_w = 176.0;
-                    let gap = 18.0;
-                    let right_w = (avail_w - qr_box_w - gap).max(180.0);
-                    ui.horizontal_top(|ui| {
-                        ui.spacing_mut().item_spacing.x = 0.0;
-                        // Left: QR code
-                        if let Some(tex) = self.ensure_qr_texture(&st.qr_uri) {
-                            egui::Frame::NONE
-                                .fill(Color32::WHITE)
-                                .corner_radius(CornerRadius::same(12))
-                                .inner_margin(Margin::same(6))
-                                .show(ui, |ui| {
-                                    ui.image((tex.id(), Vec2::new(164.0, 164.0)));
-                                });
+                    ui.horizontal(|ui| {
+                        if personal::chip(ui, pal, "Android App", !self.remote_qr_ios).clicked() {
+                            self.remote_qr_ios = false;
                         }
-                        ui.add_space(gap);
-                        // Right: PIN, IP, instructions, buttons
-                        ui.allocate_ui_with_layout(
-                            Vec2::new(right_w, 0.0),
-                            Layout::top_down(Align::LEFT),
-                            |ui| {
-                                ui.spacing_mut().item_spacing.x = 8.0;
-                                ui.set_width(right_w);
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(i18n::tr(
-                                            lang,
-                                            "Отсканируйте QR в приложении Pixel Pal на Android или выберите этот ПК из списка в сети и введите код:",
-                                            "Scan the QR code in Pixel Pal on Android, or pick this PC from LAN discovery and enter the code:",
-                                        ))
-                                        .size(13.0)
-                                        .color(pal.ink_secondary),
-                                    )
-                                    .wrap(),
-                                );
-                                ui.add_space(10.0);
-
-                                // Big 6-digit PIN badge
-                                let spaced_pin = if st.pin.len() == 6 {
-                                    format!("{} {}", &st.pin[..3], &st.pin[3..])
-                                } else {
-                                    st.pin.clone()
-                                };
-                                egui::Frame::NONE
-                                    .fill(pal.surface_sunken)
-                                    .stroke(Stroke::new(1.0, pal.border))
-                                    .corner_radius(CornerRadius::same(10))
-                                    .inner_margin(Margin::symmetric(14, 8))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.set_min_height(24.0);
-                                            ui.label(
-                                                RichText::new(i18n::tr(lang, "Код привязки:", "Pairing PIN:"))
-                                                    .size(13.0)
-                                                    .color(pal.ink_muted),
-                                            );
-                                            ui.add_space(4.0);
-                                            ui.label(
-                                                RichText::new(spaced_pin)
-                                                    .size(19.0)
-                                                    .strong()
-                                                    .monospace()
-                                                    .color(pal.accent),
-                                            );
-                                        });
-                                    });
-
-                                ui.add_space(8.0);
-                                let addr_list = st
-                                    .local_ips
-                                    .iter()
-                                    .take(2)
-                                    .map(|ip| format!("{ip}:{}", st.port))
-                                    .collect::<Vec<_>>()
-                                    .join("  ·  ");
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(format!(
-                                            "{}: {}",
-                                            i18n::tr(lang, "Адрес в сети", "LAN address"),
-                                            addr_list
-                                        ))
-                                        .size(12.5)
-                                        .monospace()
-                                        .color(pal.ink_muted),
-                                    )
-                                    .wrap(),
-                                );
-
-                                ui.add_space(12.0);
-                                ui.horizontal_wrapped(|ui| {
-                                    if tg_capsule_btn(
-                                        ui,
-                                        pal,
-                                        i18n::tr(lang, "Обновить код", "New PIN"),
-                                        BtnKind::Secondary,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        self.remote.regenerate_pin();
-                                        self.qr_cache = None;
-                                        self.set_toast(i18n::tr(
-                                            lang,
-                                            "Код привязки обновлён",
-                                            "Pairing PIN updated",
-                                        ));
-                                    }
-                                    if tg_capsule_btn(
-                                        ui,
-                                        pal,
-                                        i18n::tr(lang, "Отвязать устройство", "Unpair device"),
-                                        BtnKind::DangerSoft,
-                                        true,
-                                    )
-                                    .clicked()
-                                    {
-                                        let (new_tok, _new_pin) = self.remote.unpair_and_reset();
-                                        self.settings.remote_display_token = new_tok;
-                                        self.qr_cache = None;
-                                        changed = true;
-                                        self.set_toast(i18n::tr(
-                                            lang,
-                                            "Устройство отвязано",
-                                            "Device unpaired",
-                                        ));
-                                    }
-                                });
-                            },
-                        );
+                        if personal::chip(ui, pal, "iOS PWA (Safari)", self.remote_qr_ios).clicked() {
+                            self.remote_qr_ios = true;
+                        }
                     });
+                    ui.add_space(10.0);
+
+                    if self.remote_qr_ios {
+                        if !self.settings.ios_pwa_enabled {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(i18n::tr(
+                                        lang,
+                                        "Включите веб-сервер PWA, чтобы открыть помощника в Safari на iPhone или iPad.",
+                                        "Enable the iOS PWA Web Server to open your companion in Safari on iPhone or iPad.",
+                                    ))
+                                    .size(13.0)
+                                    .color(pal.ink_secondary),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(8.0);
+                            if tg_capsule_btn(
+                                ui,
+                                pal,
+                                i18n::tr(lang, "Включить веб-сервер iOS PWA", "Enable iOS PWA server"),
+                                BtnKind::Primary,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.settings.ios_pwa_enabled = true;
+                                self.remote.set_ios_pwa_enabled(true);
+                                changed = true;
+                            }
+                        } else {
+                            let ios_qr_url = self.remote.ios_pwa_qr_url();
+                            let avail_w = ui.available_width();
+                            let qr_box_w = 176.0;
+                            let gap = 18.0;
+                            let right_w = (avail_w - qr_box_w - gap).max(180.0);
+                            ui.horizontal_top(|ui| {
+                                ui.spacing_mut().item_spacing.x = 0.0;
+                                if let Some(ref url) = ios_qr_url {
+                                    if let Some(tex) = self.ensure_qr_texture(url) {
+                                        egui::Frame::NONE
+                                            .fill(Color32::WHITE)
+                                            .corner_radius(CornerRadius::same(12))
+                                            .inner_margin(Margin::same(6))
+                                            .show(ui, |ui| {
+                                                ui.image((tex.id(), Vec2::new(164.0, 164.0)));
+                                            });
+                                    }
+                                }
+                                ui.add_space(gap);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(right_w, 0.0),
+                                    Layout::top_down(Align::LEFT),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 8.0;
+                                        ui.set_width(right_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(i18n::tr(
+                                                    lang,
+                                                    "1. Подключите iPhone/iPad к этой же Wi-Fi сети и наведите Камеру на QR-код.\n2. В Safari нажмите Поделиться → На экран «Домой».\n3. Поверните горизонтально для режима StandBy!",
+                                                    "1. Connect iPhone/iPad to the same Wi-Fi and point the Camera at the QR code.\n2. In Safari tap Share → Add to Home Screen.\n3. Rotate horizontally for StandBy mode!",
+                                                ))
+                                                .size(12.5)
+                                                .color(pal.ink_secondary),
+                                            )
+                                            .wrap(),
+                                        );
+                                        ui.add_space(10.0);
+
+                                        let spaced_pin = if st.pin.len() == 6 {
+                                            format!("{} {}", &st.pin[..3], &st.pin[3..])
+                                        } else {
+                                            st.pin.clone()
+                                        };
+                                        egui::Frame::NONE
+                                            .fill(pal.surface_sunken)
+                                            .stroke(Stroke::new(1.0_f32, pal.border))
+                                            .corner_radius(CornerRadius::same(10))
+                                            .inner_margin(Margin::symmetric(14, 8))
+                                            .show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.set_min_height(24.0);
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(lang, "Код привязки:", "Pairing PIN:"))
+                                                            .size(13.0)
+                                                            .color(pal.ink_muted),
+                                                    );
+                                                    ui.add_space(4.0);
+                                                    ui.label(
+                                                        RichText::new(spaced_pin)
+                                                            .size(19.0)
+                                                            .strong()
+                                                            .monospace()
+                                                            .color(pal.accent),
+                                                    );
+                                                });
+                                            });
+
+                                        if let Some(ref url) = ios_qr_url {
+                                            let base_url = url.split('?').next().unwrap_or(url);
+                                            ui.add_space(8.0);
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(base_url)
+                                                        .size(12.5)
+                                                        .monospace()
+                                                        .color(pal.ink_muted),
+                                                )
+                                                .wrap(),
+                                            );
+                                        }
+
+                                        ui.add_space(10.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            if let Some(ref url) = ios_qr_url {
+                                                if tg_capsule_btn(
+                                                    ui,
+                                                    pal,
+                                                    i18n::tr(lang, "Скопировать ссылку", "Copy link"),
+                                                    BtnKind::Primary,
+                                                    true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    if crate::watcher::set_clipboard_text(url).is_ok() {
+                                                        self.set_toast(i18n::tr(
+                                                            lang,
+                                                            "Ссылка для iOS скопирована",
+                                                            "iOS link copied",
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            if tg_capsule_btn(
+                                                ui,
+                                                pal,
+                                                i18n::tr(lang, "Обновить код", "New PIN"),
+                                                BtnKind::Secondary,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.remote.regenerate_pin();
+                                                self.qr_cache = None;
+                                                self.set_toast(i18n::tr(
+                                                    lang,
+                                                    "Код привязки обновлён",
+                                                    "Pairing PIN updated",
+                                                ));
+                                            }
+                                            if tg_capsule_btn(
+                                                ui,
+                                                pal,
+                                                i18n::tr(lang, "Отвязать устройство", "Unpair device"),
+                                                BtnKind::DangerSoft,
+                                                true,
+                                            )
+                                            .clicked()
+                                            {
+                                                let (new_tok, _new_pin) = self.remote.unpair_and_reset();
+                                                self.settings.remote_display_token = new_tok;
+                                                self.qr_cache = None;
+                                                changed = true;
+                                                self.set_toast(i18n::tr(
+                                                    lang,
+                                                    "Устройство отвязано",
+                                                    "Device unpaired",
+                                                ));
+                                            }
+                                        });
+                                    },
+                                );
+                            });
+                        }
+                    } else if !self.settings.remote_display_enabled {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(i18n::tr(
+                                    lang,
+                                    "Включите сервер внешнего экрана для подключения Android-приложения и автообнаружения.",
+                                    "Enable the external display server for the Android app and LAN auto-discovery.",
+                                ))
+                                .size(13.0)
+                                .color(pal.ink_secondary),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        if tg_capsule_btn(
+                            ui,
+                            pal,
+                            i18n::tr(lang, "Включить сервер Android", "Enable Android server"),
+                            BtnKind::Primary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.settings.remote_display_enabled = true;
+                            self.remote.set_enabled(true);
+                            changed = true;
+                        }
+                    } else {
+                        let avail_w = ui.available_width();
+                        let qr_box_w = 176.0;
+                        let gap = 18.0;
+                        let right_w = (avail_w - qr_box_w - gap).max(180.0);
+                        ui.horizontal_top(|ui| {
+                            ui.spacing_mut().item_spacing.x = 0.0;
+                            // Left: QR code
+                            if let Some(tex) = self.ensure_qr_texture(&st.qr_uri) {
+                                egui::Frame::NONE
+                                    .fill(Color32::WHITE)
+                                    .corner_radius(CornerRadius::same(12))
+                                    .inner_margin(Margin::same(6))
+                                    .show(ui, |ui| {
+                                        ui.image((tex.id(), Vec2::new(164.0, 164.0)));
+                                    });
+                            }
+                            ui.add_space(gap);
+                            // Right: PIN, IP, instructions, buttons
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(right_w, 0.0),
+                                Layout::top_down(Align::LEFT),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.set_width(right_w);
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(i18n::tr(
+                                                lang,
+                                                "Отсканируйте QR в приложении Pixel Pal на Android или выберите этот ПК из списка в сети и введите код:",
+                                                "Scan the QR code in Pixel Pal on Android, or pick this PC from LAN discovery and enter the code:",
+                                            ))
+                                            .size(13.0)
+                                            .color(pal.ink_secondary),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(10.0);
+
+                                    // Big 6-digit PIN badge
+                                    let spaced_pin = if st.pin.len() == 6 {
+                                        format!("{} {}", &st.pin[..3], &st.pin[3..])
+                                    } else {
+                                        st.pin.clone()
+                                    };
+                                    egui::Frame::NONE
+                                        .fill(pal.surface_sunken)
+                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .corner_radius(CornerRadius::same(10))
+                                        .inner_margin(Margin::symmetric(14, 8))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.set_min_height(24.0);
+                                                ui.label(
+                                                    RichText::new(i18n::tr(lang, "Код привязки:", "Pairing PIN:"))
+                                                        .size(13.0)
+                                                        .color(pal.ink_muted),
+                                                );
+                                                ui.add_space(4.0);
+                                                ui.label(
+                                                    RichText::new(spaced_pin)
+                                                        .size(19.0)
+                                                        .strong()
+                                                        .monospace()
+                                                        .color(pal.accent),
+                                                );
+                                            });
+                                        });
+
+                                    ui.add_space(8.0);
+                                    let addr_list = st
+                                        .local_ips
+                                        .iter()
+                                        .take(2)
+                                        .map(|ip| format!("{ip}:{}", st.port))
+                                        .collect::<Vec<_>>()
+                                        .join("  ·  ");
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(format!(
+                                                "{}: {}",
+                                                i18n::tr(lang, "Адрес в сети", "LAN address"),
+                                                addr_list
+                                            ))
+                                            .size(12.5)
+                                            .monospace()
+                                            .color(pal.ink_muted),
+                                        )
+                                        .wrap(),
+                                    );
+
+                                    ui.add_space(12.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        if tg_capsule_btn(
+                                            ui,
+                                            pal,
+                                            i18n::tr(lang, "Обновить код", "New PIN"),
+                                            BtnKind::Secondary,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            self.remote.regenerate_pin();
+                                            self.qr_cache = None;
+                                            self.set_toast(i18n::tr(
+                                                lang,
+                                                "Код привязки обновлён",
+                                                "Pairing PIN updated",
+                                            ));
+                                        }
+                                        if tg_capsule_btn(
+                                            ui,
+                                            pal,
+                                            i18n::tr(lang, "Отвязать устройство", "Unpair device"),
+                                            BtnKind::DangerSoft,
+                                            true,
+                                        )
+                                        .clicked()
+                                        {
+                                            let (new_tok, _new_pin) = self.remote.unpair_and_reset();
+                                            self.settings.remote_display_token = new_tok;
+                                            self.qr_cache = None;
+                                            changed = true;
+                                            self.set_toast(i18n::tr(
+                                                lang,
+                                                "Устройство отвязано",
+                                                "Device unpaired",
+                                            ));
+                                        }
+                                    });
+                                },
+                            );
+                        });
+                    }
                 }
             },
         );
@@ -6434,6 +7361,205 @@ fn vk_to_hotkey_name(vk: u32) -> Option<String> {
     }
 }
 
+fn run_pending_file_dialog(
+    slot: &'static std::thread::LocalKey<RefCell<Option<Box<SettingsWindow>>>>,
+) {
+    let task = slot.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return None;
+        };
+        let win = guard.as_mut()?;
+        let dlg = win.pending_dialog.take()?;
+        Some((dlg, win.lang(), win.settings.notification_volume))
+    });
+    let Some((dlg, lang, notif_vol)) = task else {
+        return;
+    };
+
+    match dlg {
+        PendingFileDialog::ImportSkin => {
+            let picked = rfd::FileDialog::new()
+                .add_filter("Pixel Pal Skin (JSON / PNG)", &["json", "png"])
+                .pick_file();
+            let Some(path) = picked else {
+                return;
+            };
+            let Ok(bytes) = std::fs::read(&path) else {
+                slot.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(win) = guard.as_mut() {
+                            win.set_toast(i18n::tr(
+                                lang,
+                                "Не удалось прочитать файл",
+                                "Failed to read file",
+                            ));
+                            win.dirty = true;
+                            #[cfg(windows)]
+                            unsafe {
+                                let _ = InvalidateRect(win.hwnd, None, false);
+                            }
+                        }
+                    }
+                });
+                return;
+            };
+            let is_png = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("png"))
+                || bytes.starts_with(b"\x89PNG\r\n\x1a\n");
+            let extracted = if is_png {
+                crate::skins::extract_skin_json_from_png(&bytes).ok_or_else(|| {
+                    i18n::tr(
+                        lang,
+                        "Этот PNG не является карточкой скина Pixel Pal",
+                        "This PNG is not a Pixel Pal Skin Card",
+                    )
+                    .to_string()
+                })
+            } else {
+                String::from_utf8(bytes).map_err(|_| {
+                    i18n::tr(
+                        lang,
+                        "Файл скина не является валидным UTF-8 JSON",
+                        "Skin file is not valid UTF-8 JSON",
+                    )
+                    .to_string()
+                })
+            };
+            slot.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        match extracted {
+                            Ok(txt) => {
+                                win.studio_json = txt;
+                                win.revalidate_studio();
+                                if win.tab != SettingsTab::Studio {
+                                    win.navigate(SettingsTab::Studio, None);
+                                }
+                                if is_png {
+                                    win.set_toast(i18n::tr(
+                                        lang,
+                                        "Скин извлечён из PNG-карточки",
+                                        "Skin extracted from PNG Card",
+                                    ));
+                                }
+                            }
+                            Err(msg) => {
+                                win.set_toast(msg);
+                            }
+                        }
+                        win.dirty = true;
+                        #[cfg(windows)]
+                        unsafe {
+                            let _ = InvalidateRect(win.hwnd, None, false);
+                        }
+                    }
+                }
+            });
+        }
+        PendingFileDialog::ExportSkinJson { name, id, raw } => {
+            let fname = format!("{id}.json");
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&fname)
+                .add_filter("Pixel Pal Skin (JSON)", &["json"])
+                .save_file()
+            {
+                let ok = std::fs::write(&path, &raw).is_ok();
+                slot.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(win) = guard.as_mut() {
+                            if ok {
+                                win.set_toast(match lang {
+                                    Lang::Ru => format!("Скин «{name}» выгружен в .json"),
+                                    Lang::En => format!("Exported «{name}» as .json"),
+                                });
+                            }
+                            win.dirty = true;
+                            #[cfg(windows)]
+                            unsafe {
+                                let _ = InvalidateRect(win.hwnd, None, false);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        PendingFileDialog::ExportSkinCardPng { name, id, bytes } => {
+            let fname = format!("{id}.card.png");
+            if let Some(path) = rfd::FileDialog::new()
+                .set_file_name(&fname)
+                .add_filter("Pixel Pal Skin Card (PNG)", &["png"])
+                .save_file()
+            {
+                let ok = std::fs::write(&path, &bytes).is_ok();
+                slot.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(win) = guard.as_mut() {
+                            if ok {
+                                win.set_toast(match lang {
+                                    Lang::Ru => format!("PNG-карточка «{name}» сохранена"),
+                                    Lang::En => format!("Saved PNG Card for «{name}»"),
+                                });
+                            }
+                            win.dirty = true;
+                            #[cfg(windows)]
+                            unsafe {
+                                let _ = InvalidateRect(win.hwnd, None, false);
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        PendingFileDialog::PickNotificationSound => {
+            let picked = rfd::FileDialog::new()
+                .add_filter(
+                    "Audio (WAV / MP3 / M4A / FLAC / WMA)",
+                    &["wav", "mp3", "m4a", "flac", "wma", "aiff", "caf"],
+                )
+                .pick_file();
+            let Some(path) = picked else {
+                return;
+            };
+            let path_str = path.to_string_lossy().to_string();
+            let res = crate::sound::validate_or_preview_custom_sound(
+                &path_str,
+                notif_vol.max(40).min(100) as u8,
+            );
+            slot.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        match res {
+                            Ok(()) => {
+                                win.settings.custom_notification_sound = path_str;
+                                win.commit_settings();
+                                win.set_toast(i18n::tr(
+                                    lang,
+                                    "Свой звук уведомлений выбран",
+                                    "Custom notification sound selected",
+                                ));
+                            }
+                            Err(_) => {
+                                win.set_toast(i18n::tr(
+                                    lang,
+                                    "Не удалось прочитать аудиофайл",
+                                    "Could not read audio file",
+                                ));
+                            }
+                        }
+                        win.dirty = true;
+                        #[cfg(windows)]
+                        unsafe {
+                            let _ = InvalidateRect(win.hwnd, None, false);
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 include!("macos/settings_ui.rs");
 
@@ -6585,43 +7711,49 @@ unsafe fn panel_proc(
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
             slot.with(|c| {
-                if let Some(win) = c.borrow_mut().as_mut() {
-                    let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
-                    win.cursor_pos = pos;
-                    win.pending_events.push(Event::PointerMoved(pos));
-                    win.pending_events.push(Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed: true,
-                        modifiers: current_modifiers(),
-                    });
-                    // Process press immediately in its own egui frame so fast clicks never merge down+up!
-                    win.render_frame();
-                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
+                        win.cursor_pos = pos;
+                        win.pending_events.push(Event::PointerMoved(pos));
+                        win.pending_events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: true,
+                            modifiers: current_modifiers(),
+                        });
+                        // Process press immediately in its own egui frame so fast clicks never merge down+up!
+                        win.render_frame();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             });
+            run_pending_file_dialog(slot);
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
             slot.with(|c| {
-                if let Some(win) = c.borrow_mut().as_mut() {
-                    let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
-                    win.cursor_pos = pos;
-                    win.pending_events.push(Event::PointerMoved(pos));
-                    win.pending_events.push(Event::PointerButton {
-                        pos,
-                        button: PointerButton::Primary,
-                        pressed: false,
-                        modifiers: current_modifiers(),
-                    });
-                    // Process release + follow-up paint so newly clicked state renders immediately
-                    win.render_frame();
-                    win.render_frame();
-                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
+                        win.cursor_pos = pos;
+                        win.pending_events.push(Event::PointerMoved(pos));
+                        win.pending_events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Primary,
+                            pressed: false,
+                            modifiers: current_modifiers(),
+                        });
+                        // Process release + follow-up paint so newly clicked state renders immediately
+                        win.render_frame();
+                        win.render_frame();
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             });
+            run_pending_file_dialog(slot);
             return LRESULT(0);
         }
         WM_RBUTTONDOWN | WM_RBUTTONUP => {
@@ -6629,16 +7761,18 @@ unsafe fn panel_proc(
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
             slot.with(|c| {
-                if let Some(win) = c.borrow_mut().as_mut() {
-                    let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
-                    win.pending_events.push(Event::PointerButton {
-                        pos,
-                        button: PointerButton::Secondary,
-                        pressed,
-                        modifiers: current_modifiers(),
-                    });
-                    win.dirty = true;
-                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
+                        win.pending_events.push(Event::PointerButton {
+                            pos,
+                            button: PointerButton::Secondary,
+                            pressed,
+                            modifiers: current_modifiers(),
+                        });
+                        win.dirty = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             });
             return LRESULT(0);
@@ -6646,15 +7780,17 @@ unsafe fn panel_proc(
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16) as i16 as f32 / 120.0;
             slot.with(|c| {
-                if let Some(win) = c.borrow_mut().as_mut() {
-                    win.pending_events.push(Event::MouseWheel {
-                        unit: egui::MouseWheelUnit::Line,
-                        delta: Vec2::new(0.0, delta * 3.0),
-                        modifiers: current_modifiers(),
-                        phase: egui::TouchPhase::Move,
-                    });
-                    win.dirty = true;
-                    let _ = InvalidateRect(hwnd, None, false);
+                if let Ok(mut guard) = c.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        win.pending_events.push(Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Line,
+                            delta: Vec2::new(0.0, delta * 3.0),
+                            modifiers: current_modifiers(),
+                            phase: egui::TouchPhase::Move,
+                        });
+                        win.dirty = true;
+                        let _ = InvalidateRect(hwnd, None, false);
+                    }
                 }
             });
             return LRESULT(0);
@@ -6664,11 +7800,13 @@ unsafe fn panel_proc(
             if ch >= 32 && ch != 127 {
                 if let Some(c) = char::from_u32(ch) {
                     slot.with(|cell| {
-                        if let Some(win) = cell.borrow_mut().as_mut() {
-                            if win.recording_hotkey == RecordingHotkey::None {
-                                win.pending_events.push(Event::Text(c.to_string()));
-                                win.dirty = true;
-                                let _ = InvalidateRect(hwnd, None, false);
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(win) = guard.as_mut() {
+                                if win.recording_hotkey == RecordingHotkey::None {
+                                    win.pending_events.push(Event::Text(c.to_string()));
+                                    win.dirty = true;
+                                    let _ = InvalidateRect(hwnd, None, false);
+                                }
                             }
                         }
                     });
@@ -6798,6 +7936,7 @@ unsafe fn panel_proc(
                             if win.tab == SettingsTab::Quick {
                                 return;
                             }
+                            win.sync_live_desktop_fields(true);
                             win.settings.settings_win_x = Some(nr.left);
                             win.settings.settings_win_y = Some(nr.top);
                             win.settings.settings_win_w = Some(nw);
@@ -6816,12 +7955,15 @@ unsafe fn panel_proc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, SETTINGS_TIMER_ID);
             slot.with(|cell| {
-                if let Some(win) = cell.borrow_mut().take() {
-                    if win.tab != SettingsTab::Quick {
-                        win.preview_flag.store(false, Ordering::Relaxed);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(win) = guard.take() {
+                        if win.tab != SettingsTab::Quick {
+                            win.preview_flag.store(false, Ordering::Relaxed);
+                        }
                     }
                 }
             });
+            crate::win_monitor::trim_process_memory();
             return LRESULT(0);
         }
         _ => {}
@@ -7053,7 +8195,7 @@ mod tests {
         let w = 1040usize;
         let h = 1120usize;
         let ctx = Context::default();
-        install_fonts(&ctx);
+        install_fonts(&ctx, false);
         let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
             .with_caching(false)
             .with_allow_raster_opt(true);
@@ -7062,6 +8204,7 @@ mod tests {
         settings.theme = "dark".to_string();
         settings.language = "ru".to_string();
         settings.remote_display_enabled = true;
+        settings.ios_pwa_enabled = true;
         settings.daily_summary_enabled = true;
         settings.daily_summary_time = "18:00".to_string();
 
@@ -7084,6 +8227,7 @@ mod tests {
             achievements.levels.insert(second.id.to_string(), 1);
         }
 
+        let last_synced_scale = settings.scale;
         let mut win = SettingsWindow {
             popup: Default::default(),
             search: navigation::Search::new(),
@@ -7098,8 +8242,10 @@ mod tests {
             force_metrics_flag: Arc::new(AtomicBool::new(false)),
             remote,
             qr_cache: None,
+            remote_qr_ios: false,
             ctx,
             sw,
+            anim_frames_since_sw_reset: 0,
             fb: vec![[39, 30, 21, 255]; w * h],
             width: w,
             height: h,
@@ -7107,11 +8253,13 @@ mod tests {
             last_dark_titlebar: Some(true),
             start_time: Instant::now(),
             pending_events: Vec::new(),
+            pending_dialog: None,
             cursor_pos: Pos2::ZERO,
             cursor_icon: egui::CursorIcon::Default,
             tracking_mouse_leave: false,
             tab: SettingsTab::Skins,
             settings,
+            last_synced_scale,
             achievements,
             period: Default::default(),
             daily_stats: DailyStatsData::default(),
@@ -7403,6 +8551,159 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn missed_reminder_delay_chip_strips_old_datetime_prefix() {
+        let now = chrono::Local::now();
+        let mut p = personal::Panel::default();
+        p.input = "01.01.2020 12:30 Позвонить врачу".to_string();
+        p.set_delay(15, now);
+        assert_eq!(p.input, "Позвонить врачу");
+        assert_eq!(p.selected_delay, Some(15));
+        assert!(p.preset.is_some_and(|ts| ts >= now.timestamp() + 14 * 60));
+    }
+
+    #[test]
+    fn settings_ram_fixes_live_field_sync_and_ios_pwa_tab_render() {
+        let ctx = Context::default();
+        install_fonts(&ctx, true);
+        let ctx_full = Context::default();
+        install_fonts(&ctx_full, false);
+        let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+            .with_caching(true)
+            .with_allow_raster_opt(true);
+
+        let mut settings = AppSettings::default();
+        settings.scale = 1.0;
+        settings.remote_display_enabled = false;
+        settings.ios_pwa_enabled = true;
+        let shared = Arc::new(Mutex::new(settings.clone()));
+        let (bus, _rx) = EventBus::new();
+        let remote = RemoteServerHandle::start(
+            bus.clone(),
+            false,
+            47831,
+            "test_tok".to_string(),
+            "Clawd".to_string(),
+        );
+        remote.set_ios_pwa_enabled(true);
+        let skins = load_all_skins();
+
+        let mut win = SettingsWindow {
+            popup: Default::default(),
+            search: navigation::Search::new(),
+            personal: Default::default(),
+            #[cfg(windows)]
+            hwnd: HWND::default(),
+            #[cfg(target_os = "macos")]
+            hwnd: 0,
+            bus,
+            shared_settings: shared.clone(),
+            preview_flag: Arc::new(AtomicBool::new(false)),
+            force_metrics_flag: Arc::new(AtomicBool::new(false)),
+            remote,
+            qr_cache: None,
+            remote_qr_ios: true,
+            ctx: ctx_full,
+            sw,
+            anim_frames_since_sw_reset: 0,
+            fb: vec![[0; 4]; 960 * 760],
+            width: 960,
+            height: 760,
+            dpi_scale: 1.0,
+            last_dark_titlebar: Some(true),
+            start_time: Instant::now(),
+            pending_events: Vec::new(),
+            pending_dialog: None,
+            cursor_pos: Pos2::ZERO,
+            cursor_icon: egui::CursorIcon::Default,
+            tracking_mouse_leave: false,
+            tab: SettingsTab::Skins,
+            settings,
+            last_synced_scale: 1.0,
+            achievements: AchievementsData::default(),
+            period: Default::default(),
+            daily_stats: DailyStatsData::default(),
+            skins,
+            skin_thumbs: HashMap::new(),
+            acc_thumbs: HashMap::new(),
+            expanded_branch: None,
+            wardrobe_compiled: None,
+            wardrobe_tex: None,
+            wardrobe_stage: PixelStage::new(),
+            studio_json: String::new(),
+            studio_mood: CompanionMood::Neutral,
+            studio_event: 0,
+            studio_variant: 0,
+            studio_since: 0.0,
+            studio_gesture: false,
+            studio_compiled: None,
+            studio_tex: None,
+            studio_stage: PixelStage::new(),
+            studio_errors: Vec::new(),
+            studio_warnings: Vec::new(),
+            delete_confirm_skin: None,
+            ignored_apps_text: String::new(),
+            local_drives: vec!["C:".to_string()],
+            last_metrics: None,
+            recording_hotkey: RecordingHotkey::None,
+            update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
+            toast: None,
+            dirty: false,
+        };
+
+        // 1. Static Skins tab does not burn timer frames; Studio & Wardrobe do.
+        assert!(!win.needs_timer_frame());
+        win.tab = SettingsTab::Studio;
+        assert!(win.needs_timer_frame());
+        win.tab = SettingsTab::Wardrobe;
+        assert!(win.needs_timer_frame());
+        win.tab = SettingsTab::Skins;
+
+        // 2. Wardrobe accessory thumbnails compile skin once and reuse wardrobe_compiled.
+        assert!(win.wardrobe_compiled.is_none());
+        let _ = win.ensure_acc_thumb("crown", true);
+        assert!(win.wardrobe_compiled.is_some());
+        let ptr_before = win.wardrobe_compiled.as_ref().unwrap().1.skin.id.as_ptr();
+        let _ = win.ensure_acc_thumb("wizard_hat", false);
+        assert_eq!(win.wardrobe_compiled.as_ref().unwrap().1.skin.id.as_ptr(), ptr_before);
+
+        // 3. Live desktop-mutated fields are preserved on commit and WM_CLOSE.
+        {
+            let mut live = shared.lock().unwrap();
+            live.pos_x = Some(444);
+            live.pos_y = Some(555);
+            live.scale = 1.35;
+            live.hub_width = Some(380);
+            live.hub_height = Some(290);
+            live.smoke_prompt_answered = true;
+        }
+        win.sync_live_desktop_fields(false);
+        assert_eq!(win.settings.pos_x, Some(444));
+        assert_eq!(win.settings.pos_y, Some(555));
+        assert!((win.settings.scale - 1.35).abs() < 1e-6);
+        assert_eq!(win.settings.hub_width, Some(380));
+        assert_eq!(win.settings.hub_height, Some(290));
+        assert!(win.settings.smoke_prompt_answered);
+
+        // User drags slider in Settings to 1.6 -> commit preserves slider change!
+        win.settings.scale = 1.6;
+        win.sync_live_desktop_fields(false);
+        assert!((win.settings.scale - 1.6).abs() < 1e-6);
+
+        // On WM_CLOSE (force_scale = true), live desktop scale wins.
+        shared.lock().unwrap().scale = 1.2;
+        win.sync_live_desktop_fields(true);
+        assert!((win.settings.scale - 1.2).abs() < 1e-6);
+
+        // 4. Remote tab renders iOS PWA QR mode cleanly even when Android server is off.
+        win.tab = SettingsTab::Remote;
+        win.remote_qr_ios = true;
+        win.render_frame();
+        win.render_frame();
+        assert!(win.fb.iter().any(|px| px != &win.fb[0]));
+        assert!(win.qr_cache.as_ref().is_some_and(|(u, _)| u.starts_with("http://")));
     }
 }
 

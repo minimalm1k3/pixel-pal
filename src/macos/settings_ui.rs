@@ -157,4 +157,5 @@ extern "C" fn rust_panel(id: i32, kind: i32, x: f32, y: f32, key: u32, p: *const
             _ => {}
         }
     });
+    run_pending_file_dialog(slot);
 }

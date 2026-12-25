@@ -502,6 +502,34 @@ fn play_pcm_buffer(sample_rate: u32, channels: u16, pcm_i16: &[i16], volume: u8)
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_supported_macos_audio_file(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read sound file: {e}"))?;
+    if !meta.is_file() || meta.len() == 0 {
+        return Err("Custom sound file is missing or empty".to_string());
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if matches!(ext.as_str(), "wav" | "mp3" | "m4a" | "aiff" | "aif" | "caf" | "flac") {
+        Ok(())
+    } else {
+        Err("Unsupported audio format on macOS".to_string())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn spawn_macos_afplay(path: &Path, volume: u8) -> bool {
+    let gain = format!("{:.2}", (volume.min(100) as f32) / 100.0);
+    std::process::Command::new("afplay")
+        .args(["-v", &gain])
+        .arg(path)
+        .spawn()
+        .is_ok()
+}
+
 /// Plays a notification sound: custom audio file if configured and decodable,
 /// otherwise falls back cleanly to the built-in 8-bit `SoundKind::Notify` chime.
 pub fn play_notification_sound(volume: u8, custom_path: &str) {
@@ -514,10 +542,21 @@ pub fn play_notification_sound(volume: u8, custom_path: &str) {
         return;
     }
     let path = Path::new(trimmed);
-    if let Ok((sr, ch, pcm)) = load_or_decode_custom_sound(path) {
-        play_pcm_buffer(sr, ch, &pcm, volume);
-    } else {
+    #[cfg(target_os = "macos")]
+    {
+        if is_supported_macos_audio_file(path).is_ok() && spawn_macos_afplay(path, volume) {
+            return;
+        }
         play_sound(SoundKind::Notify, volume as u32);
+        return;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if let Ok((sr, ch, pcm)) = load_or_decode_custom_sound(path) {
+            play_pcm_buffer(sr, ch, &pcm, volume);
+        } else {
+            play_sound(SoundKind::Notify, volume as u32);
+        }
     }
 }
 
@@ -527,11 +566,23 @@ pub fn validate_or_preview_custom_sound(path: &str, volume: u8) -> Result<(), St
     if trimmed.is_empty() {
         return Err("Empty sound path".to_string());
     }
-    let (sr, ch, pcm) = load_or_decode_custom_sound(Path::new(trimmed))?;
-    if volume > 0 {
-        play_pcm_buffer(sr, ch, &pcm, volume);
+    let p = Path::new(trimmed);
+    #[cfg(target_os = "macos")]
+    {
+        is_supported_macos_audio_file(p)?;
+        if volume > 0 && !spawn_macos_afplay(p, volume) {
+            return Err("Failed to preview sound with afplay".to_string());
+        }
+        return Ok(());
     }
-    Ok(())
+    #[cfg(not(target_os = "macos"))]
+    {
+        let (sr, ch, pcm) = load_or_decode_custom_sound(p)?;
+        if volume > 0 {
+            play_pcm_buffer(sr, ch, &pcm, volume);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(windows)]

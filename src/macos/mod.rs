@@ -178,6 +178,7 @@ impl Desktop {
             s.remote_display_token.clone(),
             pet.compiled_skin.skin.name.clone(),
         );
+        remote.set_ios_pwa_enabled(s.ios_pwa_enabled);
         pet.remote_handle = Some(remote.clone());
         let shared = Arc::new(Mutex::new(s));
         crate::notifications::spawn_notification_watcher(bus.clone(), shared.clone());
@@ -220,6 +221,11 @@ impl Desktop {
             last_cursor: 0,
         })
     }
+    fn remote_active(&self) -> bool {
+        (self.pet.settings.remote_display_enabled || self.pet.settings.ios_pwa_enabled)
+            && self.remote.is_connected()
+    }
+
     fn hide_radial(&mut self) {
         self.radial.reset();
         self.pet.hovered_radial = false;
@@ -366,7 +372,7 @@ impl Desktop {
             }
         }
         self.pet.needs_redraw = true;
-        if self.remote.is_connected() {
+        if self.remote_active() {
             self.remote
                 .push_state_json(self.pet.build_remote_state_json(), true);
             self.remote.push_hub_json(self.pet.build_remote_hub_json())
@@ -407,6 +413,7 @@ impl Desktop {
                             s.pos_x = self.pet.settings.pos_x;
                             s.pos_y = self.pet.settings.pos_y;
                             self.remote.set_enabled(s.remote_display_enabled);
+                            self.remote.set_ios_pwa_enabled(s.ios_pwa_enabled);
                             push_remote = true;
                         }
                         AppEvent::SysMetrics(m) => settings_ui::push_sys_metrics(m),
@@ -423,11 +430,19 @@ impl Desktop {
                             s.smoke_daily_limit = self.pet.settings.smoke_daily_limit;
                             s.smoke_wake_hour = self.pet.settings.smoke_wake_hour;
                             s.smoke_sleep_hour = self.pet.settings.smoke_sleep_hour;
+                            drop(s);
+                            settings_ui::push_smoke_settings(
+                                self.pet.settings.smoke_timer_enabled,
+                                self.pet.settings.smoke_prompt_answered,
+                                self.pet.settings.smoke_daily_limit,
+                                self.pet.settings.smoke_wake_hour,
+                                self.pet.settings.smoke_sleep_hour,
+                            );
                         }
                         _ => {}
                     }
                     self.pet.handle_event(other, self.area());
-                    if push_remote && self.remote.is_connected() {
+                    if push_remote && self.remote_active() {
                         self.remote
                             .push_state_json(self.pet.build_remote_state_json(), true);
                         self.remote.push_hub_json(self.pet.build_remote_hub_json());
@@ -674,7 +689,10 @@ impl Desktop {
             for id in 0..3 {
                 LayeredSurface::hide(id)
             }
-            if self.remote.is_connected() && redraw {
+            if (c.settings.remote_display_enabled || c.settings.ios_pwa_enabled)
+                && self.remote.is_connected()
+                && redraw
+            {
                 c.render_skin_stage();
             }
         } else {
@@ -774,7 +792,10 @@ impl Desktop {
                 LayeredSurface::hide(2)
             }
         }
-        if self.remote.is_connected() && redraw {
+        if (c.settings.remote_display_enabled || c.settings.ios_pwa_enabled)
+            && self.remote.is_connected()
+            && redraw
+        {
             if pulse {
                 c.refresh_system_volume();
             }

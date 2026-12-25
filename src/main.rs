@@ -79,6 +79,7 @@ fn format_panic_report(info: &std::panic::PanicHookInfo<'_>) -> String {
 fn install_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        win_monitor::emergency_restore_all_windows_overrides();
         if let Ok(dir) = storage::data_dir() {
             let path = dir.join("crash.log");
             let truncate = std::fs::metadata(&path)
@@ -120,12 +121,15 @@ mod desktop {
 use super::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{implement, w};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, POINTL, WPARAM};
+use windows::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT,
+    POINT, POINTL, WPARAM,
+};
 use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Ole::{
@@ -133,6 +137,18 @@ use windows::Win32::System::Ole::{
     ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+use windows::Win32::System::Threading::{
+    OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
+};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(
+        lp_mutex_attributes: *const std::ffi::c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> HANDLE;
+}
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
@@ -148,14 +164,15 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadCursorW, LoadIconW,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetCursor, SetForegroundWindow, SetTimer,
-    ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, IDC_ARROW, IDC_HAND, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
-    SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_DESTROY,
-    WM_DROPFILES, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER,
-    WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetCursor,
+    SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, HICON,
+    IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_QUERYENDSESSION,
+    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use companion::{compute_main_window_size, CompanionState, HitAction, HubResizeDir};
@@ -182,15 +199,134 @@ const TRAY_CMD_QUIT: u32 = 1009;
 const TRAY_CMD_AWAY_BREAK: u32 = 1010;
 const TRAY_CMD_REMOTE_DISPLAY: u32 = 1011;
 
+static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+
+struct SingleInstanceGuard(HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+fn wait_for_updated_from_pid() {
+    if let Some(pid) = std::env::args()
+        .find_map(|s| s.strip_prefix("--updated-from=")?.parse::<u32>().ok())
+        .filter(|&p| p > 0)
+    {
+        unsafe {
+            if let Ok(proc_h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+                let _ = WaitForSingleObject(proc_h, 5_000);
+                let _ = CloseHandle(proc_h);
+            }
+        }
+    }
+}
+
+struct DeferredOpenPanel {
+    bus: EventBus,
+    shared_settings: Arc<Mutex<storage::AppSettings>>,
+    sys_preview_flag: Arc<AtomicBool>,
+    sys_force_flag: Arc<AtomicBool>,
+    remote: RemoteServerHandle,
+    achievements: storage::AchievementsData,
+    last_sys_metrics: Option<sys_monitor::SysMetricsPayload>,
+    pet_bounds: (i32, i32, i32),
+    tab: Option<String>,
+    files: Option<file_actions::DropMenu>,
+}
+
+struct DeferredScreenshot {
+    main_hwnd: HWND,
+    hud_hwnd: HWND,
+    bus: EventBus,
+    lang: i18n::Lang,
+    was_visible: bool,
+    was_hud_visible: bool,
+    full: bool,
+}
+
+#[derive(Default)]
+struct DeferredActions {
+    open_panels: Vec<DeferredOpenPanel>,
+    screenshot: Option<DeferredScreenshot>,
+}
+
+impl DeferredActions {
+    fn merge(&mut self, other: DeferredActions) {
+        self.open_panels.extend(other.open_panels);
+        if other.screenshot.is_some() {
+            self.screenshot = other.screenshot;
+        }
+    }
+}
+
+fn run_deferred_actions(actions: DeferredActions) {
+    for p in actions.open_panels {
+        settings_ui::open_or_focus(
+            p.bus,
+            p.shared_settings,
+            p.sys_preview_flag,
+            p.sys_force_flag,
+            p.remote,
+            p.achievements,
+            p.last_sys_metrics,
+            p.pet_bounds,
+            p.tab.as_deref(),
+            p.files,
+        );
+    }
+    if let Some(ds) = actions.screenshot {
+        unsafe {
+            if ds.was_visible {
+                let _ = ShowWindow(ds.main_hwnd, SW_HIDE);
+            }
+            if ds.was_hud_visible {
+                let _ = ShowWindow(ds.hud_hwnd, SW_HIDE);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(80));
+        let cap = screenshot::capture_virtual_screen();
+        unsafe {
+            if ds.was_visible {
+                let _ = ShowWindow(ds.main_hwnd, SW_SHOWNOACTIVATE);
+            }
+        }
+        APP.with(|cell| {
+            if let Ok(mut guard) = cell.try_borrow_mut() {
+                if let Some(app) = guard.as_mut() {
+                    if ds.was_hud_visible && app.companion.should_show_hud() {
+                        unsafe {
+                            let _ = ShowWindow(app.hud_hwnd, SW_SHOWNOACTIVATE);
+                        }
+                        app.hud_visible = true;
+                    } else if ds.was_hud_visible {
+                        app.hud_visible = false;
+                        app.hud_surf = None;
+                    }
+                }
+            }
+        });
+        if let Ok(capture) = cap {
+            let _ = screenshot_ui::open_editor(ds.main_hwnd, ds.bus, ds.lang, capture, ds.full);
+        }
+    }
+}
+
 struct AppRuntime {
     finder: cursor_finder::Finder,
     main_hwnd: HWND,
     hud_hwnd: HWND,
     radial_hwnd: HWND,
+    tray_icon: HICON,
     d2d: D2dContext,
     main_surf: LayeredSurface,
-    hud_surf: LayeredSurface,
-    radial_surf: LayeredSurface,
+    hud_surf: Option<LayeredSurface>,
+    radial_surf: Option<LayeredSurface>,
     hud_visible: bool,
     hud_below: bool,
     radial_visible: bool,
@@ -205,6 +341,8 @@ struct AppRuntime {
     remote: RemoteServerHandle,
     last_remote_hub_push: Instant,
     last_fs_check: Instant,
+    started_at: Instant,
+    startup_trimmed: bool,
     mouse_tracked: bool,
     last_hovered_action: Option<HitAction>,
     timer_ms: u32,
@@ -365,6 +503,20 @@ impl IDropTarget_Impl for CompanionDropTarget_Impl {
 }
 
 pub(super) fn run() {
+    wait_for_updated_from_pid();
+    let _single_instance = unsafe {
+        let h = CreateMutexW(
+            std::ptr::null(),
+            0,
+            w!("Local\\PixelPalDesktopSingleInstance").as_ptr(),
+        );
+        if !h.is_invalid() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(h);
+            return;
+        }
+        SingleInstanceGuard(h)
+    };
+
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = OleInitialize(None);
@@ -372,6 +524,11 @@ pub(super) fn run() {
 
     let mut settings = storage::load_settings();
     settings.autostart = win_monitor::get_autostart();
+    if settings.disable_system_prtsc {
+        let _ = win_monitor::set_system_prtsc_disabled(true);
+    } else {
+        settings.disable_system_prtsc = win_monitor::is_system_prtsc_disabled();
+    }
     if settings.remote_display_token.trim().is_empty() {
         settings.remote_display_token = remote_display::generate_token();
         let _ = storage::save_settings(&settings);
@@ -381,9 +538,10 @@ pub(super) fn run() {
     }
     let achievements = storage::load_achievements();
 
-    if settings.replace_windows_toasts {
-        let _ = win_monitor::set_windows_toasts_suppressed(true);
-    }
+    let _ = win_monitor::set_windows_toasts_suppressed(settings.replace_windows_toasts);
+    win_monitor::set_windows_notification_sounds_suppressed(
+        settings.notifications_enabled && settings.mute_system_notification_sound,
+    );
 
     let (bus, rx) = EventBus::new();
     let shared_settings = Arc::new(Mutex::new(settings.clone()));
@@ -506,6 +664,7 @@ pub(super) fn run() {
             settings.remote_display_token.clone(),
             companion.compiled_skin.skin.name.clone(),
         );
+        remote.set_ios_pwa_enabled(settings.ios_pwa_enabled);
         companion.remote_handle = Some(remote.clone());
         companion.remote_hidden = settings.remote_display_mode == "phone_only";
 
@@ -532,12 +691,11 @@ pub(super) fn run() {
         let Ok(main_surf) = LayeredSurface::new(&d2d, companion.win_w, companion.win_h) else {
             return;
         };
-        let Ok(hud_surf) = LayeredSurface::new(&d2d, 220, 120) else {
-            return;
-        };
-        let Ok(radial_surf) = LayeredSurface::new(&d2d, 260, 260) else {
-            return;
-        };
+
+        TASKBAR_CREATED_MSG.store(
+            RegisterWindowMessageW(w!("TaskbarCreated")),
+            Ordering::Relaxed,
+        );
 
         // Register global hotkeys & system tray icon
         if screenshot::register_startup(main_hwnd, &mut settings) {
@@ -556,29 +714,33 @@ pub(super) fn run() {
         }
         add_tray_icon(main_hwnd, hicon);
 
+        let now_init = Instant::now();
         let mut runtime = AppRuntime {
             finder: Default::default(),
             main_hwnd,
             hud_hwnd,
             radial_hwnd,
+            tray_icon: hicon,
             d2d,
             main_surf,
-            hud_surf,
-            radial_surf,
+            hud_surf: None,
+            radial_surf: None,
             hud_visible: false,
             hud_below: false,
             radial_visible: false,
             radial_mouse_tracked: false,
             radial: RadialMenuState::default(),
-            radial_last_step: Instant::now(),
+            radial_last_step: now_init,
             companion,
             rx,
             shared_settings: shared_settings.clone(),
             sys_preview_flag: sys_preview_flag.clone(),
             sys_force_flag: sys_force_flag.clone(),
             remote: remote.clone(),
-            last_remote_hub_push: Instant::now() - Duration::from_secs(10),
-            last_fs_check: Instant::now() - Duration::from_secs(2),
+            last_remote_hub_push: now_init - Duration::from_secs(10),
+            last_fs_check: now_init - Duration::from_secs(2),
+            started_at: now_init,
+            startup_trimmed: false,
             mouse_tracked: false,
             last_hovered_action: None,
             timer_ms: 40,
@@ -632,16 +794,16 @@ pub(super) fn run() {
         // Clean shutdown
         let _ = RevokeDragDrop(main_hwnd);
         remove_tray_icon(main_hwnd);
+        screenshot::unregister_prtsc_ll_hook();
         APP.with(|cell| {
             if let Some(mut app) = cell.borrow_mut().take() {
                 app.companion.daily_stats.save();
                 memory::STORE.with_borrow_mut(|m| m.save());
                 let _ = storage::save_achievements(&app.companion.achievements);
-                if app.companion.settings.replace_windows_toasts {
-                    let _ = win_monitor::set_windows_toasts_suppressed(false);
-                }
             }
         });
+        let _ = win_monitor::set_windows_toasts_suppressed(false);
+        win_monitor::set_windows_notification_sounds_suppressed(false);
         OleUninitialize();
     }
 }
@@ -678,6 +840,21 @@ fn remove_tray_icon(hwnd: HWND) {
 }
 
 impl AppRuntime {
+    fn remote_active(&self) -> bool {
+        (self.companion.settings.remote_display_enabled || self.companion.settings.ios_pwa_enabled)
+            && self.remote.is_connected()
+    }
+
+    fn sync_shared_position(&self) {
+        if let Ok(mut g) = self.shared_settings.lock() {
+            g.pos_x = self.companion.settings.pos_x;
+            g.pos_y = self.companion.settings.pos_y;
+            g.scale = self.companion.settings.scale;
+            g.hub_width = self.companion.settings.hub_width;
+            g.hub_height = self.companion.settings.hub_height;
+        }
+    }
+
     fn present_main(&mut self) {
         if self.companion.hub_open || settings_ui::popup_open() {
             self.companion.hovered_pet = false;
@@ -685,7 +862,7 @@ impl AppRuntime {
             self.hide_radial_immediate();
         }
         if self.companion.is_desktop_hidden() {
-            if self.remote.is_connected() {
+            if self.remote_active() {
                 let is_asleep = self.companion.render_skin_stage();
                 self.remote.push_frame(
                     &self.companion.skin_stage.pixels,
@@ -705,6 +882,8 @@ impl AppRuntime {
                 let _ = ShowWindow(self.hud_hwnd, SW_HIDE);
             }
             self.hud_visible = false;
+            self.hud_surf = None;
+            win_monitor::trim_process_memory();
             self.companion.hud_needs_redraw = false;
         }
         self.companion.last_wa = self.companion.pet_work_area();
@@ -723,7 +902,7 @@ impl AppRuntime {
             self.companion.win_y,
             alpha,
         );
-        if self.remote.is_connected() {
+        if self.remote_active() {
             let is_asleep = self.companion.sleeping || self.companion.settings.dnd;
             self.remote.push_frame(
                 &self.companion.skin_stage.pixels,
@@ -749,7 +928,7 @@ impl AppRuntime {
     }
 
     fn push_remote_snapshot(&mut self, force_state: bool, force_hub: bool) {
-        if !self.remote.is_connected() {
+        if !self.remote_active() {
             return;
         }
         if self.companion.is_desktop_hidden() {
@@ -778,26 +957,41 @@ impl AppRuntime {
                     let _ = ShowWindow(self.hud_hwnd, SW_HIDE);
                 }
                 self.hud_visible = false;
+                self.hud_surf = None;
+                win_monitor::trim_process_memory();
+            } else {
+                self.hud_surf = None;
             }
             self.companion.hud_needs_redraw = false;
             return;
         }
 
+        if self.hud_surf.is_none() {
+            match LayeredSurface::new(&self.d2d, 220, 120) {
+                Ok(surf) => self.hud_surf = Some(surf),
+                Err(_) => {
+                    self.companion.hud_needs_redraw = false;
+                    return;
+                }
+            }
+        }
+        let hud_surf = self.hud_surf.as_mut().unwrap();
+
         let wa = self.companion.pet_work_area();
         // First render with previous below flag to know exact dimensions
         if let Ok((hw, hh)) =
             self.companion
-                .render_hud(&self.d2d, &mut self.hud_surf, self.hud_below)
+                .render_hud(&self.d2d, hud_surf, self.hud_below)
         {
             let (hx, hy, below) = self.companion.compute_hud_pos(hw, hh, wa);
             if below != self.hud_below {
                 self.hud_below = below;
                 let _ = self
                     .companion
-                    .render_hud(&self.d2d, &mut self.hud_surf, self.hud_below);
+                    .render_hud(&self.d2d, hud_surf, self.hud_below);
             }
             let alpha = (self.companion.settings.opacity.clamp(0.25, 1.0) * 255.0).round() as u8;
-            let _ = self.hud_surf.present_layered(self.hud_hwnd, hx, hy, alpha);
+            let _ = hud_surf.present_layered(self.hud_hwnd, hx, hy, alpha);
             if !self.hud_visible {
                 unsafe {
                     let _ = ShowWindow(self.hud_hwnd, SW_SHOWNOACTIVATE);
@@ -818,6 +1012,10 @@ impl AppRuntime {
                 let _ = ShowWindow(self.radial_hwnd, SW_HIDE);
             }
             self.radial_visible = false;
+            self.radial_surf = None;
+            win_monitor::trim_process_memory();
+        } else {
+            self.radial_surf = None;
         }
     }
 
@@ -833,9 +1031,21 @@ impl AppRuntime {
                     let _ = ShowWindow(self.radial_hwnd, SW_HIDE);
                 }
                 self.radial_visible = false;
+                self.radial_surf = None;
+                win_monitor::trim_process_memory();
+            } else {
+                self.radial_surf = None;
             }
             return;
         }
+
+        if self.radial_surf.is_none() {
+            match LayeredSurface::new(&self.d2d, 260, 260) {
+                Ok(surf) => self.radial_surf = Some(surf),
+                Err(_) => return,
+            }
+        }
+        let radial_surf = self.radial_surf.as_mut().unwrap();
 
         let bounds = self.companion.pet_screen_bounds();
         let wa = win_monitor::get_monitor_work_area_for_point(bounds.0, bounds.1);
@@ -846,7 +1056,7 @@ impl AppRuntime {
             .radial
             .render(
                 &self.d2d,
-                &mut self.radial_surf,
+                radial_surf,
                 bounds,
                 wa,
                 self.companion.dpi_scale,
@@ -860,7 +1070,7 @@ impl AppRuntime {
             )
             .is_ok()
         {
-            let _ = self.radial_surf.present_layered(
+            let _ = radial_surf.present_layered(
                 self.radial_hwnd,
                 self.radial.win_x,
                 self.radial.win_y,
@@ -902,53 +1112,36 @@ impl AppRuntime {
         }
     }
 
-    fn start_screenshot(&mut self, full: bool) {
+    fn prepare_screenshot(&mut self, full: bool) -> Option<DeferredScreenshot> {
         self.finder.hide();
         if screenshot_ui::is_open() {
-            return;
+            return None;
         }
         self.hide_radial_immediate();
         let was_visible = !self.companion.is_desktop_hidden();
-        unsafe {
-            if was_visible {
-                let _ = ShowWindow(self.main_hwnd, SW_HIDE);
-            }
-            if self.hud_visible {
-                let _ = ShowWindow(self.hud_hwnd, SW_HIDE);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(80));
-        let cap = screenshot::capture_virtual_screen();
-        unsafe {
-            if was_visible {
-                let _ = ShowWindow(self.main_hwnd, SW_SHOWNOACTIVATE);
-            }
-            if self.hud_visible && self.companion.should_show_hud() {
-                let _ = ShowWindow(self.hud_hwnd, SW_SHOWNOACTIVATE);
-            } else {
-                self.hud_visible = false;
-            }
-        }
-        if let Ok(capture) = cap {
-            let _ = screenshot_ui::open_editor(
-                self.main_hwnd,
-                self.companion.bus.clone(),
-                self.companion.lang(),
-                capture,
-                full,
-            );
-        }
+        Some(DeferredScreenshot {
+            main_hwnd: self.main_hwnd,
+            hud_hwnd: self.hud_hwnd,
+            bus: self.companion.bus.clone(),
+            lang: self.companion.lang(),
+            was_visible,
+            was_hud_visible: self.hud_visible,
+            full,
+        })
     }
 
-    fn handle_tray_cmd(&mut self, cmd: u32) {
+    fn handle_tray_cmd(&mut self, cmd: u32) -> DeferredActions {
+        let mut deferred = DeferredActions::default();
         match cmd {
             TRAY_CMD_SHOW => {
                 self.companion.user_hidden = !self.companion.user_hidden;
                 self.sync_visibility();
             }
-            TRAY_REMINDER => self.open_settings(Some("quick")),
+            TRAY_REMINDER => {
+                deferred.open_panels.push(self.prepare_open_panel(Some("quick"), None));
+            }
             TRAY_CMD_SETTINGS => {
-                self.open_settings(None);
+                deferred.open_panels.push(self.prepare_open_panel(None, None));
             }
             TRAY_CMD_SYS_MONITOR => {
                 self.companion.settings.sys_monitor_enabled =
@@ -980,7 +1173,7 @@ impl AppRuntime {
                 self.adjust_timer_rate();
             }
             TRAY_CMD_SCREENSHOT => {
-                self.start_screenshot(false);
+                deferred.screenshot = self.prepare_screenshot(false);
             }
             TRAY_CMD_TEST_BREAK => {
                 self.companion.show_break_bubble(false);
@@ -1001,24 +1194,26 @@ impl AppRuntime {
             TRAY_CMD_RESET_POS => {
                 let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                 self.companion.handle_event(AppEvent::ResetWindowPosition, wa);
+                self.sync_shared_position();
                 self.present_main();
                 self.update_hud();
             }
             TRAY_CMD_REMOTE_DISPLAY => {
-                self.open_settings(Some("remote"));
+                deferred.open_panels.push(self.prepare_open_panel(Some("remote"), None));
             }
             TRAY_CMD_QUIT => unsafe {
                 PostQuitMessage(0);
             },
             _ => {}
         }
+        deferred
     }
 
-    fn open_settings(&mut self, tab: Option<&str>) {
-        self.open_panel(tab, None);
-    }
-
-    fn open_panel(&mut self, tab: Option<&str>, files: Option<file_actions::DropMenu>) {
+    fn prepare_open_panel(
+        &mut self,
+        tab: Option<&str>,
+        files: Option<file_actions::DropMenu>,
+    ) -> DeferredOpenPanel {
         let (cx, _, _, top, _, bottom) = self.companion.pet_screen_bounds();
         if tab == Some("quick") {
             self.companion.radial_suppressed = true;
@@ -1028,21 +1223,22 @@ impl AppRuntime {
         } else {
             self.companion.daily_stats.save();
         }
-        settings_ui::open_or_focus(
-            self.companion.bus.clone(),
-            self.shared_settings.clone(),
-            self.sys_preview_flag.clone(),
-            self.sys_force_flag.clone(),
-            self.remote.clone(),
-            self.companion.achievements.clone(),
-            self.companion.last_sys_metrics.clone(),
-            (cx, top, bottom),
-            tab,
+        DeferredOpenPanel {
+            bus: self.companion.bus.clone(),
+            shared_settings: self.shared_settings.clone(),
+            sys_preview_flag: self.sys_preview_flag.clone(),
+            sys_force_flag: self.sys_force_flag.clone(),
+            remote: self.remote.clone(),
+            achievements: self.companion.achievements.clone(),
+            last_sys_metrics: self.companion.last_sys_metrics.clone(),
+            pet_bounds: (cx, top, bottom),
+            tab: tab.map(str::to_string),
             files,
-        );
+        }
     }
 
-    fn drain_events(&mut self) {
+    fn drain_events(&mut self) -> DeferredActions {
+        let mut deferred = DeferredActions::default();
         let mut drop_menu = None;
         let mut quit = false;
         let mut open_settings_tab: Option<Option<String>> = None;
@@ -1077,8 +1273,13 @@ impl AppRuntime {
                 }
                 AppEvent::SettingsUpdated(ref s) => {
                     self.remote.set_enabled(s.remote_display_enabled);
+                    self.remote.set_ios_pwa_enabled(s.ios_pwa_enabled);
+                    win_monitor::set_windows_notification_sounds_suppressed(
+                        s.notifications_enabled && s.mute_system_notification_sound,
+                    );
                     let wa = self.companion.pet_work_area();
                     self.companion.handle_event(ev, wa);
+                    self.sync_shared_position();
                     self.sync_remote_visibility();
                     self.push_remote_snapshot(true, true);
                 }
@@ -1153,19 +1354,19 @@ impl AppRuntime {
                             self.push_remote_snapshot(false, true);
                         }
                         RemoteCommand::ToggleDnd => {
-                            self.handle_tray_cmd(TRAY_CMD_DND);
+                            deferred.merge(self.handle_tray_cmd(TRAY_CMD_DND));
                             self.push_remote_snapshot(true, false);
                         }
                         RemoteCommand::ToggleAway => {
-                            self.handle_tray_cmd(TRAY_CMD_AWAY_BREAK);
+                            deferred.merge(self.handle_tray_cmd(TRAY_CMD_AWAY_BREAK));
                             self.push_remote_snapshot(true, false);
                         }
                         RemoteCommand::ResetBreak => {
-                            self.handle_tray_cmd(TRAY_CMD_RESET_TIMER);
+                            deferred.merge(self.handle_tray_cmd(TRAY_CMD_RESET_TIMER));
                             self.push_remote_snapshot(true, false);
                         }
                         RemoteCommand::ToggleSysMonitor => {
-                            self.handle_tray_cmd(TRAY_CMD_SYS_MONITOR);
+                            deferred.merge(self.handle_tray_cmd(TRAY_CMD_SYS_MONITOR));
                             self.push_remote_snapshot(true, false);
                         }
                         RemoteCommand::SetVolume(level) => {
@@ -1208,12 +1409,20 @@ impl AppRuntime {
                     s.smoke_wake_hour = self.companion.settings.smoke_wake_hour;
                     s.smoke_sleep_hour = self.companion.settings.smoke_sleep_hour;
                     drop(s);
+                    settings_ui::push_smoke_settings(
+                        self.companion.settings.smoke_timer_enabled,
+                        self.companion.settings.smoke_prompt_answered,
+                        self.companion.settings.smoke_daily_limit,
+                        self.companion.settings.smoke_wake_hour,
+                        self.companion.settings.smoke_sleep_hour,
+                    );
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     self.companion.handle_event(AppEvent::SmokeStateChanged, wa);
                 }
                 other => {
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     self.companion.handle_event(other, wa);
+                    self.sync_shared_position();
                 }
             }
         }
@@ -1222,16 +1431,20 @@ impl AppRuntime {
             unsafe {
                 PostQuitMessage(0);
             }
-            return;
+            return deferred;
         }
         if let Some(tab) = open_settings_tab {
-            self.open_settings(tab.as_deref());
+            deferred
+                .open_panels
+                .push(self.prepare_open_panel(tab.as_deref(), None));
         }
         if let Some(menu) = drop_menu {
-            self.open_panel(Some("quick"), Some(menu));
+            deferred
+                .open_panels
+                .push(self.prepare_open_panel(Some("quick"), Some(menu)));
         }
         if let Some(full) = take_shot {
-            self.start_screenshot(full);
+            deferred.screenshot = self.prepare_screenshot(full);
         }
         if self.companion.needs_redraw {
             self.present_main();
@@ -1239,9 +1452,10 @@ impl AppRuntime {
         if self.companion.hud_needs_redraw {
             self.update_hud();
         }
-        if self.remote.is_connected() {
+        if self.remote_active() {
             self.push_remote_snapshot(false, false);
         }
+        deferred
     }
 }
 
@@ -1339,13 +1553,15 @@ fn show_tray_menu_safe(hwnd: HWND) {
     };
 
     if chosen_cmd != 0 {
-        APP.with(|cell| {
+        let deferred = APP.with(|cell| {
             if let Ok(mut guard) = cell.try_borrow_mut() {
                 if let Some(app) = guard.as_mut() {
-                    app.handle_tray_cmd(chosen_cmd);
+                    return app.handle_tray_cmd(chosen_cmd);
                 }
             }
+            DeferredActions::default()
         });
+        run_deferred_actions(deferred);
     }
 }
 
@@ -1450,6 +1666,7 @@ unsafe extern "system" fn radial_wnd_proc(
         WM_LBUTTONDOWN | WM_LBUTTONUP => {
             let lx = loword_i16(lparam.0);
             let ly = hiword_i16(lparam.0);
+            let mut deferred = DeferredActions::default();
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
@@ -1469,7 +1686,7 @@ unsafe extern "system" fn radial_wnd_proc(
                                 .bus
                                 .send(AppEvent::OpenSettings(Some("quick".into()))),
                             radial_menu::RadialAction::Screenshot => {
-                                app.start_screenshot(false);
+                                deferred.screenshot = app.prepare_screenshot(false);
                             }
                             radial_menu::RadialAction::ToggleMonitor => {
                                 app.companion.settings.sys_monitor_enabled =
@@ -1524,6 +1741,7 @@ unsafe extern "system" fn radial_wnd_proc(
                     }
                 }
             });
+            run_deferred_actions(deferred);
             return LRESULT(0);
         }
         _ => {}
@@ -1537,15 +1755,130 @@ unsafe extern "system" fn main_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Relaxed);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        let icon = APP.with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .and_then(|g| g.as_ref().map(|a| a.tray_icon))
+        });
+        if let Some(hicon) = icon {
+            add_tray_icon(hwnd, hicon);
+        }
+        return LRESULT(0);
+    }
+
     match msg {
-        WM_APP_EVENT => {
+        WM_QUERYENDSESSION => return LRESULT(1),
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                screenshot::unregister_prtsc_ll_hook();
+                APP.with(|cell| {
+                    if let Ok(mut guard) = cell.try_borrow_mut() {
+                        if let Some(app) = guard.as_mut() {
+                            app.companion.daily_stats.save();
+                            memory::STORE.with_borrow_mut(|m| m.save());
+                            let _ = storage::save_achievements(&app.companion.achievements);
+                        }
+                    }
+                });
+                win_monitor::emergency_restore_all_windows_overrides();
+            }
+            return LRESULT(0);
+        }
+        WM_DPICHANGED => {
+            let new_dpi = (wparam.0 & 0xFFFF) as u32;
+            let new_scale = (new_dpi as f32 / 96.0).max(1.0);
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
-                        app.drain_events();
+                        let old_w = app.companion.win_w;
+                        let old_h = app.companion.win_h;
+                        app.companion.dpi_scale = new_scale;
+                        let (nw, nh) =
+                            compute_main_window_size(app.companion.settings.scale, new_scale);
+                        app.companion.win_x += (old_w - nw) / 2;
+                        app.companion.win_y += old_h - nh;
+                        app.companion.win_w = nw;
+                        app.companion.win_h = nh;
+                        let wa = win_monitor::get_monitor_work_area_for_hwnd(hwnd);
+                        app.companion.last_wa = wa;
+                        if app.companion.settings.dock_to_taskbar {
+                            app.companion.snap_to_taskbar(wa);
+                        } else {
+                            let (min_x, max_x, min_y, max_y) = app.companion.drag_bounds(wa);
+                            app.companion.win_x = app.companion.win_x.clamp(min_x, max_x);
+                            app.companion.win_y = app.companion.win_y.clamp(min_y, max_y);
+                        }
+                        app.companion.settings.pos_x = Some(app.companion.win_x);
+                        app.companion.settings.pos_y = Some(app.companion.win_y);
+                        app.sync_shared_position();
+                        app.present_main();
+                        app.update_hud();
                     }
                 }
             });
+            return LRESULT(0);
+        }
+        WM_DISPLAYCHANGE => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        let cx = app.companion.win_x + app.companion.win_w / 2;
+                        let cy = app.companion.win_y + app.companion.win_h / 2;
+                        let wa = win_monitor::get_monitor_work_area_for_point(cx, cy);
+                        app.companion.last_wa = wa;
+                        if app.companion.settings.dock_to_taskbar {
+                            app.companion.snap_to_taskbar(wa);
+                        } else {
+                            let (min_x, max_x, min_y, max_y) = app.companion.drag_bounds(wa);
+                            app.companion.win_x = app.companion.win_x.clamp(min_x, max_x);
+                            app.companion.win_y = app.companion.win_y.clamp(min_y, max_y);
+                        }
+                        app.companion.settings.pos_x = Some(app.companion.win_x);
+                        app.companion.settings.pos_y = Some(app.companion.win_y);
+                        app.sync_shared_position();
+                        app.present_main();
+                        app.update_hud();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        let was_dragging = app.companion.dragging;
+                        let was_resizing = app.companion.hub_resizing.take().is_some();
+                        if was_dragging {
+                            app.companion.dragging = false;
+                            app.companion.clear_companion_click_suppress();
+                        }
+                        if was_resizing {
+                            app.companion.note_companion_click_up(Instant::now());
+                            let _ = storage::save_settings(&app.companion.settings);
+                            app.sync_shared_position();
+                        }
+                        if was_dragging || was_resizing {
+                            app.present_main();
+                            app.update_hud();
+                        }
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
+        WM_APP_EVENT => {
+            let deferred = APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        return app.drain_events();
+                    }
+                }
+                DeferredActions::default()
+            });
+            run_deferred_actions(deferred);
             return LRESULT(0);
         }
         WM_APP_TRAY => {
@@ -1553,13 +1886,15 @@ unsafe extern "system" fn main_wnd_proc(
             if mouse_msg == WM_RBUTTONUP {
                 show_tray_menu_safe(hwnd);
             } else if mouse_msg == WM_LBUTTONDBLCLK {
+                let mut deferred = DeferredActions::default();
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(app) = guard.as_mut() {
-                            app.open_settings(None);
+                            deferred.open_panels.push(app.prepare_open_panel(None, None));
                         }
                     }
                 });
+                run_deferred_actions(deferred);
             }
             return LRESULT(0);
         }
@@ -1603,13 +1938,15 @@ unsafe extern "system" fn main_wnd_proc(
             }
             let full = id == screenshot::HOTKEY_ID_FULL;
             if id == screenshot::HOTKEY_ID_REGION || full {
+                let mut deferred = DeferredActions::default();
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(app) = guard.as_mut() {
-                            app.start_screenshot(full);
+                            deferred.screenshot = app.prepare_screenshot(full);
                         }
                     }
                 });
+                run_deferred_actions(deferred);
             }
             return LRESULT(0);
         }
@@ -1621,11 +1958,15 @@ unsafe extern "system" fn main_wnd_proc(
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
                         if let Some(app) = guard.as_mut() {
+                        if !app.startup_trimmed && app.started_at.elapsed() >= Duration::from_secs(8) {
+                            app.startup_trimmed = true;
+                            win_monitor::trim_process_memory();
+                        }
                         // Fullscreen & remote system volume check every 1.2s
                         if app.last_fs_check.elapsed() >= Duration::from_millis(1200) {
                             app.last_fs_check = Instant::now();
                             screenshot::retry_missing(app.main_hwnd, &app.shared_settings.lock().unwrap());
-                            if app.remote.is_connected() {
+                            if app.remote_active() {
                                 app.companion.refresh_system_volume();
                             }
                             app.companion.fullscreen = win_monitor::is_fullscreen_app_active()
@@ -1658,6 +1999,9 @@ unsafe extern "system" fn main_wnd_proc(
                             settings_ui::invitation_shown();
                             let _ = storage::save_settings(&c.settings);
                         }
+                        if moved {
+                            app.sync_shared_position();
+                        }
 
                         let now_step = Instant::now();
                         let dt = now_step
@@ -1680,7 +2024,7 @@ unsafe extern "system" fn main_wnd_proc(
                         if radial_busy || moved || radial_just_closed {
                             app.update_radial();
                         }
-                        if app.remote.is_connected() {
+                        if app.remote_active() {
                             app.push_remote_snapshot(false, false);
                         }
                         app.adjust_timer_rate();
@@ -2010,6 +2354,7 @@ unsafe extern "system" fn main_wnd_proc(
 
                 app.companion.clear_companion_click_suppress();
                 app.companion.finish_drag(wa);
+                app.sync_shared_position();
                 app.adjust_timer_rate();
                 app.present_main();
                 app.update_hud();
@@ -2067,10 +2412,17 @@ unsafe extern "system" fn main_wnd_proc(
                         app.companion.win_y += old_h - nh;
                         app.companion.win_w = nw;
                         app.companion.win_h = nh;
+                        let wa = win_monitor::get_monitor_work_area_for_hwnd(hwnd);
+                        app.companion.last_wa = wa;
                         if app.companion.settings.dock_to_taskbar {
-                            let wa = win_monitor::get_monitor_work_area_for_hwnd(hwnd);
                             app.companion.snap_to_taskbar(wa);
+                        } else {
+                            let (min_x, max_x, min_y, max_y) = app.companion.drag_bounds(wa);
+                            app.companion.win_x = app.companion.win_x.clamp(min_x, max_x);
+                            app.companion.win_y = app.companion.win_y.clamp(min_y, max_y);
                         }
+                        app.companion.settings.pos_x = Some(app.companion.win_x);
+                        app.companion.settings.pos_y = Some(app.companion.win_y);
                         let _ = storage::save_settings(&app.companion.settings);
                         *app.shared_settings.lock().unwrap() = app.companion.settings.clone();
                         app.present_main();
