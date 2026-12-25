@@ -449,6 +449,7 @@ struct AppRuntime {
     remote_state_pushed: bool,
     last_fs_check: Instant,
     last_prtsc_retry: Instant,
+    last_d2d_used_at: Option<Instant>,
     started_at: Instant,
     startup_trimmed: bool,
     mouse_tracked: bool,
@@ -851,6 +852,7 @@ pub(super) fn run() {
             remote_state_pushed: false,
             last_fs_check: now_init - Duration::from_secs(2),
             last_prtsc_retry: now_init - Duration::from_secs(1),
+            last_d2d_used_at: None,
             started_at: now_init,
             startup_trimmed: false,
             mouse_tracked: false,
@@ -1252,6 +1254,59 @@ impl AppRuntime {
             self.present_main();
         }
         self.update_hud();
+    }
+
+    fn release_all_d2d_resources(&mut self) {
+        self.main_surf.release_d2d_target();
+        if let Some(ref s) = self.hud_surf {
+            s.release_d2d_target();
+        }
+        if let Some(ref s) = self.radial_surf {
+            s.release_d2d_target();
+        }
+        self.finder.release_d2d_target();
+        self.d2d.release_d2d_factory();
+        win_monitor::trim_process_memory();
+    }
+
+    fn maintain_d2d_memory(&mut self) {
+        if screenshot_ui::is_open() {
+            return;
+        }
+        let d2d_in_use = self.companion.has_active_d2d_overlay()
+            || self.hud_visible
+            || self.radial_visible
+            || self.finder.is_visible();
+        let has_any_d2d = self.d2d.has_live_factory()
+            || self.main_surf.has_d2d_target()
+            || self.hud_surf.as_ref().is_some_and(|s| s.has_d2d_target())
+            || self.radial_surf.as_ref().is_some_and(|s| s.has_d2d_target())
+            || self.finder.has_d2d_target();
+
+        if !has_any_d2d {
+            self.last_d2d_used_at = None;
+            return;
+        }
+
+        // 1. Periodic 200-frame cap under continuous active overlay (HUD / Mini-Player / Hub)
+        //    so D3D10Warp internal texture & command caches stay strictly bounded forever.
+        if self.d2d.draw_count() >= 200 {
+            self.release_all_d2d_resources();
+            self.last_d2d_used_at = if d2d_in_use { Some(Instant::now()) } else { None };
+            return;
+        }
+
+        // 2. Idle teardown: 2 seconds after all D2D overlays/HUD/radial/finder close,
+        //    drop all ID2D1DCRenderTargets + ID2D1Factory so WARP's ID3D11Device frees to 0 bytes.
+        if d2d_in_use {
+            self.last_d2d_used_at = Some(Instant::now());
+        } else {
+            let idle_since = *self.last_d2d_used_at.get_or_insert_with(Instant::now);
+            if idle_since.elapsed() >= Duration::from_secs(2) {
+                self.release_all_d2d_resources();
+                self.last_d2d_used_at = None;
+            }
+        }
     }
 
     fn adjust_timer_rate(&mut self) {
@@ -2272,6 +2327,7 @@ unsafe extern "system" fn main_wnd_proc(
                         if app.remote_active() {
                             app.push_remote_snapshot(false, false);
                         }
+                        app.maintain_d2d_memory();
                         app.adjust_timer_rate();
                         }
                     }

@@ -73,6 +73,14 @@ impl D2dContext {
     pub fn new() -> Result<Self, String> {
         Ok(Self)
     }
+    pub fn draw_count(&self) -> u32 {
+        0
+    }
+    pub fn reset_draw_count(&self) {}
+    pub fn has_live_factory(&self) -> bool {
+        false
+    }
+    pub fn release_d2d_factory(&self) {}
     pub fn make_text_format(
         &self,
         family: &str,
@@ -184,6 +192,24 @@ impl LayeredSurface {
             )
             .to_vec()
         }
+    }
+    pub fn restore_bgra_bytes(&self, bytes: &[u8]) -> bool {
+        let len = (self.width * self.scale) as usize * (self.height * self.scale) as usize * 4;
+        if bytes.len() != len {
+            return false;
+        }
+        let ptr = unsafe { pal_bytes(self.canvas) as *mut u8 };
+        if ptr.is_null() {
+            return false;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, len);
+        }
+        true
+    }
+    pub fn release_d2d_target(&self) {}
+    pub fn has_d2d_target(&self) -> bool {
+        false
     }
     pub fn present(&self, id: i32, x: i32, y: i32, alpha: f32, interactive: bool) {
         unsafe {
@@ -308,6 +334,111 @@ impl LayeredSurface {
     }
     pub fn end_diamond(&self) {
         unsafe { pal_shape(self.canvas, 8, 0., 0., 0., 0., 0., 0., 0) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_pbgra_nearest_under(
+        &self,
+        sw: u32,
+        sh: u32,
+        data: &[u8],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        a: f32,
+    ) {
+        if sw == 0
+            || sh == 0
+            || w <= 0.0
+            || h <= 0.0
+            || a <= 0.0
+            || data.len() < (sw as usize) * (sh as usize) * 4
+        {
+            return;
+        }
+        let op = (a.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if op == 0 {
+            return;
+        }
+        let ptr = unsafe { pal_bytes(self.canvas) as *mut u8 };
+        if ptr.is_null() {
+            return;
+        }
+        let sc = self.scale as f32;
+        let bw = self.width * self.scale;
+        let bh = self.height * self.scale;
+        let dx = x * sc;
+        let dy = y * sc;
+        let dw = w * sc;
+        let dh = h * sc;
+        let ix0 = ((dx - 0.5).ceil() as i32).clamp(0, bw);
+        let iy0 = ((dy - 0.5).ceil() as i32).clamp(0, bh);
+        let ix1 = ((dx + dw - 0.5).ceil() as i32).clamp(ix0, bw);
+        let iy1 = ((dy + dh - 0.5).ceil() as i32).clamp(iy0, bh);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return;
+        }
+        let inv_dw = sw as f32 / dw;
+        let inv_dh = sh as f32 / dh;
+        let src_stride = sw as usize * 4;
+        let dst_stride = bw as usize * 4;
+        let dst_buf = unsafe { std::slice::from_raw_parts_mut(ptr, (bw as usize) * (bh as usize) * 4) };
+        for py in iy0..iy1 {
+            let sy = (((py as f32 + 0.5 - dy) * inv_dh).floor() as i32).clamp(0, sh as i32 - 1);
+            let srow = &data[(sy as usize) * src_stride..(sy as usize + 1) * src_stride];
+            let doff_row = (py as usize) * dst_stride;
+            for px in ix0..ix1 {
+                let d_off = doff_row + (px as usize) * 4;
+                let da = dst_buf[d_off + 3] as u32;
+                if da == 255 {
+                    continue;
+                }
+                let sx = (((px as f32 + 0.5 - dx) * inv_dw).floor() as i32).clamp(0, sw as i32 - 1);
+                let s_off = (sx as usize) * 4;
+                let mut sa = srow[s_off + 3] as u32;
+                if sa == 0 {
+                    continue;
+                }
+                let mut sb = srow[s_off] as u32;
+                let mut sg = srow[s_off + 1] as u32;
+                let mut sr = srow[s_off + 2] as u32;
+                if op < 255 {
+                    sb = (sb * op + 127) / 255;
+                    sg = (sg * op + 127) / 255;
+                    sr = (sr * op + 127) / 255;
+                    sa = (sa * op + 127) / 255;
+                    if sa == 0 {
+                        continue;
+                    }
+                }
+                if da == 0 {
+                    dst_buf[d_off] = sb.min(255) as u8;
+                    dst_buf[d_off + 1] = sg.min(255) as u8;
+                    dst_buf[d_off + 2] = sr.min(255) as u8;
+                    dst_buf[d_off + 3] = sa.min(255) as u8;
+                } else {
+                    let inv_da = 255 - da;
+                    dst_buf[d_off] = (dst_buf[d_off] as u32 + (sb * inv_da + 127) / 255).min(255) as u8;
+                    dst_buf[d_off + 1] = (dst_buf[d_off + 1] as u32 + (sg * inv_da + 127) / 255).min(255) as u8;
+                    dst_buf[d_off + 2] = (dst_buf[d_off + 2] as u32 + (sr * inv_da + 127) / 255).min(255) as u8;
+                    dst_buf[d_off + 3] = (da + (sa * inv_da + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_pbgra_linear_under(
+        &self,
+        sw: u32,
+        sh: u32,
+        data: &[u8],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        a: f32,
+    ) {
+        self.blit_pbgra_nearest_under(sw, sh, data, x, y, w, h, a);
     }
     #[allow(clippy::too_many_arguments)]
     pub fn blit_pbgra_nearest(

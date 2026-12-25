@@ -90,6 +90,17 @@ fn shakes(points: &VecDeque<(Instant, i32, i32)>, scale: f32) -> bool {
     turns >= 4 && length >= 400. * scale
 }
 impl Finder {
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+    pub fn has_d2d_target(&self) -> bool {
+        self.overlay.as_ref().is_some_and(|(_, s)| s.has_d2d_target())
+    }
+    pub fn release_d2d_target(&self) {
+        if let Some((_, ref s)) = self.overlay {
+            s.release_d2d_target();
+        }
+    }
     pub fn fast(&self) -> bool {
         self.visible || self.moved.is_some_and(|t| t.elapsed().as_millis() < 160)
     }

@@ -400,6 +400,374 @@ pub enum BubbleStyle {
     Bsod,
 }
 
+struct OverlayDibCache {
+    sig: u64,
+    hover_sig: u64,
+    width: i32,
+    height: i32,
+    hit_zones: Vec<HitZone>,
+    hub_rect: Option<UiRect>,
+    hub_max_scroll: f32,
+    overlay_below_pet: bool,
+    last_top_overlay_bottom_y: Option<i32>,
+    bgra: Vec<u8>,
+}
+
+struct OverlayHasher(u64);
+
+impl OverlayHasher {
+    #[inline]
+    fn new() -> Self {
+        Self(0xcbf2_9ce4_8422_2325)
+    }
+    #[inline]
+    fn bytes(&mut self, b: &[u8]) {
+        for &x in b {
+            self.0 ^= x as u64;
+            self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        self.0 ^= 0xff;
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    #[inline]
+    fn u8(&mut self, v: u8) {
+        self.0 ^= v as u64;
+        self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    #[inline]
+    fn bool(&mut self, v: bool) {
+        self.u8(v as u8);
+    }
+    #[inline]
+    fn i32(&mut self, v: i32) {
+        self.bytes(&v.to_le_bytes());
+    }
+    #[inline]
+    fn u32(&mut self, v: u32) {
+        self.bytes(&v.to_le_bytes());
+    }
+    #[inline]
+    fn u64(&mut self, v: u64) {
+        self.bytes(&v.to_le_bytes());
+    }
+    #[inline]
+    fn f32(&mut self, v: f32) {
+        self.u32(v.to_bits());
+    }
+    #[inline]
+    fn str(&mut self, s: &str) {
+        self.bytes(s.as_bytes());
+    }
+    #[inline]
+    fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+/// Pure-CPU crisp pixel-art bitmaps for every floating particle symbol (up to 11x11).
+/// Legend: `.` transparent, `#` primary particle color, `+` bright highlight, `*` warm accent.
+fn particle_glyph_bitmap(sym: &str) -> &'static [&'static str] {
+    match sym {
+        "✦" => &[
+            "....#....",
+            "....#....",
+            "...###...",
+            "..##+##..",
+            "####+####",
+            "..##+##..",
+            "...###...",
+            "....#....",
+            "....#....",
+        ],
+        "✨" => &[
+            "...#.......",
+            "...#....*..",
+            "..###..*+*",
+            ".##+##..*..",
+            "###+###....",
+            ".##+##.....",
+            "..###...#..",
+            "...#...#+#.",
+            "...#....#..",
+        ],
+        "★" => &[
+            "....#....",
+            "....#....",
+            "...###...",
+            "####+####",
+            ".##+++##.",
+            "..#####..",
+            "..##.##..",
+            ".##...##.",
+            ".#.....#.",
+        ],
+        "⚡" => &[
+            ".....###.",
+            "....##+..",
+            "...##+...",
+            "..####...",
+            ".####+##.",
+            "....##+..",
+            "...##+...",
+            "..##.....",
+            ".##......",
+        ],
+        "♪" => &[
+            "....####.",
+            "....#++#.",
+            "....#..#.",
+            "....#....",
+            "....#....",
+            "..###....",
+            ".##+##...",
+            ".#####...",
+            "..###....",
+        ],
+        "♫" => &[
+            "...#######.",
+            "...#+++++#.",
+            "...#.....#.",
+            "...#.....#.",
+            "...#.....#.",
+            ".###...###.",
+            "##+##.##+##",
+            "#####.#####",
+            ".###...###.",
+        ],
+        "💧" => &[
+            "....#....",
+            "...###...",
+            "...###...",
+            "..##+##..",
+            ".##+####.",
+            ".##+####.",
+            ".#######.",
+            "..#####..",
+            "...###...",
+        ],
+        "💨" => &[
+            "....####...",
+            "........##.",
+            ".######..#.",
+            ".......##..",
+            "........... ",
+            "..#####....",
+            ".......##..",
+            "...####....",
+        ],
+        "💥" => &[
+            "....#....",
+            ".#..#..#.",
+            "..#.#.#..",
+            "..##+##..",
+            "##++*++##",
+            "..##+##..",
+            "..#.#.#..",
+            ".#..#..#.",
+            "....#....",
+        ],
+        "🏆" => &[
+            ".#########.",
+            "##.#####.##",
+            "#..#+++#..#",
+            "##.#####.##",
+            "...#####...",
+            "....###....",
+            "....###....",
+            "...#####...",
+            "..#######..",
+        ],
+        "💫" => &[
+            "....#......",
+            "...#+#...*.",
+            "..#####..*.",
+            "...###....#",
+            "....#.....#",
+            ".#.......#.",
+            "..##...##..",
+            "....###....",
+        ],
+        "📋" => &[
+            "...###...",
+            "..#####..",
+            ".##...##.",
+            ".#.+++.#.",
+            ".#.....#.",
+            ".#.+++.#.",
+            ".#.....#.",
+            ".#.++..#.",
+            ".#######.",
+        ],
+        "💢" => &[
+            "..#...#..",
+            "..#...#..",
+            "###...###",
+            ".........",
+            "###...###",
+            "..#...#..",
+            "..#...#..",
+        ],
+        "!" => &[
+            "...###...",
+            "...#+#...",
+            "...###...",
+            "...###...",
+            "...###...",
+            "....#....",
+            ".........",
+            "...###...",
+            "...###...",
+        ],
+        "..." => &[
+            "...........",
+            "...........",
+            "...........",
+            ".##..##..##",
+            ".##..##..##",
+            "...........",
+        ],
+        "♥" | "❤" => &[
+            ".##...##.",
+            "####.####",
+            "#+#######",
+            "#########",
+            ".#######.",
+            "..#####..",
+            "...###...",
+            "....#....",
+        ],
+        "🔥" => &[
+            "....#....",
+            "...###...",
+            "..#####..",
+            ".###*###.",
+            ".##***##.",
+            "###*+*###",
+            ".##***##.",
+            "..#####..",
+            "...###...",
+        ],
+        "☕" => &[
+            "..#..#...",
+            "...#..#..",
+            ".#######.",
+            ".#+++++##",
+            ".######.#",
+            ".######.#",
+            ".#######.",
+            "..#####..",
+            ".#######.",
+        ],
+        "🚬" => &[
+            "........#..",
+            ".......#...",
+            "........#..",
+            "........... ",
+            ".++++++###.",
+            ".++++++#*#.",
+        ],
+        "z" | "Z" => &[
+            ".#######.",
+            "......##.",
+            ".....##..",
+            "....##...",
+            "...##....",
+            "..##.....",
+            ".#######.",
+        ],
+        _ => &[
+            "....#....",
+            "....#....",
+            "...###...",
+            "..##+##..",
+            "####+####",
+            "..##+##..",
+            "...###...",
+            "....#....",
+            "....#....",
+        ],
+    }
+}
+
+/// Rasterizes a floating particle glyph into a stack-allocated 13x13 premultiplied BGRA32 buffer
+/// with an automatic crisp 1px dark pixel outline (ZERO heap allocation, ZERO Direct2D/DWrite).
+fn rasterize_particle_pbgra(sym: &str, color: ColorF) -> (u32, u32, [u8; 13 * 13 * 4]) {
+    const DIM: usize = 13;
+    let rows = particle_glyph_bitmap(sym);
+    let gh = rows.len().min(11);
+    let gw = rows.iter().map(|r| r.trim_end().len()).max().unwrap_or(1).min(11);
+    let ox = (DIM - gw) / 2;
+    let oy = (DIM - gh) / 2;
+
+    let mut grid = [[0u8; DIM]; DIM];
+    for (y, row) in rows.iter().take(gh).enumerate() {
+        for (x, ch) in row.as_bytes().iter().take(gw).enumerate() {
+            let code = match ch {
+                b'#' => 1,
+                b'+' => 2,
+                b'*' => 3,
+                _ => 0,
+            };
+            if code != 0 {
+                grid[oy + y][ox + x] = code;
+            }
+        }
+    }
+
+    let pr = (color.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let pg = (color.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let pb = (color.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let hr = ((pr as u16 * 45 + 255 * 55) / 100) as u8;
+    let hg = ((pg as u16 * 45 + 255 * 55) / 100) as u8;
+    let hb = ((pb as u16 * 45 + 255 * 55) / 100) as u8;
+    // Dark outline rgba(10, 14, 23, 184) premultiplied
+    const OA: u32 = 184;
+    const OB: u8 = ((23 * OA + 127) / 255) as u8;
+    const OG: u8 = ((14 * OA + 127) / 255) as u8;
+    const OR: u8 = ((10 * OA + 127) / 255) as u8;
+
+    let mut buf = [0u8; DIM * DIM * 4];
+    for y in 0..DIM {
+        for x in 0..DIM {
+            let off = (y * DIM + x) * 4;
+            match grid[y][x] {
+                1 => {
+                    buf[off] = pb;
+                    buf[off + 1] = pg;
+                    buf[off + 2] = pr;
+                    buf[off + 3] = 255;
+                }
+                2 => {
+                    buf[off] = hb;
+                    buf[off + 1] = hg;
+                    buf[off + 2] = hr;
+                    buf[off + 3] = 255;
+                }
+                3 => {
+                    // Warm golden sparkle highlight
+                    buf[off] = 128;
+                    buf[off + 1] = 236;
+                    buf[off + 2] = 255;
+                    buf[off + 3] = 255;
+                }
+                _ => {
+                    let has_neighbor = (x > 0 && grid[y][x - 1] != 0)
+                        || (x + 1 < DIM && grid[y][x + 1] != 0)
+                        || (y > 0 && grid[y - 1][x] != 0)
+                        || (y + 1 < DIM && grid[y + 1][x] != 0);
+                    if has_neighbor {
+                        buf[off] = OB;
+                        buf[off + 1] = OG;
+                        buf[off + 2] = OR;
+                        buf[off + 3] = OA as u8;
+                    }
+                }
+            }
+        }
+    }
+    (DIM as u32, DIM as u32, buf)
+}
+
 #[derive(Clone, Debug)]
 pub struct FloatingParticle {
     pub sym: String,
@@ -666,6 +1034,7 @@ pub struct CompanionState {
     pub notif_history: VecDeque<NotifHistoryItem>,
     pub clip_history: crate::clip_spool::ClipSpool,
     pub hit_zones: Vec<HitZone>,
+    overlay_dib_cache: Option<OverlayDibCache>,
     pub needs_redraw: bool,
     pub hud_needs_redraw: bool,
 }
@@ -894,6 +1263,7 @@ impl CompanionState {
                 crate::clip_spool::ClipSpool::new()
             },
             hit_zones: Vec::new(),
+            overlay_dib_cache: None,
             needs_redraw: true,
             hud_needs_redraw: true,
         };
@@ -1399,6 +1769,28 @@ impl CompanionState {
 
     pub fn overlay_occupies_bottom(&self) -> bool {
         (self.is_mini_player_visible() || self.has_visible_bubbles()) && self.overlay_below_pet
+    }
+
+    /// True when any Direct2D vector/text overlay (Pixel Hub, Rest Timer, Speech Bubbles,
+    /// or Mini-Player) is currently visible on the main surface. Floating particles are
+    /// pure-CPU pixel art and deliberately excluded so ambient animations execute ZERO D2D.
+    pub fn has_active_d2d_overlay(&self) -> bool {
+        if self.is_desktop_hidden() {
+            return false;
+        }
+        if self.hub_open {
+            return true;
+        }
+        let now = Instant::now();
+        if self.rest_timer_seconds(now).is_some() {
+            return true;
+        }
+        let radial_active = self.is_radial_active();
+        let has_bubbles = self
+            .bubbles
+            .iter()
+            .any(|b| !radial_active || b.is_persistent_prompt());
+        has_bubbles || self.is_mini_player_visible()
     }
 
     pub fn should_show_hud(&self) -> bool {
@@ -5630,53 +6022,90 @@ impl CompanionState {
         self.win_h + room.clamp(0, extra)
     }
 
-    /// Renders the complete `main` companion window (pet + bubble OR Pixel Hub + mini-player)
-    /// into `surf` and populates `self.hit_zones`.
-    pub fn render_main(&mut self, ctx: &D2dContext, surf: &mut LayeredSurface) {
-        self.hit_zones.clear();
-        self.overlay_below_pet = false;
-        self.last_top_overlay_bottom_y = None;
-        let w = surf.width as f32;
-        let h = self.win_h as f32;
-        let now = Instant::now();
-        let is_asleep = self.render_skin_stage();
-        let chute = self.chute_layer.as_ref().filter(|_| self.parachute.visible());
-        chute.unwrap_or(&self.skin_stage).to_pbgra32(&mut self.pbgra_buf);
-
-        // Compute pet stage placement at bottom-center of main window
-        let lay = self.pet_stage_layout(w, h);
-        let px_scale = lay.px_scale;
-        let draw_w = lay.draw_w;
-        let draw_h = lay.draw_h;
-        let offset_x = (self.win_x - self.main_surface_x()) as f32;
-        let pet_x = lay.pet_x + offset_x;
-        let pet_y = lay.pet_y;
-
-        let _ = is_asleep;
-        let head_top_v = self.head_top_virtual_y() as f32;
-        let head_top_px = if chute.is_some() {
-            (pet_y - PAD_Y as f32 * px_scale).round()
-        } else {
-            (pet_y + head_top_v * px_scale).round()
+    fn draw_particles_cpu(
+        &self,
+        surf: &LayeredSurface,
+        w: f32,
+        offset_x: f32,
+        draw_w: f32,
+        head_top_px: f32,
+        now: Instant,
+        under: bool,
+    ) {
+        if self.particles.is_empty() {
+            return;
+        }
+        let d = self.dpi_scale;
+        let cell = (d * 1.8).round().max(2.0);
+        let draw_sz = 13.0 * cell;
+        let draw_one = |pt: &FloatingParticle| {
+            let p = (now.duration_since(pt.born).as_secs_f32() / 1.3).clamp(0.0, 1.0);
+            let alpha = (if p < 0.2 { p / 0.2 } else { 1.0 - (p - 0.2) / 0.8 }) * pt.color.a;
+            if alpha <= 0.01 {
+                return;
+            }
+            let rise = (6.0 - 40.0 * p) * d;
+            let cx = w * 0.5 + offset_x + pt.x_offset * draw_w;
+            let cy = head_top_px + rise;
+            let px = (cx - draw_sz * 0.5).round();
+            let py = (cy - draw_sz * 0.5).round();
+            let (gw, gh, buf) = rasterize_particle_pbgra(&pt.sym, pt.color);
+            if under {
+                surf.blit_pbgra_nearest_under(gw, gh, &buf, px, py, draw_sz, draw_sz, alpha);
+            } else {
+                surf.blit_pbgra_nearest(gw, gh, &buf, px, py, draw_sz, draw_sz, alpha);
+            }
         };
+        if under {
+            // Front-to-back DstOver: newest particles first so they stay in front of older ones.
+            for pt in self.particles.iter().rev() {
+                draw_one(pt);
+            }
+        } else {
+            for pt in &self.particles {
+                draw_one(pt);
+            }
+        }
+    }
 
-        // Pure-CPU DIB clear + pet blit (ZERO Direct2D / ID2D1Bitmap::CopyFromMemory / WARP churn!)
-        surf.clear_dib();
-
-        // 1. Draw pet sprite (+ exact v1.8.2 `.pet-wrap.drop-target` cyan Gaussian glow & scale(1.05) on file hover!)
-        if let Some(layer) = chute {
+    #[allow(clippy::too_many_arguments)]
+    fn blit_pet_layer(
+        &self,
+        surf: &LayeredSurface,
+        chute_dims: Option<(u32, u32)>,
+        pet_x: f32,
+        pet_y: f32,
+        draw_w: f32,
+        draw_h: f32,
+        px_scale: f32,
+        under: bool,
+    ) {
+        if let Some((cw, ch)) = chute_dims {
             let pad_x = (PAD_X as f32 * px_scale).round();
             let pad_y = (PAD_Y as f32 * px_scale).round();
-            surf.blit_pbgra_nearest(
-                layer.width as u32,
-                layer.height as u32,
-                &self.pbgra_buf,
-                pet_x - pad_x,
-                pet_y - pad_y,
-                draw_w + 2. * pad_x,
-                draw_h + pad_y,
-                1.,
-            );
+            if under {
+                surf.blit_pbgra_nearest_under(
+                    cw,
+                    ch,
+                    &self.pbgra_buf,
+                    pet_x - pad_x,
+                    pet_y - pad_y,
+                    draw_w + 2. * pad_x,
+                    draw_h + pad_y,
+                    1.0,
+                );
+            } else {
+                surf.blit_pbgra_nearest(
+                    cw,
+                    ch,
+                    &self.pbgra_buf,
+                    pet_x - pad_x,
+                    pet_y - pad_y,
+                    draw_w + 2. * pad_x,
+                    draw_h + pad_y,
+                    1.0,
+                );
+            }
         } else if self.drop_glow > 0.001 {
             let gt = self.drop_glow * self.drop_glow * (3.0 - 2.0 * self.drop_glow);
             let scale_mul = 1.0 + 0.05 * gt;
@@ -5687,24 +6116,60 @@ impl CompanionState {
 
             let (gw, gh, pad, glow_buf) = build_drop_target_glow(&self.pbgra_buf, STAGE_W, STAGE_H, gt);
             let pad_px = (pad * 2) as f32 * (eff_w / STAGE_W as f32);
-            surf.blit_pbgra_linear(
-                gw as u32,
-                gh as u32,
-                &glow_buf,
-                eff_x - pad_px,
-                eff_y - pad_px,
-                eff_w + pad_px * 2.0,
-                eff_h + pad_px * 2.0,
-                1.0,
-            );
-            surf.blit_pbgra_nearest(
+            if under {
+                // Front-to-back DstOver: pet first (behind overlay+particles), then glow behind pet.
+                surf.blit_pbgra_nearest_under(
+                    STAGE_W as u32,
+                    STAGE_H as u32,
+                    &self.pbgra_buf,
+                    eff_x,
+                    eff_y,
+                    eff_w,
+                    eff_h,
+                    1.0,
+                );
+                surf.blit_pbgra_linear_under(
+                    gw as u32,
+                    gh as u32,
+                    &glow_buf,
+                    eff_x - pad_px,
+                    eff_y - pad_px,
+                    eff_w + pad_px * 2.0,
+                    eff_h + pad_px * 2.0,
+                    1.0,
+                );
+            } else {
+                // Back-to-front SrcOver: glow first, then pet on top.
+                surf.blit_pbgra_linear(
+                    gw as u32,
+                    gh as u32,
+                    &glow_buf,
+                    eff_x - pad_px,
+                    eff_y - pad_px,
+                    eff_w + pad_px * 2.0,
+                    eff_h + pad_px * 2.0,
+                    1.0,
+                );
+                surf.blit_pbgra_nearest(
+                    STAGE_W as u32,
+                    STAGE_H as u32,
+                    &self.pbgra_buf,
+                    eff_x,
+                    eff_y,
+                    eff_w,
+                    eff_h,
+                    1.0,
+                );
+            }
+        } else if under {
+            surf.blit_pbgra_nearest_under(
                 STAGE_W as u32,
                 STAGE_H as u32,
                 &self.pbgra_buf,
-                eff_x,
-                eff_y,
-                eff_w,
-                eff_h,
+                pet_x,
+                pet_y,
+                draw_w,
+                draw_h,
                 1.0,
             );
         } else {
@@ -5719,6 +6184,235 @@ impl CompanionState {
                 1.0,
             );
         }
+    }
+
+    fn compute_overlay_hover_sig(hit_zones: &[HitZone], cursor_local: Option<(f32, f32)>) -> u64 {
+        let Some((cx, cy)) = cursor_local else {
+            return 0;
+        };
+        let mut h = OverlayHasher::new();
+        let mut matched = false;
+        for (idx, z) in hit_zones.iter().enumerate() {
+            if z.rect.contains(cx, cy) {
+                h.u32(idx as u32);
+                matched = true;
+            }
+        }
+        if matched { h.finish() } else { 0 }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn compute_overlay_sig(
+        &self,
+        surf_w: i32,
+        surf_h: i32,
+        head_top_px: f32,
+        feet: f32,
+        rest: Option<u64>,
+        visible_bubbles: &[(usize, BubbleState)],
+        show_mini_player: bool,
+        now: Instant,
+    ) -> u64 {
+        let mut h = OverlayHasher::new();
+        h.i32(surf_w);
+        h.i32(surf_h);
+        h.i32(self.win_x);
+        h.i32(self.win_y);
+        h.i32(self.main_surface_x());
+        h.i32(self.last_wa.work.x);
+        h.i32(self.last_wa.work.y);
+        h.i32(self.last_wa.work.w);
+        h.i32(self.last_wa.work.h);
+        h.f32(head_top_px);
+        h.f32(feet);
+        h.f32(self.dpi_scale);
+        h.u32(self.settings.bubble_font_size);
+        h.str(self.lang().as_str());
+
+        if self.hub_open {
+            h.u8(1);
+            h.u8(match self.hub_tab {
+                HubTab::Notifs => 0,
+                HubTab::Clip => 1,
+                HubTab::Stats => 2,
+                HubTab::Typing => 3,
+            });
+            h.f32(self.hub_scroll);
+            h.u8(match self.hub_resizing {
+                None => 0,
+                Some(HubResizeDir::N) => 1,
+                Some(HubResizeDir::W) => 2,
+                Some(HubResizeDir::E) => 3,
+                Some(HubResizeDir::NW) => 4,
+                Some(HubResizeDir::NE) => 5,
+                Some(HubResizeDir::SW) => 6,
+                Some(HubResizeDir::SE) => 7,
+            });
+            h.u32(self.settings.hub_width.unwrap_or(0));
+            h.u32(self.settings.hub_height.unwrap_or(0));
+            h.str(&self.compiled_skin.skin.name);
+            h.u8(achievements::friendship_rank(&self.achievements) as u8);
+            match self.session_timer_state(now) {
+                SessionTimerState::Working(sec) => {
+                    h.u8(1);
+                    h.u64(sec);
+                }
+                SessionTimerState::Resting(sec) => {
+                    h.u8(2);
+                    h.u64(sec);
+                }
+            }
+            h.bool(self.break_reminded);
+            h.bool(self.break_escalated);
+            h.u32(self.notif_history.len() as u32);
+            h.u32(self.clip_history.len() as u32);
+            match self.hub_tab {
+                HubTab::Notifs => {
+                    for item in &self.notif_history {
+                        h.str(&item.app_name);
+                        h.str(&item.title);
+                        h.str(&item.body);
+                        h.str(&item.time_str);
+                    }
+                }
+                HubTab::Clip => {
+                    let copied_idx = self
+                        .copied_clip
+                        .filter(|(_, until)| now < *until)
+                        .map(|(ci, _)| ci as u32)
+                        .unwrap_or(u32::MAX);
+                    h.u32(copied_idx);
+                    for item in self.clip_history.iter() {
+                        h.u64(item.id);
+                        h.str(&item.preview);
+                        h.str(&item.time_str);
+                        h.bool(item.is_on_disk());
+                        if let crate::clip_spool::ClipData::Image {
+                            width,
+                            height,
+                            thumb_w,
+                            thumb_h,
+                            thumb_pbgra,
+                            ..
+                        } = &item.data
+                        {
+                            h.u8(2);
+                            h.u32(*width);
+                            h.u32(*height);
+                            h.u32(*thumb_w);
+                            h.u32(*thumb_h);
+                            h.u32(thumb_pbgra.len() as u32);
+                        } else {
+                            h.u8(1);
+                        }
+                    }
+                }
+                HubTab::Stats => {
+                    let today = &self.daily_stats.data.today;
+                    h.u64(today.work_sec);
+                    h.u64(today.rest_sec);
+                    h.u32(today.breaks);
+                }
+                HubTab::Typing => {
+                    let today = &self.daily_stats.data.today;
+                    h.u32(today.typing_sessions);
+                    h.u32(today.best_cpm);
+                    h.u32(avg_cpm(today));
+                    for rec in self.daily_stats.data.top_typing.iter().take(5) {
+                        h.u64(rec.at);
+                        h.u32(rec.cpm);
+                    }
+                }
+            }
+        } else if rest.is_some() || !visible_bubbles.is_empty() {
+            h.u8(2);
+            h.bool(rest.is_some());
+            h.u64(rest.unwrap_or(0));
+            h.u32(visible_bubbles.len() as u32);
+            for (orig_idx, b) in visible_bubbles {
+                h.u32(*orig_idx as u32);
+                h.u64(b.id);
+                h.str(&b.badge);
+                h.str(&b.title);
+                h.str(&b.text);
+                h.bool(b.color_swatch.is_some());
+                if let Some(ref sw) = b.color_swatch {
+                    h.str(sw);
+                }
+                if let Some(ab) = b.accent_border {
+                    h.u8(1);
+                    h.f32(ab.r);
+                    h.f32(ab.g);
+                    h.f32(ab.b);
+                    h.f32(ab.a);
+                } else {
+                    h.u8(0);
+                }
+                h.u8(match b.style() {
+                    BubbleStyle::Normal => 0,
+                    BubbleStyle::Escalated => 1,
+                    BubbleStyle::Achievement => 2,
+                    BubbleStyle::Bsod => 3,
+                });
+                h.bool(b.alarm().is_some());
+                h.bool(b.copyable_text.is_some());
+                h.bool(
+                    b.click_notif.is_some()
+                        || b.click_open_settings_tab.is_some()
+                        || b.click_open_hub_tab.is_some(),
+                );
+                let copied = self
+                    .copied_bubble
+                    .is_some_and(|(ci, u)| ci == *orig_idx && now < u);
+                h.bool(copied);
+                h.u32(b.actions.len() as u32);
+                for act in &b.actions {
+                    h.str(&act.id);
+                    h.str(&act.label);
+                    h.bool(act.primary);
+                }
+            }
+        } else if show_mini_player {
+            h.u8(3);
+            h.str(&self.activity.media_artist);
+            h.str(&self.activity.media_title);
+            h.bool(self.activity.media_playing);
+        }
+        h.finish()
+    }
+
+    /// Renders the complete `main` companion window (pet + bubble OR Pixel Hub + mini-player)
+    /// into `surf` and populates `self.hit_zones`.
+    pub fn render_main(&mut self, ctx: &D2dContext, surf: &mut LayeredSurface) {
+        self.hit_zones.clear();
+        self.overlay_below_pet = false;
+        self.last_top_overlay_bottom_y = None;
+        let w = surf.width as f32;
+        let h = self.win_h as f32;
+        let now = Instant::now();
+        let is_asleep = self.render_skin_stage();
+        let chute_dims = {
+            let chute = self.chute_layer.as_ref().filter(|_| self.parachute.visible());
+            chute.unwrap_or(&self.skin_stage).to_pbgra32(&mut self.pbgra_buf);
+            chute.map(|l| (l.width as u32, l.height as u32))
+        };
+
+        // Compute pet stage placement at bottom-center of main window
+        let lay = self.pet_stage_layout(w, h);
+        let px_scale = lay.px_scale;
+        let draw_w = lay.draw_w;
+        let draw_h = lay.draw_h;
+        let offset_x = (self.win_x - self.main_surface_x()) as f32;
+        let pet_x = lay.pet_x + offset_x;
+        let pet_y = lay.pet_y;
+
+        let _ = is_asleep;
+        let head_top_v = self.head_top_virtual_y() as f32;
+        let head_top_px = if chute_dims.is_some() {
+            (pet_y - PAD_Y as f32 * px_scale).round()
+        } else {
+            (pet_y + head_top_v * px_scale).round()
+        };
 
         // Pet hit box (tight around actual sprite body; suppressed during bottom swipe-out dive)
         if !self.swipe_out_active {
@@ -5736,12 +6430,12 @@ impl CompanionState {
                 action: HitAction::PetBody,
             });
         }
+        let pet_hit_count = self.hit_zones.len();
 
         self.hub_rect = None;
 
         // Check whether any Direct2D vector/text overlay is actually visible on this frame.
-        // On 95%+ of frames (idle/typing/coding/gaming/sleep/walk/parachute/drop-glow),
-        // skip Direct2D completely so d2d1/d3d11/D3D10Warp stay untouched!
+        // Floating particles are pure-CPU pixel art and NEVER trigger Direct2D!
         let radial_active = self.is_radial_active();
         let visible_bubbles: Vec<(usize, BubbleState)> = if self.hub_open {
             Vec::new()
@@ -5763,104 +6457,151 @@ impl CompanionState {
             && visible_bubbles.is_empty()
             && self.is_mini_player_visible();
 
-        let has_d2d_overlay = !self.particles.is_empty()
-            || self.hub_open
-            || rest.is_some()
-            || !visible_bubbles.is_empty()
-            || show_mini_player;
+        let has_d2d_overlay =
+            self.hub_open || rest.is_some() || !visible_bubbles.is_empty() || show_mini_player;
 
         if !has_d2d_overlay {
+            // Release cached overlay DIB immediately when no overlay is open (0 bytes in idle).
+            self.overlay_dib_cache = None;
+            // Pure-CPU fast path: clear DIB -> blit pet/drop-glow -> blit pixel-art particles.
+            // ZERO Direct2D / DWrite / D3D10Warp calls!
+            surf.clear_dib();
+            self.blit_pet_layer(surf, chute_dims, pet_x, pet_y, draw_w, draw_h, px_scale, false);
+            self.draw_particles_cpu(surf, w, offset_x, draw_w, head_top_px, now, false);
+            if self.swipe_out_active {
+                self.hit_zones.clear();
+            }
             self.needs_redraw = false;
             return;
         }
 
-        // Composite D2D overlays on top of the CPU-blitted pet DIB without clearing it.
-        surf.begin_draw_no_clear();
-
-        // 1b. Draw floating particles above pet (exact .particle @keyframes floatUp 1.3s from companion.css!)
-        if !self.particles.is_empty() {
-            let d = self.dpi_scale;
-            if let Ok(pfmt) = ctx.make_text_format("Segoe UI", 14.0 * d, true, false, TextAlign::Center, true, false) {
-                for pt in &self.particles {
-                    let p = (now.duration_since(pt.born).as_secs_f32() / 1.3).clamp(0.0, 1.0);
-                    let alpha = if p < 0.2 { p / 0.2 } else { 1.0 - (p - 0.2) / 0.8 };
-                    let rise = (6.0 - 40.0 * p) * d;
-                    let px = w * 0.5 + offset_x + pt.x_offset * draw_w - 16.0 * d;
-                    let py = head_top_px + rise - 12.0 * d;
-                    let sh_col = ColorF { r: 0.0, g: 0.0, b: 0.0, a: alpha * 0.55 };
-                    let fg_col = ColorF { a: pt.color.a * alpha, ..pt.color };
-                    surf.draw_text(&pt.sym, &pfmt, px, py + 2.0 * d, 32.0 * d, 24.0 * d, sh_col);
-                    surf.draw_text(&pt.sym, &pfmt, px, py, 32.0 * d, 24.0 * d, fg_col);
-                }
-            }
-        }
-
-        // Exact companion.css pixel-art palette (#101624 bg, #38bdf8 cyan border, #070b13 outline)
-        let card_bg = ColorF::rgb(16, 22, 36);
-        let card_border = ColorF::rgb(56, 189, 248);
-        let card_shadow = ColorF::rgba(0, 0, 0, 158);
-        let text_primary = ColorF::rgb(241, 245, 249);
-        let text_muted = ColorF::rgb(148, 163, 184);
-        let accent = ColorF::rgb(125, 211, 252);
-
-        // 2. Draw Pixel Hub, stacked speech bubbles or the hover mini-player.
+        // Overlay path:
+        // 1) Try Layer 3 overlay DIB snapshot cache (0 D2D calls when overlay state & hover are unchanged!).
+        // 2) On cache miss, render D2D overlay FIRST with `surf.begin_draw()` (WITH Clear(0,0,0,0) —
+        //    NEVER `begin_draw_no_clear()` so d2d1/WARP never allocates GDI->D3D11 readback textures!)
+        //    and snapshot the clean overlay DIB before compositing the animated pet underneath.
         let feet = (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round();
-        if self.hub_open {
-            self.draw_pixel_hub(
-                ctx,
-                surf,
-                w,
-                head_top_px,
-                feet,
-                card_bg,
-                card_border,
-                card_shadow,
-                text_primary,
-                text_muted,
-                accent,
-            );
-        } else if rest.is_some() || !visible_bubbles.is_empty() {
-            let mut anchor = BubbleAnchor::Pet { head: head_top_px, feet };
-            if let Some(sec) = rest {
-                if let Some(next) = self.draw_rest_timer(ctx, surf, head_top_px, feet, sec) {
-                    self.overlay_below_pet |= matches!(next, BubbleAnchor::Below(_));
-                    anchor = next;
-                }
+        let overlay_sig = self.compute_overlay_sig(
+            surf.width,
+            surf.height,
+            head_top_px,
+            feet,
+            rest,
+            &visible_bubbles,
+            show_mini_player,
+            now,
+        );
+
+        let cache_hit = if let Some(ref cache) = self.overlay_dib_cache {
+            cache.sig == overlay_sig
+                && cache.width == surf.width
+                && cache.height == surf.height
+                && Self::compute_overlay_hover_sig(&cache.hit_zones, self.cursor_local)
+                    == cache.hover_sig
+                && surf.restore_bgra_bytes(&cache.bgra)
+        } else {
+            false
+        };
+
+        if cache_hit {
+            if let Some(ref cache) = self.overlay_dib_cache {
+                self.hub_rect = cache.hub_rect;
+                self.hub_max_scroll = cache.hub_max_scroll;
+                self.overlay_below_pet = cache.overlay_below_pet;
+                self.last_top_overlay_bottom_y = cache.last_top_overlay_bottom_y;
+                self.hit_zones.extend(cache.hit_zones.iter().cloned());
             }
-            for (orig_idx, b) in &visible_bubbles {
-                if let Some(next) = self.draw_speech_bubble(
+        } else {
+            // Exact companion.css pixel-art palette (#101624 bg, #38bdf8 cyan border, #070b13 outline)
+            let card_bg = ColorF::rgb(16, 22, 36);
+            let card_border = ColorF::rgb(56, 189, 248);
+            let card_shadow = ColorF::rgba(0, 0, 0, 158);
+            let text_primary = ColorF::rgb(241, 245, 249);
+            let text_muted = ColorF::rgb(148, 163, 184);
+            let accent = ColorF::rgb(125, 211, 252);
+
+            surf.begin_draw();
+
+            if self.hub_open {
+                self.draw_pixel_hub(
                     ctx,
                     surf,
-                    *orig_idx,
-                    b,
                     w,
-                    anchor,
+                    head_top_px,
+                    feet,
                     card_bg,
-                    b.accent_border.unwrap_or(card_border),
+                    card_border,
+                    card_shadow,
                     text_primary,
                     text_muted,
                     accent,
-                ) {
-                    self.overlay_below_pet |= matches!(next, BubbleAnchor::Below(_));
-                    anchor = next;
-                } else {
-                    break;
+                );
+            } else if rest.is_some() || !visible_bubbles.is_empty() {
+                let mut anchor = BubbleAnchor::Pet { head: head_top_px, feet };
+                if let Some(sec) = rest {
+                    if let Some(next) = self.draw_rest_timer(ctx, surf, head_top_px, feet, sec) {
+                        self.overlay_below_pet |= matches!(next, BubbleAnchor::Below(_));
+                        anchor = next;
+                    }
                 }
+                for (orig_idx, b) in &visible_bubbles {
+                    if let Some(next) = self.draw_speech_bubble(
+                        ctx,
+                        surf,
+                        *orig_idx,
+                        b,
+                        w,
+                        anchor,
+                        card_bg,
+                        b.accent_border.unwrap_or(card_border),
+                        text_primary,
+                        text_muted,
+                        accent,
+                    ) {
+                        self.overlay_below_pet |= matches!(next, BubbleAnchor::Below(_));
+                        anchor = next;
+                    } else {
+                        break;
+                    }
+                }
+            } else if show_mini_player {
+                // Hover Mini-Player stays visible even when hovering pet (permanent media control!)
+                self.draw_mini_player(
+                    ctx,
+                    surf,
+                    w,
+                    head_top_px,
+                    feet,
+                    card_bg,
+                    card_border,
+                    card_shadow,
+                    text_primary,
+                );
             }
-        } else if show_mini_player {
-            // Hover Mini-Player stays visible even when hovering pet (permanent media control!)
-            self.draw_mini_player(
-                ctx,
-                surf,
-                w,
-                head_top_px,
-                feet,
-                card_bg,
-                card_border,
-                card_shadow,
-                text_primary,
-            );
+
+            let _ = surf.end_draw_to_dib();
+            let overlay_hits = self.hit_zones[pet_hit_count..].to_vec();
+            let hover_sig = Self::compute_overlay_hover_sig(&overlay_hits, self.cursor_local);
+            let bgra = surf.copy_bgra_bytes();
+            self.overlay_dib_cache = Some(OverlayDibCache {
+                sig: overlay_sig,
+                hover_sig,
+                width: surf.width,
+                height: surf.height,
+                hit_zones: overlay_hits,
+                hub_rect: self.hub_rect,
+                hub_max_scroll: self.hub_max_scroll,
+                overlay_below_pet: self.overlay_below_pet,
+                last_top_overlay_bottom_y: self.last_top_overlay_bottom_y,
+                bgra,
+            });
         }
+
+        // 3) Composite floating pixel-art particles & animated pet UNDERNEATH the overlay (`DstOver`).
+        //    Associativity of Porter-Duff Over: `Overlay over (Particles over (Pet over Glow))`
+        //    is bit-identical to front-to-back `DstOver`: Overlay -> Particles -> Pet -> Glow!
+        self.draw_particles_cpu(surf, w, offset_x, draw_w, head_top_px, now, true);
+        self.blit_pet_layer(surf, chute_dims, pet_x, pet_y, draw_w, draw_h, px_scale, true);
 
         if self.swipe_out_active {
             self.hit_zones.clear();
@@ -10509,4 +11250,74 @@ fn swipe_out_to_bottom_exits_below_monitor_in_240ms_and_restores_resting_pos() {
     assert!(!comp.swipe_out_active);
     assert!(comp.flying);
     assert_eq!(comp.swipe_in_floor_y, Some(resting_y as f32));
+}
+
+#[test]
+fn pure_cpu_particles_skip_d2d_and_overlay_dib_cache_hits_cleanly() {
+    let ctx = D2dContext::new().expect("D2dContext::new");
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    settings.memory.consent = Some(true); // suppress startup greeting bubble
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+    comp.bubbles.clear();
+    let mut surf = LayeredSurface::new(&ctx, comp.win_w, comp.win_h).expect("LayeredSurface::new");
+
+    // 1. Floating vibecoding/music particles must render via pure CPU with ZERO Direct2D calls!
+    comp.spawn_particle("✨", ColorF::rgb(192, 132, 252));
+    comp.spawn_particle("⚡", ColorF::rgb(251, 191, 36));
+    comp.spawn_particle("♪", ColorF::rgb(125, 211, 252));
+    assert!(!comp.has_active_d2d_overlay());
+    for _ in 0..10 {
+        comp.render_main(&ctx, &mut surf);
+    }
+    assert_eq!(ctx.draw_count(), 0, "particles must execute ZERO Direct2D draws");
+    assert!(!ctx.has_live_factory(), "particles must not initialize D2D factory/WARP");
+    assert!(comp.overlay_dib_cache.is_none());
+
+    // 2. Speech bubble triggers exactly 1 D2D draw, then 19 consecutive cached frames execute 0 D2D draws!
+    comp.show_bubble(BubbleState {
+        badge: "AI".to_string(),
+        title: String::new(),
+        text: "Zero WARP leak!".to_string(),
+        color_swatch: None,
+        accent_border: None,
+        actions: vec![],
+        copyable_text: None,
+        click_notif: None,
+        click_open_settings_tab: None,
+        click_open_hub_tab: None,
+        expires_at: None,
+        is_break: false,
+        id: 1,
+    });
+    assert!(comp.has_active_d2d_overlay());
+    for _ in 0..20 {
+        comp.render_main(&ctx, &mut surf);
+    }
+    assert_eq!(
+        ctx.draw_count(),
+        1,
+        "20 unchanged bubble frames must hit overlay DIB cache after 1 D2D draw"
+    );
+    assert!(comp.overlay_dib_cache.is_some());
+
+    // Hovering the close button must invalidate hover_sig and re-render once!
+    let close_rect = comp
+        .hit_zones
+        .iter()
+        .find(|z| matches!(z.action, HitAction::BubbleClose(_)))
+        .expect("BubbleClose hit zone")
+        .rect;
+    comp.cursor_local = Some((close_rect.x + 2.0, close_rect.y + 2.0));
+    comp.render_main(&ctx, &mut surf);
+    assert_eq!(ctx.draw_count(), 2, "hovering close button must invalidate cache");
+    comp.render_main(&ctx, &mut surf);
+    assert_eq!(ctx.draw_count(), 2, "steady hover must hit cache again");
+
+    // Closing bubble drops overlay_dib_cache immediately to 0 bytes!
+    comp.bubbles.clear();
+    comp.render_main(&ctx, &mut surf);
+    assert!(comp.overlay_dib_cache.is_none(), "cache must drop when overlay closes");
+    assert_eq!(ctx.draw_count(), 2, "closing overlay returns to pure-CPU fast path");
 }
