@@ -351,10 +351,12 @@ button, input {
 
 .pixel-card.clickable {
   cursor: pointer;
+  touch-action: manipulation;
 }
 
-.pixel-card.clickable:active {
-  transform: translate(1px, 1px);
+.pixel-card.clickable:active,
+.pixel-card.clickable.is-pressed {
+  filter: brightness(1.18);
   box-shadow: 1px 1px 0 var(--shadow-card);
 }
 
@@ -444,8 +446,9 @@ button, input {
   text-overflow: ellipsis;
 }
 
-.pixel-btn:active:not(:disabled) {
-  transform: translate(1px, 1px);
+.pixel-btn:active:not(:disabled),
+.pixel-btn.is-pressed:not(:disabled) {
+  filter: brightness(1.18);
   box-shadow: 1px 1px 0 var(--shadow-btn);
 }
 
@@ -482,12 +485,23 @@ button, input {
   flex-shrink: 0;
 }
 
-.pixel-icon-btn:active {
-  transform: translate(1px, 1px);
+.pixel-icon-btn:active,
+.pixel-icon-btn.is-pressed,
+.hub-tab.is-pressed,
+.seg-btn.is-pressed,
+.toggle-row.is-pressed {
+  filter: brightness(1.18);
 }
 
 .pixel-icon-btn svg {
   display: block;
+}
+
+button svg,
+button svg *,
+.pixel-icon-btn svg,
+.pixel-icon-btn svg * {
+  pointer-events: none;
 }
 
 /* Crisp segmented retro pixel progress bar (PixelUi.kt:153-187) */
@@ -540,8 +554,16 @@ button, input {
 }
 
 .install-banner .install-close {
-  width: 28px;
-  height: 28px;
+  width: 40px;
+  height: 40px;
+  position: relative;
+  touch-action: none;
+}
+
+.install-banner .install-close::after {
+  content: "";
+  position: absolute;
+  inset: -4px;
 }
 
 /* ==== Display Screen Container (safe-area + burn-in micro-shift) ==== */
@@ -553,7 +575,6 @@ button, input {
   width: 100%;
   padding: calc(var(--safe-top) + 10px) calc(var(--safe-right) + 14px) calc(var(--safe-bottom) + 10px) calc(var(--safe-left) + 14px);
   transition: transform 1400ms ease;
-  will-change: transform;
 }
 
 #rotRoot.has-install-banner #displayContent {
@@ -594,7 +615,6 @@ button, input {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -635,7 +655,12 @@ button, input {
   flex-direction: column;
   justify-content: flex-start;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
+}
+
+#rotRoot.layout-landscape #bubblesPane::before,
+#rotRoot.layout-landscape #bubblesPane::after {
+  content: "";
+  flex: 1 0 0px;
 }
 
 #rotRoot.layout-landscape #displayContent.bubble-focus #normalTop,
@@ -663,6 +688,8 @@ button, input {
   inset: 0;
   z-index: 2;
   pointer-events: none;
+  isolation: isolate;
+  transform: translateZ(0);
   display: flex;
   flex-direction: column;
   justify-content: space-between;
@@ -703,7 +730,6 @@ button, input {
   flex-direction: column;
   max-height: 42%;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding-top: 4px;
   width: 100%;
 }
@@ -926,6 +952,7 @@ button, input {
   flex: 1;
   border-color: rgba(var(--border-rgb), 0.65);
   color: var(--text-primary);
+  touch-action: none;
 }
 
 .media-btn.play {
@@ -950,10 +977,11 @@ button, input {
 }
 
 #btnMute {
-  width: 38px;
-  height: 38px;
+  width: 44px;
+  height: 44px;
   color: var(--text-primary);
   border-color: rgba(var(--border-rgb), 0.55);
+  touch-action: none;
 }
 
 #btnMute.muted {
@@ -1015,10 +1043,11 @@ button, input {
   background: var(--surface-elev);
   border: 2px solid rgba(var(--border-rgb), 0.45);
   color: var(--text-secondary);
+  touch-action: none;
 }
 
 #rotRoot.layout-landscape .dock-btn {
-  height: 42px;
+  height: 44px;
 }
 
 .dock-btn svg {
@@ -1066,7 +1095,6 @@ button, input {
   flex-direction: column;
   gap: 8px;
   width: 100%;
-  margin: auto 0;
 }
 
 .bubble-card {
@@ -1122,9 +1150,17 @@ button, input {
 }
 
 .bubble-mini-btn {
-  width: 38px;
-  height: 38px;
+  width: 44px;
+  height: 44px;
+  position: relative;
   background: var(--surface-elev);
+  touch-action: none;
+}
+
+.bubble-close-btn::after {
+  content: "";
+  position: absolute;
+  inset: -6px;
 }
 
 .bubble-body-row {
@@ -1176,6 +1212,7 @@ button, input {
 .bubble-actions .pixel-btn {
   flex: 1;
   min-width: 0;
+  touch-action: none;
 }
 
 /* ==== Night Dim Overlay ==== */
@@ -1201,6 +1238,7 @@ button, input {
   padding-top: var(--safe-top);
   opacity: 0;
   pointer-events: none;
+  touch-action: manipulation;
   transition: opacity 180ms ease;
 }
 
@@ -1253,23 +1291,24 @@ button, input {
 }
 
 .sheet-close-btn {
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   color: var(--text-primary);
   border-color: rgba(var(--border-rgb), 0.65);
+  touch-action: none;
 }
 
 .sheet-clear-btn {
-  min-height: 40px;
+  min-height: 44px;
   padding: 6px 12px;
   font-size: 12px;
+  touch-action: none;
 }
 
 .sheet-scroll {
   flex: 1;
   min-height: 180px;
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -1301,6 +1340,7 @@ button, input {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  touch-action: none;
 }
 
 .hub-tab.active {
@@ -1324,6 +1364,7 @@ button, input {
   --card-bg: var(--surface-elev);
   --card-border: rgba(var(--border-rgb), 0.65);
   width: calc(100% - 2px);
+  touch-action: manipulation;
 }
 
 .hub-item-row {
@@ -1399,10 +1440,11 @@ button, input {
 }
 
 .hub-copy-btn {
-  width: 40px;
-  height: 40px;
+  width: 44px;
+  height: 44px;
   background: var(--surface);
   border-color: rgba(var(--border-rgb), 0.55);
+  touch-action: none;
 }
 
 .stat-tiles-row {
@@ -1476,6 +1518,7 @@ button, input {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  touch-action: manipulation;
 }
 
 .seg-btn.active {
@@ -1508,6 +1551,7 @@ button, input {
   border: 1.5px solid rgba(var(--border-rgb), 0.4);
   padding: 12px;
   cursor: pointer;
+  touch-action: manipulation;
 }
 
 .toggle-row-text {
@@ -1593,7 +1637,6 @@ button, input {
   z-index: 60;
   background: var(--bg);
   overflow-y: auto;
-  -webkit-overflow-scrolling: touch;
   padding: calc(var(--safe-top) + 16px) calc(var(--safe-right) + 18px) calc(var(--safe-bottom) + 20px) calc(var(--safe-left) + 18px);
   display: flex;
   flex-direction: column;
@@ -1614,10 +1657,11 @@ button, input {
   position: absolute;
   top: 0;
   right: 0;
-  width: 42px;
-  height: 42px;
+  width: 44px;
+  height: 44px;
   border-color: rgba(var(--border-rgb), 0.65);
   color: var(--border);
+  touch-action: none;
 }
 
 .connect-top-rot.active {
@@ -1750,6 +1794,11 @@ button, input {
   font-size: 18px;
   padding: 0;
   border-color: rgba(var(--border-rgb), 0.6);
+  touch-action: none;
+}
+
+#btnPinGo {
+  touch-action: none;
 }
 
 .keypad .pixel-btn.key-fn {
@@ -2186,6 +2235,17 @@ button, input {
   let wakeBrightUntil = 0;
   let toastTimer = null;
 
+  // Signature-diff caches (0 DOM churn during active touches!)
+  let lastThemeKey = "";
+  let lastBubblesSig = "";
+  let lastHudSig = "";
+  let lastHubSig = "";
+  let lastSettingsSig = "";
+  let lastLangApplied = "";
+  let optimisticDismissed = []; // [{ fp, origIndex, until }]
+  const optimisticCopied = new Map(); // fp -> until
+  let optimisticPruneTimer = null;
+
   // Forced screen rotation bypassing iOS Portrait Orientation Lock (0, 90, -90)
   let forcedRot = parseInt(localStorage.getItem(LS_ROT) || "0", 10);
   if (forcedRot !== 90 && forcedRot !== -90) forcedRot = 0;
@@ -2242,8 +2302,83 @@ button, input {
     return fallback;
   }
 
-  function applyTheme() {
+  // ---- Fast Rotation-Safe Tap Helper (zero 300ms / scroll-cancel drop under ±90°!) ----
+  function bindTap(el, handler, opts) {
+    if (!el) return;
+    const stop = !!(opts && opts.stopPropagation);
+    const selfOnly = !!(opts && opts.selfOnly);
+    let activePid = null;
+    let startX = 0;
+    let startY = 0;
+    let moved = false;
+    let lastTapAt = 0;
+
+    function clearPress() {
+      activePid = null;
+      el.classList.remove("is-pressed");
+    }
+
+    function invoke(e) {
+      if (el.disabled) return;
+      unlockAudio();
+      wakeDisplayBrightness();
+      handler(e);
+    }
+
+    el.addEventListener("pointerdown", (e) => {
+      if (el.disabled) return;
+      if (e.pointerType === "mouse" && e.button !== 0) return;
+      if (selfOnly && e.target !== el) return;
+      if (stop) e.stopPropagation();
+      activePid = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      moved = false;
+      el.classList.add("is-pressed");
+    });
+
+    el.addEventListener("pointermove", (e) => {
+      if (activePid !== e.pointerId || moved) return;
+      if (Math.hypot(e.clientX - startX, e.clientY - startY) > 18) {
+        moved = true;
+        clearPress();
+      }
+    });
+
+    el.addEventListener("pointerup", (e) => {
+      if (activePid !== e.pointerId) return;
+      const wasMoved = moved;
+      clearPress();
+      if (wasMoved || el.disabled) return;
+      if (selfOnly && e.target !== el) return;
+      if (stop) e.stopPropagation();
+      lastTapAt = Date.now();
+      invoke(e);
+    });
+
+    el.addEventListener("pointercancel", (e) => {
+      if (activePid === e.pointerId) clearPress();
+    });
+
+    el.addEventListener("lostpointercapture", clearPress);
+
+    // Keyboard & VoiceOver fallback (deduped against immediate pointerup tap)
+    el.addEventListener("click", (e) => {
+      if (selfOnly && e.target !== el) return;
+      if (stop) e.stopPropagation();
+      if (Date.now() - lastTapAt < 500) {
+        e.preventDefault();
+        return;
+      }
+      invoke(e);
+    });
+  }
+
+  function applyTheme(redrawCanvases) {
     const p = getPalette();
+    const themeKey = p.bg + "|" + p.border + "|" + p.surface + "|" + p.textPrimary;
+    if (themeKey === lastThemeKey) return false;
+    lastThemeKey = themeKey;
     const s = document.documentElement.style;
     s.setProperty("--bg", p.bg);
     s.setProperty("--surface", p.surface);
@@ -2261,9 +2396,12 @@ button, input {
     document.body.style.background = p.bg;
     const meta = $("metaThemeColor");
     if (meta) meta.setAttribute("content", p.bg);
-    drawClock();
-    drawPetStage();
-    drawVolumeCanvas();
+    if (redrawCanvases !== false) {
+      drawClock();
+      drawPetStage();
+      drawVolumeCanvas();
+    }
+    return true;
   }
 
   // ---- Toast ----
@@ -2960,14 +3098,20 @@ button, input {
     const { shownLevel, effectiveMuted } = currentShownVolume();
     const muteBtn = $("btnMute");
     muteBtn.classList.toggle("muted", effectiveMuted);
-    muteBtn.innerHTML = (effectiveMuted || shownLevel === 0)
-      ? SVG.volOff
-      : (shownLevel < 50 ? SVG.volDown : SVG.volUp);
+    const nextIcon = (effectiveMuted || shownLevel === 0) ? "off" : (shownLevel < 50 ? "down" : "up");
+    if (muteBtn.dataset.icon !== nextIcon) {
+      muteBtn.dataset.icon = nextIcon;
+      muteBtn.innerHTML = nextIcon === "off" ? SVG.volOff : (nextIcon === "down" ? SVG.volDown : SVG.volUp);
+    }
 
     const pctEl = $("volPct");
     pctEl.classList.toggle("muted", effectiveMuted);
-    pctEl.textContent = effectiveMuted ? t("ВЫКЛ", "MUTE") : (shownLevel + "%");
-    $("volTrack").setAttribute("aria-valuenow", String(shownLevel));
+    const nextPct = effectiveMuted ? t("ВЫКЛ", "MUTE") : (shownLevel + "%");
+    if (pctEl.textContent !== nextPct) pctEl.textContent = nextPct;
+    const nextAria = String(shownLevel);
+    if ($("volTrack").getAttribute("aria-valuenow") !== nextAria) {
+      $("volTrack").setAttribute("aria-valuenow", nextAria);
+    }
     drawVolumeCanvas();
   }
 
@@ -3262,15 +3406,21 @@ button, input {
         break;
       }
 
-      case "state":
+      case "state": {
         remoteState = msg;
+        const prevLang = lang;
         if (msg.lang === "en" || msg.lang === "ru") {
           lang = msg.lang;
           document.documentElement.lang = lang;
         }
-        applyTheme();
+        pruneOptimisticBubbles(Array.isArray(msg.bubbles) ? msg.bubbles : []);
+        const themeChanged = applyTheme(false);
         renderDisplay();
+        if (hubOpen && (lang !== prevLang || themeChanged)) {
+          renderHubSheet();
+        }
         break;
+      }
 
       case "hub":
         remoteHub = msg;
@@ -3298,14 +3448,13 @@ button, input {
       tag.classList.add("offline", "clickable");
       tag.style.removeProperty("--card-border");
       dot.style.background = p.warn;
-      txt.textContent = t("ЖДУ ПК", "WAIT") + ": " + pcName;
-      tag.onclick = () => openSettings();
+      const offTxt = t("ЖДУ ПК", "WAIT") + ": " + pcName;
+      if (txt.textContent !== offTxt) txt.textContent = offTxt;
       return;
     }
 
     tag.classList.remove("offline", "clickable");
     tag.style.setProperty("--card-border", "rgba(" + p.borderRgb + ", 0.65)");
-    tag.onclick = null;
 
     const st = remoteState || {};
     const act = st.activity || {};
@@ -3330,7 +3479,7 @@ button, input {
     else if (act.isInCall) dotCol = p.crit;
 
     dot.style.background = dotCol;
-    txt.textContent = label;
+    if (txt.textContent !== label) txt.textContent = label;
   }
 
   // ---- Pixel Progress Bar Helper (DOM segmented bar) ----
@@ -3358,6 +3507,9 @@ button, input {
     const rows = (isLive && localSettings.showSysMonitor && remoteState && remoteState.sysMonitorEnabled && Array.isArray(remoteState.hudRows))
       ? remoteState.hudRows
       : [];
+    const hudSig = JSON.stringify([isLive, localSettings.showSysMonitor, !!(remoteState && remoteState.sysMonitorEnabled), lastThemeKey, rows]);
+    if (hudSig === lastHudSig) return;
+    lastHudSig = hudSig;
     if (!rows.length) {
       card.classList.add("hidden");
       card.innerHTML = "";
@@ -3413,27 +3565,80 @@ button, input {
       eq.children[i].style.height = (4 + Math.floor((lvl * 18) / 100)) + "px";
     }
 
-    $("mediaTitle").textContent = (act.mediaTitle || "").trim() || t("МУЗЫКА", "MEDIA");
+    const nextTitle = (act.mediaTitle || "").trim() || t("МУЗЫКА", "MEDIA");
+    const titleEl = $("mediaTitle");
+    if (titleEl.textContent !== nextTitle) titleEl.textContent = nextTitle;
     const artistEl = $("mediaArtist");
     const artist = (act.mediaArtist || "").trim();
-    artistEl.textContent = artist;
+    if (artistEl.textContent !== artist) artistEl.textContent = artist;
     artistEl.classList.toggle("hidden", !artist);
-    $("btnMediaPlay").innerHTML = playing ? SVG.pause : SVG.play;
+    const playBtn = $("btnMediaPlay");
+    const nextIcon = playing ? "pause" : "play";
+    if (playBtn.dataset.icon !== nextIcon) {
+      playBtn.dataset.icon = nextIcon;
+      playBtn.innerHTML = playing ? SVG.pause : SVG.play;
+    }
   }
 
-  // ---- PixelBubbleStack (DisplayScreen.kt:PixelBubbleStack) ----
+  // ---- PixelBubbleStack (DisplayScreen.kt:PixelBubbleStack) + Optimistic Dismiss/Copy ----
+  function bubbleFingerprint(b) {
+    return [
+      b.style || "normal",
+      b.badge || "",
+      b.title || "",
+      b.text || "",
+      b.copyableText || "",
+      Array.isArray(b.actions) ? b.actions.map((a) => a.id).join(",") : "",
+    ].join("\x1f");
+  }
+
+  function pruneOptimisticBubbles(serverBubbles) {
+    const now = Date.now();
+    const serverFps = new Set(serverBubbles.map(bubbleFingerprint));
+    optimisticDismissed = optimisticDismissed.filter((e) => e.until > now && serverFps.has(e.fp));
+    for (const [fp, until] of optimisticCopied.entries()) {
+      if (until <= now || !serverFps.has(fp)) optimisticCopied.delete(fp);
+    }
+  }
+
+  function scheduleOptimisticPrune() {
+    clearTimeout(optimisticPruneTimer);
+    optimisticPruneTimer = setTimeout(() => {
+      const raw = (remoteState && Array.isArray(remoteState.bubbles)) ? remoteState.bubbles : [];
+      pruneOptimisticBubbles(raw);
+      lastBubblesSig = "";
+      renderBubbles(raw);
+    }, 1550);
+  }
+
+  function adjustedBubbleIndex(origIndex) {
+    const now = Date.now();
+    let earlier = 0;
+    for (const e of optimisticDismissed) {
+      if (e.until > now && e.origIndex < origIndex) earlier++;
+    }
+    return Math.max(0, origIndex - earlier);
+  }
+
   function closeBubbleOrAlarm(b) {
+    const now = Date.now();
+    const fp = bubbleFingerprint(b);
+    const sendIndex = adjustedBubbleIndex(b.index);
     const firstAct = Array.isArray(b.actions) && b.actions.length ? b.actions[0] : null;
     if (firstAct && typeof firstAct.id === "string" && firstAct.id.startsWith("alarm:")) {
       const idx = firstAct.id.lastIndexOf(":");
       const dismissId = (idx >= 0 ? firstAct.id.slice(0, idx) : firstAct.id) + ":255";
-      wsSend({ type: "bubble_action", index: b.index, actionId: dismissId });
+      wsSend({ type: "bubble_action", index: sendIndex, actionId: dismissId });
     } else {
-      wsSend({ type: "bubble_close", index: b.index });
+      wsSend({ type: "bubble_close", index: sendIndex });
     }
+    optimisticDismissed.push({ fp, origIndex: b.index, until: now + 1500 });
+    lastBubblesSig = "";
+    renderDisplay();
+    scheduleOptimisticPrune();
   }
 
-  function makeBubbleMiniButtons(b, fgSecondary, borderCol) {
+  function makeBubbleMiniButtons(b, isCopied, fgSecondary, borderCol) {
     const wrap = document.createElement("div");
     wrap.className = "bubble-mini-btns";
     const p = getPalette();
@@ -3443,43 +3648,81 @@ button, input {
       cb.type = "button";
       cb.className = "pixel-icon-btn bubble-mini-btn";
       cb.style.borderColor = borderCol;
-      cb.style.color = b.copied ? p.good : fgSecondary;
-      cb.innerHTML = b.copied ? SVG.check : SVG.copy;
+      cb.style.color = isCopied ? p.good : fgSecondary;
+      cb.innerHTML = isCopied ? SVG.check : SVG.copy;
       cb.setAttribute("aria-label", t("Копировать", "Copy"));
-      cb.onclick = (e) => {
-        e.stopPropagation();
+      bindTap(cb, () => {
         copyTextLocal(b.copyableText, false);
-        wsSend({ type: "bubble_copy", index: b.index });
-      };
+        wsSend({ type: "bubble_copy", index: adjustedBubbleIndex(b.index) });
+        optimisticCopied.set(bubbleFingerprint(b), Date.now() + 1200);
+        lastBubblesSig = "";
+        renderBubbles(remoteState && Array.isArray(remoteState.bubbles) ? remoteState.bubbles : []);
+        scheduleOptimisticPrune();
+      }, { stopPropagation: true });
       wrap.appendChild(cb);
     }
 
     const xb = document.createElement("button");
     xb.type = "button";
-    xb.className = "pixel-icon-btn bubble-mini-btn";
+    xb.className = "pixel-icon-btn bubble-mini-btn bubble-close-btn";
     xb.style.borderColor = borderCol;
     xb.style.color = fgSecondary;
     xb.innerHTML = SVG.close;
     xb.setAttribute("aria-label", t("Закрыть", "Close"));
-    xb.onclick = (e) => {
-      e.stopPropagation();
-      closeBubbleOrAlarm(b);
-    };
+    bindTap(xb, () => closeBubbleOrAlarm(b), { stopPropagation: true });
     wrap.appendChild(xb);
     return wrap;
   }
 
-  function renderBubbles(bubbles) {
+  function renderBubbles(rawBubbles) {
     const content = $("displayContent");
     const stack = $("bubblesStack");
     const isLive = wsStatus === "connected";
-    const hasBubbles = isLive && bubbles.length > 0;
+    const now = Date.now();
+    const dismissedFps = new Set();
+    for (const e of optimisticDismissed) {
+      if (e.until > now) dismissedFps.add(e.fp);
+    }
+
+    const visibleBubbles = [];
+    if (isLive) {
+      for (const b of rawBubbles) {
+        const fp = bubbleFingerprint(b);
+        if (dismissedFps.has(fp)) continue;
+        const isCopied = !!(b.copied || ((optimisticCopied.get(fp) || 0) > now));
+        visibleBubbles.push({ b, isCopied });
+      }
+    }
+
+    const bubblesSig = JSON.stringify([
+      isLive,
+      isLandscape,
+      lang,
+      lastThemeKey,
+      visibleBubbles.map((item) => [
+        item.b.index,
+        item.b.style,
+        item.b.badge,
+        item.b.title,
+        item.b.text,
+        item.b.accentBorder,
+        item.b.colorSwatch,
+        item.b.copyableText,
+        item.b.clickable,
+        item.isCopied,
+        item.b.actions,
+      ]),
+    ]);
+    if (bubblesSig === lastBubblesSig) return;
+    lastBubblesSig = bubblesSig;
+
+    const hasBubbles = visibleBubbles.length > 0;
     content.classList.toggle("bubble-focus", hasBubbles);
     stack.innerHTML = "";
     if (!hasBubbles) return;
 
     const p = getPalette();
-    bubbles.forEach((b, visIdx) => {
+    visibleBubbles.forEach(({ b, isCopied }, visIdx) => {
       const style = b.style || "normal";
       const isBsod = style === "bsod";
       const isAch = style === "achievement";
@@ -3500,7 +3743,7 @@ button, input {
       card.style.setProperty("--card-bg", bg);
       card.style.setProperty("--card-border", borderCol);
       if (b.clickable) {
-        card.onclick = () => wsSend({ type: "bubble_body_click", index: b.index });
+        bindTap(card, () => wsSend({ type: "bubble_body_click", index: adjustedBubbleIndex(b.index) }));
       }
 
       if (useTail) {
@@ -3546,7 +3789,7 @@ button, input {
           sp.className = "bubble-spacer";
           head.appendChild(sp);
         }
-        head.appendChild(makeBubbleMiniButtons(b, fgSecondary, borderCol));
+        head.appendChild(makeBubbleMiniButtons(b, isCopied, fgSecondary, borderCol));
         card.appendChild(head);
 
         if (b.text && b.text.trim()) {
@@ -3581,7 +3824,7 @@ button, input {
         txt.style.color = fgPrimary;
         txt.textContent = b.text || "";
         row.appendChild(txt);
-        row.appendChild(makeBubbleMiniButtons(b, fgSecondary, borderCol));
+        row.appendChild(makeBubbleMiniButtons(b, isCopied, fgSecondary, borderCol));
         card.appendChild(row);
       }
 
@@ -3603,10 +3846,9 @@ button, input {
             btn.style.color = fgPrimary;
           }
           btn.textContent = a.label;
-          btn.onclick = (e) => {
-            e.stopPropagation();
-            wsSend({ type: "bubble_action", index: b.index, actionId: a.id });
-          };
+          bindTap(btn, () => {
+            wsSend({ type: "bubble_action", index: adjustedBubbleIndex(b.index), actionId: a.id });
+          }, { stopPropagation: true });
           acts.appendChild(btn);
         }
         card.appendChild(acts);
@@ -3619,10 +3861,14 @@ button, input {
   // ---- Floating Particles over PetStage ----
   function renderParticles() {
     const layer = $("particleLayer");
+    const pts = (wsStatus === "connected" && remoteState && Array.isArray(remoteState.particles))
+      ? remoteState.particles
+      : [];
+    if (!pts.length && !layer.childElementCount) return;
     layer.innerHTML = "";
-    if (wsStatus !== "connected" || !remoteState || !Array.isArray(remoteState.particles)) return;
+    if (!pts.length) return;
     const fallbackCol = remoteState.skinAccent || "#50A8EB";
-    for (const pt of remoteState.particles) {
+    for (const pt of pts) {
       const el = document.createElement("span");
       el.className = "float-particle";
       el.textContent = pt.sym || "✦";
@@ -3654,16 +3900,18 @@ button, input {
 
   // ---- Full Display Render ----
   function renderDisplay() {
-    $("installText").textContent = t(
-      "Нажмите «Поделиться» → «На экран Домой» для полноэкранного PWA",
-      "Tap Share → Add to Home Screen for full-screen PWA"
-    );
-    $("pairSub").textContent = t(
-      "На ПК: Настройки → Внешний экран",
-      "On PC: Settings → External Display"
-    );
-    $("btnPinGo").textContent = t("ПОДКЛЮЧИТЬ", "CONNECT");
-    $("pairHost").textContent = location.host;
+    if (lang !== lastLangApplied) {
+      lastLangApplied = lang;
+      $("installText").textContent = t(
+        "Нажмите «Поделиться» → «На экран Домой» для полноэкранного PWA",
+        "Tap Share → Add to Home Screen for full-screen PWA"
+      );
+      $("pairSub").textContent = t(
+        "На ПК: Настройки → Внешний экран",
+        "On PC: Settings → External Display"
+      );
+      $("btnPinGo").textContent = t("ПОДКЛЮЧИТЬ", "CONNECT");
+    }
 
     renderStatusTag();
     renderParticles();
@@ -3676,7 +3924,6 @@ button, input {
     drawPetStage();
     updateNightDim();
 
-    if (hubOpen) renderHubSheet();
     if (settingsOpen) renderSettingsBody();
   }
 
@@ -3711,6 +3958,10 @@ button, input {
   }
 
   function renderHubSheet() {
+    const hubSig = JSON.stringify([activeHubTab, lang, lastThemeKey, remoteHub]);
+    if (hubSig === lastHubSig) return;
+    lastHubSig = hubSig;
+
     const hub = remoteHub || { notifs: [], clips: [], stats: {}, typing: {} };
     const notifs = Array.isArray(hub.notifs) ? hub.notifs : [];
     const clips = Array.isArray(hub.clips) ? hub.clips : [];
@@ -3730,6 +3981,7 @@ button, input {
     clearBtn.textContent = t("ОЧИСТИТЬ", "CLEAR");
 
     const body = $("hubBody");
+    const prevScroll = body.scrollTop;
     body.innerHTML = "";
     const p = getPalette();
 
@@ -3744,10 +3996,10 @@ button, input {
       for (const n of notifs) {
         const card = document.createElement("div");
         card.className = "pixel-card compact clickable hub-item-card";
-        card.onclick = () => {
+        bindTap(card, () => {
           wsSend({ type: "hub_notif_click", index: n.index });
           closeHub();
-        };
+        });
 
         const row = document.createElement("div");
         row.className = "hub-item-row";
@@ -3785,12 +4037,11 @@ button, input {
         cp.className = "pixel-icon-btn hub-copy-btn";
         cp.style.color = n.copied ? p.good : p.textSecondary;
         cp.innerHTML = n.copied ? SVG.check : SVG.copy;
-        cp.onclick = (ev) => {
-          ev.stopPropagation();
+        bindTap(cp, () => {
           const combined = [n.title, n.body].filter((x) => x && x.trim()).join(": ");
           copyTextLocal(combined, false);
           wsSend({ type: "hub_notif_copy", index: n.index });
-        };
+        }, { stopPropagation: true });
         row.appendChild(cp);
 
         const ext = document.createElement("span");
@@ -3801,6 +4052,7 @@ button, input {
         card.appendChild(row);
         body.appendChild(card);
       }
+      body.scrollTop = prevScroll;
     } else if (activeHubTab === 1) {
       if (!clips.length) {
         const e = document.createElement("div");
@@ -3813,10 +4065,10 @@ button, input {
         const card = document.createElement("div");
         card.className = "pixel-card compact clickable hub-item-card";
         if (c.copied) card.style.setProperty("--card-border", p.good);
-        card.onclick = () => {
+        bindTap(card, () => {
           copyTextLocal(c.text || "", false);
           wsSend({ type: "hub_clip_copy", index: c.index });
-        };
+        });
 
         const row = document.createElement("div");
         row.className = "hub-item-row";
@@ -3850,6 +4102,7 @@ button, input {
         card.appendChild(row);
         body.appendChild(card);
       }
+      body.scrollTop = prevScroll;
     } else if (activeHubTab === 2) {
       const st = hub.stats || {};
       const tiles = document.createElement("div");
@@ -3903,6 +4156,7 @@ button, input {
           body.appendChild(box);
         }
       }
+      body.scrollTop = prevScroll;
     } else {
       const ty = hub.typing || {};
       const tiles = document.createElement("div");
@@ -3948,6 +4202,7 @@ button, input {
           body.appendChild(box);
         });
       }
+      body.scrollTop = prevScroll;
     }
   }
 
@@ -3979,7 +4234,7 @@ button, input {
       btn.type = "button";
       btn.className = "seg-btn" + (val === selectedVal ? " active" : "");
       btn.textContent = label;
-      btn.onclick = () => onSelect(val);
+      bindTap(btn, () => onSelect(val));
       row.appendChild(btn);
     }
     return row;
@@ -3988,7 +4243,7 @@ button, input {
   function makeToggleRow(title, sub, checked, onChange) {
     const row = document.createElement("div");
     row.className = "toggle-row";
-    row.onclick = () => onChange(!checked);
+    bindTap(row, () => onChange(!checked));
 
     const tx = document.createElement("div");
     tx.className = "toggle-row-text";
@@ -4011,8 +4266,22 @@ button, input {
   }
 
   function renderSettingsBody() {
+    const settingsSig = JSON.stringify([
+      lang,
+      lastThemeKey,
+      localSettings,
+      keepAwakeEnabled,
+      pwaSoundEnabled,
+      forcedRot,
+      pcName,
+      wsStatus === "connected",
+    ]);
+    if (settingsSig === lastSettingsSig) return;
+    lastSettingsSig = settingsSig;
+
     $("settingsHeading").textContent = t("НАСТРОЙКИ ЭКРАНА", "DISPLAY SETTINGS");
     const body = $("settingsBody");
+    const prevScroll = body.scrollTop;
     body.innerHTML = "";
     const p = getPalette();
 
@@ -4045,12 +4314,12 @@ button, input {
     minusBtn.className = "pixel-btn scale-step-btn";
     minusBtn.textContent = "−";
     minusBtn.disabled = localSettings.petScale <= 0.71;
-    minusBtn.onclick = () => {
+    bindTap(minusBtn, () => {
       localSettings.petScale = Math.max(0.7, Math.round((localSettings.petScale - 0.1) * 10) / 10);
       saveLocalSettings();
       drawPetStage();
       renderSettingsBody();
-    };
+    });
 
     const scaleBarWrap = document.createElement("div");
     scaleBarWrap.style.flex = "1";
@@ -4061,12 +4330,12 @@ button, input {
     plusBtn.className = "pixel-btn scale-step-btn";
     plusBtn.textContent = "+";
     plusBtn.disabled = localSettings.petScale >= 1.49;
-    plusBtn.onclick = () => {
+    bindTap(plusBtn, () => {
       localSettings.petScale = Math.min(1.5, Math.round((localSettings.petScale + 0.1) * 10) / 10);
       saveLocalSettings();
       drawPetStage();
       renderSettingsBody();
-    };
+    });
 
     scaleRow.appendChild(minusBtn);
     scaleRow.appendChild(scaleBarWrap);
@@ -4169,17 +4438,17 @@ button, input {
     reconBtn.type = "button";
     reconBtn.className = "pixel-btn";
     reconBtn.textContent = t("ПЕРЕПОДКЛ.", "RECONNECT");
-    reconBtn.onclick = () => {
+    bindTap(reconBtn, () => {
       closeSettings();
       shouldReconnect = true;
       reconnectDelay = 1000;
       connectSocket();
-    };
+    });
     const switchBtn = document.createElement("button");
     switchBtn.type = "button";
     switchBtn.className = "pixel-btn danger";
     switchBtn.textContent = t("СМЕНИТЬ ПК", "SWITCH PC");
-    switchBtn.onclick = () => {
+    bindTap(switchBtn, () => {
       closeSettings();
       shouldReconnect = false;
       savedToken = "";
@@ -4190,11 +4459,12 @@ button, input {
       wsStatus = "disconnected";
       showPairingCard("", false);
       renderDisplay();
-    };
+    });
     btns.appendChild(reconBtn);
     btns.appendChild(switchBtn);
     pcCard.appendChild(btns);
     body.appendChild(pcCard);
+    body.scrollTop = prevScroll;
   }
 
   // ---- Connect / Pairing Card (ConnectScreen.kt) ----
@@ -4384,76 +4654,77 @@ button, input {
   volTrack.addEventListener("pointerup", endVolDrag);
   volTrack.addEventListener("pointercancel", endVolDrag);
 
-  // ---- Event Bindings ----
+  // ---- Event Bindings (100% bindTap fast pointerup handlers) ----
   $("rotRoot").addEventListener("pointerdown", () => {
     unlockAudio();
     wakeDisplayBrightness();
   }, { passive: true });
   document.addEventListener("touchstart", unlockAudio, { passive: true });
 
-  $("btnHub").onclick = () => openHub();
-  $("btnHubClose").onclick = () => closeHub();
-  $("hubScrim").onclick = (e) => { if (e.target === $("hubScrim")) closeHub(); };
-  $("btnHubClear").onclick = () => {
+  bindTap($("statusTag"), () => {
+    if (wsStatus !== "connected") openSettings();
+  });
+
+  bindTap($("btnHub"), () => openHub());
+  bindTap($("btnHubClose"), () => closeHub());
+  bindTap($("hubScrim"), () => closeHub(), { selfOnly: true });
+  bindTap($("btnHubClear"), () => {
     wsSend({ type: "hub_clear", tab: activeHubTab === 0 ? "notifs" : "clip" });
-  };
+  });
   for (const tb of document.querySelectorAll(".hub-tab")) {
-    tb.onclick = () => {
+    bindTap(tb, () => {
       activeHubTab = Number(tb.getAttribute("data-tab")) || 0;
       wsSend({ type: "hub_request" });
       renderHubSheet();
-    };
+    });
   }
 
-  $("btnSettings").onclick = () => openSettings();
-  $("btnSettingsOffline").onclick = () => openSettings();
-  $("btnSettingsClose").onclick = () => closeSettings();
-  $("settingsScrim").onclick = (e) => { if (e.target === $("settingsScrim")) closeSettings(); };
+  bindTap($("btnSettings"), () => openSettings());
+  bindTap($("btnSettingsOffline"), () => openSettings());
+  bindTap($("btnSettingsClose"), () => closeSettings());
+  bindTap($("settingsScrim"), () => closeSettings(), { selfOnly: true });
 
-  $("btnDnd").onclick = () => wsSend({ type: "toggle_dnd" });
-  $("btnAway").onclick = () => wsSend({ type: "toggle_away" });
-  $("btnResetBreak").onclick = () => {
+  bindTap($("btnDnd"), () => wsSend({ type: "toggle_dnd" }));
+  bindTap($("btnAway"), () => wsSend({ type: "toggle_away" }));
+  bindTap($("btnResetBreak"), () => {
     wsSend({ type: "reset_break" });
     showToast(t("ТАЙМЕР ПЕРЕРЫВА СБРОШЕН", "BREAK TIMER RESET"));
-  };
-  $("btnSysMon").onclick = () => wsSend({ type: "toggle_sys_monitor" });
+  });
+  bindTap($("btnSysMon"), () => wsSend({ type: "toggle_sys_monitor" }));
 
-  $("btnRotateDock").onclick = cycleRotation;
-  $("btnRotateOffline").onclick = cycleRotation;
-  $("btnRotateConnect").onclick = cycleRotation;
+  bindTap($("btnRotateDock"), cycleRotation);
+  bindTap($("btnRotateOffline"), cycleRotation);
+  bindTap($("btnRotateConnect"), cycleRotation);
 
-  $("btnMediaPrev").onclick = () => wsSend({ type: "media", cmd: "prev" });
-  $("btnMediaPlay").onclick = () => wsSend({ type: "media", cmd: "play_pause" });
-  $("btnMediaNext").onclick = () => wsSend({ type: "media", cmd: "next" });
-  $("btnMute").onclick = () => {
-    wakeDisplayBrightness();
-    wsSend({ type: "toggle_mute" });
-  };
+  bindTap($("btnMediaPrev"), () => wsSend({ type: "media", cmd: "prev" }));
+  bindTap($("btnMediaPlay"), () => wsSend({ type: "media", cmd: "play_pause" }));
+  bindTap($("btnMediaNext"), () => wsSend({ type: "media", cmd: "next" }));
+  bindTap($("btnMute"), () => wsSend({ type: "toggle_mute" }));
 
   // PIN Keypad & hidden numeric input
-  $("pinSlots").onclick = () => $("pinInput").focus();
+  bindTap($("pinSlots"), () => $("pinInput").focus());
   $("pinInput").addEventListener("input", () => {
     pinDraft = $("pinInput").value.replace(/\D+/g, "").slice(0, 6);
     renderPinSlots();
     if (pinDraft.length === 6) submitPin();
   });
-  $("btnPinGo").onclick = () => submitPin();
-  $("keypad").onclick = (e) => {
-    const btn = e.target.closest("[data-k]");
-    if (!btn) return;
-    const k = btn.getAttribute("data-k");
-    if (k === "back") {
-      pinDraft = pinDraft.slice(0, -1);
-      renderPinSlots();
-    } else if (k === "clear") {
-      pinDraft = "";
-      renderPinSlots();
-    } else if (/^\d$/.test(k) && pinDraft.length < 6) {
-      pinDraft += k;
-      renderPinSlots();
-      if (pinDraft.length === 6) submitPin();
-    }
-  };
+  bindTap($("btnPinGo"), () => submitPin());
+  for (const kbtn of document.querySelectorAll("#keypad [data-k]")) {
+    bindTap(kbtn, () => {
+      const k = kbtn.getAttribute("data-k");
+      if (k === "back") {
+        pinDraft = pinDraft.slice(0, -1);
+        renderPinSlots();
+      } else if (k === "clear") {
+        pinDraft = "";
+        renderPinSlots();
+      } else if (/^\d$/.test(k) && pinDraft.length < 6) {
+        pinDraft += k;
+        renderPinSlots();
+        if (pinDraft.length === 6) submitPin();
+      }
+    });
+  }
 
   // iOS Safari Add-to-Home-Screen Banner
   const isIosBrowser = /iPhone|iPad|iPod/i.test(navigator.userAgent);
@@ -4463,12 +4734,12 @@ button, input {
     $("installBanner").classList.remove("hidden");
     $("rotRoot").classList.add("has-install-banner");
   }
-  $("installClose").onclick = () => {
+  bindTap($("installClose"), () => {
     $("installBanner").classList.add("hidden");
     $("rotRoot").classList.remove("has-install-banner");
     localStorage.setItem(LS_INSTALL_DISMISSED, "1");
     requestAnimationFrame(() => { drawPetStage(); drawVolumeCanvas(); });
-  };
+  });
 
   window.addEventListener("resize", applyRotationLayout);
   window.addEventListener("orientationchange", () => setTimeout(applyRotationLayout, 60));
@@ -4494,6 +4765,7 @@ button, input {
   });
 
   // ---- Boot ----
+  $("pairHost").textContent = location.host;
   applyTheme();
   applyRotationLayout();
   loadCachedSleepFrame();
@@ -4605,6 +4877,20 @@ mod tests {
         assert!(INDEX_HTML.contains("forcedRot === -90"));
         assert!(INDEX_HTML.contains("volFromPointerEvent"));
         assert!(INDEX_HTML.contains("horizStep"));
+
+        // iOS Safari touch reliability: bindTap, SVG pointer-events, zero DOM churn, optimistic close
+        assert!(INDEX_HTML.contains("function bindTap("));
+        assert!(!INDEX_HTML.contains(".onclick"));
+        assert!(INDEX_HTML.contains("pointer-events: none"));
+        assert!(!INDEX_HTML.contains("-webkit-overflow-scrolling"));
+        assert!(!INDEX_HTML.contains("will-change: transform"));
+        assert!(INDEX_HTML.contains("bubblesSig"));
+        assert!(INDEX_HTML.contains("hudSig"));
+        assert!(INDEX_HTML.contains("hubSig"));
+        assert!(INDEX_HTML.contains("settingsSig"));
+        assert!(INDEX_HTML.contains("optimisticDismissed"));
+        assert!(INDEX_HTML.contains("optimisticCopied"));
+        assert!(INDEX_HTML.contains("dataset.icon"));
     }
 
     #[test]
