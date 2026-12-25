@@ -8,7 +8,7 @@ use std::time::Duration;
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
     SRCCOPY,
 };
@@ -61,20 +61,11 @@ pub fn capture_virtual_screen() -> Result<ScreenCapture, String> {
             ReleaseDC(HWND::default(), screen_dc);
             return Err("CreateCompatibleDC failed".into());
         }
-        let bitmap = CreateCompatibleBitmap(screen_dc, vw, vh);
-        if bitmap.is_invalid() {
-            let _ = DeleteDC(mem_dc);
-            ReleaseDC(HWND::default(), screen_dc);
-            return Err("CreateCompatibleBitmap failed".into());
-        }
-        let old = SelectObject(mem_dc, bitmap);
-        let blt = BitBlt(mem_dc, 0, 0, vw, vh, screen_dc, vx, vy, SRCCOPY | CAPTUREBLT);
-
-        let mut info = BITMAPINFO {
+        let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: vw,
-                biHeight: -vh, // top-down
+                biHeight: -vh, // top-down 32-bit BGRA
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -82,30 +73,44 @@ pub fn capture_virtual_screen() -> Result<ScreenCapture, String> {
             },
             ..Default::default()
         };
-        let pixel_bytes = (vw as usize) * (vh as usize) * 4;
-        let mut bgra = vec![0u8; pixel_bytes];
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(mem_dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).map_err(
+            |e| {
+                let _ = DeleteDC(mem_dc);
+                ReleaseDC(HWND::default(), screen_dc);
+                format!("CreateDIBSection failed: {e}")
+            },
+        )?;
+        if bits.is_null() {
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+            return Err("CreateDIBSection returned null bits".into());
+        }
 
-        SelectObject(mem_dc, old);
-        let lines = GetDIBits(
-            mem_dc,
-            bitmap,
-            0,
-            vh as u32,
-            Some(bgra.as_mut_ptr() as *mut _),
-            &mut info,
-            DIB_RGB_COLORS,
-        );
+        let old = SelectObject(mem_dc, bitmap);
+        let blt = BitBlt(mem_dc, 0, 0, vw, vh, screen_dc, vx, vy, SRCCOPY | CAPTUREBLT);
+        let _ = GdiFlush();
+
+        let pixel_bytes = (vw as usize) * (vh as usize) * 4;
+        let bgra = if blt.is_ok() {
+            let dib_slice = std::slice::from_raw_parts_mut(bits as *mut u8, pixel_bytes);
+            // GDI BitBlt leaves alpha channel at 0 on some surfaces; force opaque 255 in-place.
+            for px in dib_slice.chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+            dib_slice.to_vec()
+        } else {
+            Vec::new()
+        };
+
+        let _ = SelectObject(mem_dc, old);
         let _ = DeleteObject(bitmap);
         let _ = DeleteDC(mem_dc);
         ReleaseDC(HWND::default(), screen_dc);
 
-        if blt.is_err() || lines == 0 {
+        if blt.is_err() {
             return Err("screen capture failed".into());
-        }
-
-        // GDI BitBlt leaves alpha channel at 0 on some surfaces; force opaque 255.
-        for px in bgra.chunks_exact_mut(4) {
-            px[3] = 255;
         }
 
         let monitors = crate::win_monitor::enumerate_monitors()
@@ -142,34 +147,8 @@ pub fn copy_bgra_to_clipboard(
     owner: Option<HWND>,
 ) -> Result<(), String> {
     let png_bytes = encode_bgra_to_png(bgra, w, h)?;
-    let wi = w as usize;
-    let hi = h as usize;
-    let header_len = std::mem::size_of::<BITMAPINFOHEADER>();
-    let mut dib = vec![0u8; header_len + wi * hi * 4];
-    let header = BITMAPINFOHEADER {
-        biSize: header_len as u32,
-        biWidth: w as i32,
-        biHeight: h as i32, // bottom-up DIB for maximum compatibility
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: (wi * hi * 4) as u32,
-        ..Default::default()
-    };
-    unsafe {
-        std::ptr::copy_nonoverlapping(
-            &header as *const BITMAPINFOHEADER as *const u8,
-            dib.as_mut_ptr(),
-            header_len,
-        );
-    }
-    for y in 0..hi {
-        let src = &bgra[y * wi * 4..(y + 1) * wi * 4];
-        let dst_start = header_len + (hi - 1 - y) * wi * 4;
-        dib[dst_start..dst_start + wi * 4].copy_from_slice(src);
-    }
 
-    unsafe {
+    let res = unsafe {
         let mut opened = false;
         for _ in 0..10 {
             if OpenClipboard(owner.unwrap_or_default()).is_ok() {
@@ -183,7 +162,9 @@ pub fn copy_bgra_to_clipboard(
         }
         let res = (|| -> Result<(), String> {
             EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
-            put_clipboard_bytes(CF_DIB.0 as u32, &dib)?;
+            // Write BITMAPINFOHEADER + bottom-up flipped rows straight into GlobalAlloc memory
+            // (eliminates a duplicate 16.6–33 MB Rust Vec<u8> DIB staging copy).
+            put_clipboard_dib(bgra, w, h)?;
             let png_format = RegisterClipboardFormatW(w!("PNG"));
             if png_format != 0 {
                 let _ = put_clipboard_bytes(png_format, &png_bytes);
@@ -198,7 +179,56 @@ pub fn copy_bgra_to_clipboard(
             crate::watcher::mark_self_clipboard_change(GetClipboardSequenceNumber());
         }
         res
+    };
+    drop(png_bytes);
+    crate::win_monitor::trim_process_memory();
+    res
+}
+
+unsafe fn put_clipboard_dib(bgra: &[u8], w: u32, h: u32) -> Result<(), String> {
+    let wi = w as usize;
+    let hi = h as usize;
+    let row_bytes = wi.checked_mul(4).ok_or("DIB row overflow")?;
+    let img_bytes = row_bytes.checked_mul(hi).ok_or("DIB size overflow")?;
+    if bgra.len() < img_bytes {
+        return Err("BGRA buffer smaller than dimensions".into());
     }
+    let header_len = std::mem::size_of::<BITMAPINFOHEADER>();
+    let total_bytes = header_len + img_bytes;
+    let header = BITMAPINFOHEADER {
+        biSize: header_len as u32,
+        biWidth: w as i32,
+        biHeight: h as i32, // bottom-up DIB for maximum compatibility
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        biSizeImage: img_bytes as u32,
+        ..Default::default()
+    };
+
+    let hmem =
+        GlobalAlloc(GMEM_MOVEABLE, total_bytes).map_err(|e| format!("GlobalAlloc failed: {e}"))?;
+    let ptr = GlobalLock(hmem) as *mut u8;
+    if ptr.is_null() {
+        let _ = GlobalFree(hmem);
+        return Err("GlobalLock returned null".into());
+    }
+    std::ptr::copy_nonoverlapping(
+        &header as *const BITMAPINFOHEADER as *const u8,
+        ptr,
+        header_len,
+    );
+    for y in 0..hi {
+        let src = bgra.as_ptr().add(y * row_bytes);
+        let dst = ptr.add(header_len + (hi - 1 - y) * row_bytes);
+        std::ptr::copy_nonoverlapping(src, dst, row_bytes);
+    }
+    let _ = GlobalUnlock(hmem);
+    if SetClipboardData(CF_DIB.0 as u32, HANDLE(hmem.0)).is_err() {
+        let _ = GlobalFree(hmem);
+        return Err("SetClipboardData failed".into());
+    }
+    Ok(())
 }
 
 unsafe fn put_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
@@ -327,6 +357,10 @@ unsafe extern "system" fn prtsc_ll_hook_proc(
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
+    let msg = wparam.0 as u32;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP || (kb.flags.0 & 0x80) != 0;
+    let is_down = !is_up && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN);
+
     let cur_mods = current_ll_mods();
     let matched = PRTSC_LL_BINDINGS.with(|v| {
         v.borrow()
@@ -335,12 +369,14 @@ unsafe extern "system" fn prtsc_ll_hook_proc(
             .find(|b| b.mods == cur_mods)
     });
     let Some(binding) = matched else {
+        // If user pressed e.g. Ctrl+PrtSc and released Ctrl before releasing PrtSc,
+        // clear PRTSC_DOWN_SEEN and swallow the matching orphan KEYUP cleanly.
+        if is_up && PRTSC_DOWN_SEEN.with(|c| c.replace(false)) {
+            return LRESULT(1);
+        }
         return CallNextHookEx(None, code, wparam, lparam);
     };
 
-    let msg = wparam.0 as u32;
-    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
     let hk_lparam = LPARAM((((VK_SNAPSHOT_CODE as usize) << 16) | (binding.mods as usize)) as isize);
 
     if is_down {

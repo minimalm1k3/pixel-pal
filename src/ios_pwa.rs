@@ -4,6 +4,7 @@
 //! (`MANIFEST_JSON`), and lazily PNG-encoded crisp pixel-art app icons
 //! (`icon_180_png`, `icon_512_png`) directly from the local WebSocket/HTTP port.
 
+use std::io::Write;
 use std::sync::OnceLock;
 
 /// Web App Manifest for iOS / iPadOS / mobile standalone PWA installation.
@@ -95,93 +96,26 @@ fn blend_rgba(dst: &mut [u8], src: [u8; 4]) {
 
 fn encode_pwa_icon(size: u32) -> Vec<u8> {
     let s = size as usize;
-    let mut rgba = vec![0u8; s * s * 4];
     let sf = size as f32;
     let cx = sf * 0.5;
     let cy = sf * 0.52;
     let max_r = sf * 0.56;
+    let inset = sf * 0.065;
+    let rad = sf * 0.19;
+    let stroke = (sf * 0.016).max(1.5);
 
-    // 1. Deep #0f172a badge backdrop with subtle cyan/emerald halo and rounded inner rim.
-    for y in 0..s {
-        let yf = y as f32 + 0.5;
-        let dy = yf - cy;
-        for x in 0..s {
-            let xf = x as f32 + 0.5;
-            let dx = xf - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            let halo = (1.0 - (dist / max_r).clamp(0.0, 1.0)).powf(2.1);
-
-            // Subtle upper-right emerald & lower-left cyan pixel aura
-            let top_glow = (1.0 - (((xf - sf * 0.5).powi(2) + (yf - sf * 0.16).powi(2)).sqrt() / (sf * 0.36)).clamp(0.0, 1.0)).powf(2.0);
-            let mut r = 15.0 + halo * 16.0 + top_glow * 14.0;
-            let mut g = 23.0 + halo * 52.0 + top_glow * 56.0;
-            let mut b = 42.0 + halo * 78.0 + top_glow * 40.0;
-
-            // Subtle rounded inner pixel border (inset ~6.5% from edge, radius ~20%)
-            let inset = sf * 0.065;
-            let rad = sf * 0.19;
-            let rx = (xf - sf * 0.5).abs() - (sf * 0.5 - inset - rad);
-            let ry = (yf - sf * 0.5).abs() - (sf * 0.5 - inset - rad);
-            let sdf = (rx.max(0.0).powi(2) + ry.max(0.0).powi(2)).sqrt() + rx.max(ry).min(0.0) - rad;
-            let stroke = (sf * 0.016).max(1.5);
-            if sdf.abs() < stroke {
-                let t = 1.0 - (sdf.abs() / stroke);
-                r += t * 34.0;
-                g += t * 124.0;
-                b += t * 164.0;
-            }
-
-            let idx = (y * s + x) * 4;
-            rgba[idx] = r.round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 2] = b.round().clamp(0.0, 255.0) as u8;
-            rgba[idx + 3] = 255;
-        }
-    }
-
-    // 2. Crisp nearest-neighbor 18x18 pixel mascot centered in safe zone.
+    // 2. Crisp nearest-neighbor 18x18 pixel mascot metrics centered in safe zone.
     let grid_n = ICON_GRID.len() as u32;
     let cell = ((size * 72) / (100 * grid_n)).max(1);
     let sprite_px = cell * grid_n;
     let ox = (size - sprite_px) / 2;
     let oy = (size - sprite_px) / 2 + (size / 60);
 
-    // Subtle soft drop shadow beneath feet
+    // Subtle soft drop shadow bounds beneath feet
     let sh_y0 = (oy + sprite_px).saturating_sub(cell);
     let sh_y1 = (oy + sprite_px + cell / 2).min(size);
     let sh_x0 = ox + cell * 3;
     let sh_x1 = (ox + sprite_px).saturating_sub(cell * 3);
-    for y in sh_y0..sh_y1 {
-        for x in sh_x0..sh_x1 {
-            let idx = (y as usize * s + x as usize) * 4;
-            blend_rgba(&mut rgba[idx..idx + 4], [2, 6, 23, 115]);
-        }
-    }
-
-    // Draw pixel companion cells
-    for (gy, row) in ICON_GRID.iter().enumerate() {
-        let bytes = row.as_bytes();
-        for (gx, &ch) in bytes.iter().enumerate() {
-            if let Some(col) = icon_palette(ch) {
-                let px0 = ox + (gx as u32) * cell;
-                let py0 = oy + (gy as u32) * cell;
-                for dy in 0..cell {
-                    let y = py0 + dy;
-                    if y >= size {
-                        continue;
-                    }
-                    for dx in 0..cell {
-                        let x = px0 + dx;
-                        if x >= size {
-                            continue;
-                        }
-                        let idx = (y as usize * s + x as usize) * 4;
-                        rgba[idx..idx + 4].copy_from_slice(&col);
-                    }
-                }
-            }
-        }
-    }
 
     // Corner pixel sparkle accents (2x2 virtual cells)
     let sparkles: [(u32, u32, [u8; 4]); 4] = [
@@ -191,30 +125,88 @@ fn encode_pwa_icon(size: u32) -> Vec<u8> {
         (ox + sprite_px.saturating_sub(cell * 2), oy + cell, [167, 243, 208, 180]),
     ];
     let sp = (cell / 2).max(2);
-    for (sx, sy, col) in sparkles {
-        for dy in 0..sp {
-            let y = sy + dy;
-            if y >= size {
-                continue;
-            }
-            for dx in 0..sp {
-                let x = sx + dx;
-                if x >= size {
-                    continue;
-                }
-                let idx = (y as usize * s + x as usize) * 4;
-                blend_rgba(&mut rgba[idx..idx + 4], col);
-            }
-        }
-    }
 
-    let mut out = Vec::with_capacity(s * s / 3);
+    // Stream row-by-row using a single 1-row buffer (`size * 4` = 2 KB for 512px)
+    // instead of allocating a 1.05 MB full-image RGBA Vec!
+    let mut out = Vec::with_capacity(s * 24);
+    let mut row_buf = vec![0u8; s * 4];
     {
         let mut enc = png::Encoder::new(&mut out, size, size);
         enc.set_color(png::ColorType::Rgba);
         enc.set_depth(png::BitDepth::Eight);
         let mut writer = enc.write_header().expect("encode pwa icon png header");
-        writer.write_image_data(&rgba).expect("encode pwa icon png data");
+        let mut stream = writer.stream_writer().expect("create pwa icon png stream writer");
+
+        for y_u32 in 0..size {
+            let yf = y_u32 as f32 + 0.5;
+            let dy = yf - cy;
+            let ry = (yf - sf * 0.5).abs() - (sf * 0.5 - inset - rad);
+            let in_shadow_y = y_u32 >= sh_y0 && y_u32 < sh_y1;
+            let grid_row_bytes = if y_u32 >= oy && y_u32 < oy + sprite_px {
+                let gy = ((y_u32 - oy) / cell) as usize;
+                ICON_GRID.get(gy).map(|r| r.as_bytes())
+            } else {
+                None
+            };
+
+            for x_u32 in 0..size {
+                let xf = x_u32 as f32 + 0.5;
+                let dx = xf - cx;
+                let dist = (dx * dx + dy * dy).sqrt();
+                let halo = (1.0 - (dist / max_r).clamp(0.0, 1.0)).powf(2.1);
+
+                // Subtle upper-right emerald & lower-left cyan pixel aura
+                let top_glow = (1.0
+                    - (((xf - sf * 0.5).powi(2) + (yf - sf * 0.16).powi(2)).sqrt() / (sf * 0.36))
+                        .clamp(0.0, 1.0))
+                .powf(2.0);
+                let mut r = 15.0 + halo * 16.0 + top_glow * 14.0;
+                let mut g = 23.0 + halo * 52.0 + top_glow * 56.0;
+                let mut b = 42.0 + halo * 78.0 + top_glow * 40.0;
+
+                // Subtle rounded inner pixel border (inset ~6.5% from edge, radius ~20%)
+                let rx = (xf - sf * 0.5).abs() - (sf * 0.5 - inset - rad);
+                let sdf = (rx.max(0.0).powi(2) + ry.max(0.0).powi(2)).sqrt()
+                    + rx.max(ry).min(0.0)
+                    - rad;
+                if sdf.abs() < stroke {
+                    let t = 1.0 - (sdf.abs() / stroke);
+                    r += t * 34.0;
+                    g += t * 124.0;
+                    b += t * 164.0;
+                }
+
+                let idx = (x_u32 as usize) * 4;
+                let dst = &mut row_buf[idx..idx + 4];
+                dst[0] = r.round().clamp(0.0, 255.0) as u8;
+                dst[1] = g.round().clamp(0.0, 255.0) as u8;
+                dst[2] = b.round().clamp(0.0, 255.0) as u8;
+                dst[3] = 255;
+
+                if in_shadow_y && x_u32 >= sh_x0 && x_u32 < sh_x1 {
+                    blend_rgba(dst, [2, 6, 23, 115]);
+                }
+
+                if let Some(bytes) = grid_row_bytes {
+                    if x_u32 >= ox && x_u32 < ox + sprite_px {
+                        let gx = ((x_u32 - ox) / cell) as usize;
+                        if let Some(&ch) = bytes.get(gx) {
+                            if let Some(col) = icon_palette(ch) {
+                                dst.copy_from_slice(&col);
+                            }
+                        }
+                    }
+                }
+
+                for &(sx, sy, col) in &sparkles {
+                    if y_u32 >= sy && y_u32 < sy + sp && x_u32 >= sx && x_u32 < sx + sp {
+                        blend_rgba(dst, col);
+                    }
+                }
+            }
+            stream.write_all(&row_buf).expect("write pwa icon png row");
+        }
+        stream.finish().expect("finish pwa icon png stream");
     }
     out
 }
@@ -358,6 +350,42 @@ button:active {
   flex-shrink: 0;
 }
 
+/* Rotatable Viewport Root (bypasses iOS Portrait Orientation Lock!) */
+#rotRoot {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transform-origin: center center;
+  --eff-w: 100vw;
+  --eff-h: 100vh;
+}
+
+#rotRoot.rot-90 {
+  --safe-top: env(safe-area-inset-right, 0px);
+  --safe-right: env(safe-area-inset-bottom, 0px);
+  --safe-bottom: env(safe-area-inset-left, 0px);
+  --safe-left: env(safe-area-inset-top, 0px);
+}
+
+#rotRoot.rot-m90 {
+  --safe-top: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-top, 0px);
+  --safe-bottom: env(safe-area-inset-right, 0px);
+  --safe-left: env(safe-area-inset-bottom, 0px);
+}
+
+#rotRoot.rot-180 {
+  --safe-top: env(safe-area-inset-bottom, 0px);
+  --safe-right: env(safe-area-inset-left, 0px);
+  --safe-bottom: env(safe-area-inset-top, 0px);
+  --safe-left: env(safe-area-inset-right, 0px);
+}
+
 /* Main App Shell */
 .app-shell {
   position: relative;
@@ -494,34 +522,35 @@ body.has-install-banner .app-shell {
   height: 0;
 }
 
-/* StandBy / Landscape Dual-Column Desk Layout */
-@media (orientation: landscape) and (min-width: 560px) {
-  .workspace {
-    flex-direction: row;
-    align-items: stretch;
-    gap: 16px;
-  }
-  .col-buddy {
-    flex: 0 0 43%;
-    justify-content: center;
-    padding: 4px 8px;
-  }
-  .col-info {
-    flex: 1;
-    justify-content: center;
-    padding: 2px 4px;
-  }
-  .retro-clock-time {
-    font-size: clamp(46px, 9.5vw, 84px);
-  }
-  .pet-stage-wrap {
-    width: min(310px, 40vw, 66vh);
-  }
+/* StandBy / Landscape Dual-Column Desk Layout (driven by effective rotated dimensions) */
+body.standby-landscape .workspace {
+  flex-direction: row;
+  align-items: stretch;
+  gap: 14px;
+}
+body.standby-landscape .col-buddy {
+  flex: 0 0 42%;
+  justify-content: center;
+  padding: 2px 6px;
+}
+body.standby-landscape .col-info {
+  flex: 1;
+  justify-content: center;
+  padding: 2px 4px;
+}
+body.standby-landscape .retro-clock-time {
+  font-size: clamp(42px, calc(var(--eff-w) * 0.088), 84px);
+}
+body.standby-landscape .pet-stage-wrap {
+  width: min(310px, calc(var(--eff-w) * 0.39), calc(var(--eff-h) * 0.56));
+}
+body.standby-landscape .app-shell {
+  gap: 6px;
 }
 
 /* Explicit StandBy Mode Polish (portrait or landscape) */
 body.standby-active .top-bar {
-  opacity: 0.72;
+  opacity: 0.78;
 }
 body.standby-active .retro-clock-card {
   background: linear-gradient(145deg, rgba(var(--accent-rgb), 0.08), rgba(7, 10, 16, 0.85));
@@ -529,16 +558,16 @@ body.standby-active .retro-clock-card {
   box-shadow: 0 0 34px rgba(var(--accent-rgb), 0.09);
 }
 body.standby-active.standby-portrait .pet-stage-wrap {
-  width: min(290px, 76vw, 34vh);
+  width: min(290px, calc(var(--eff-w) * 0.76), calc(var(--eff-h) * 0.34));
 }
 body.standby-active.standby-portrait .retro-clock-time {
-  font-size: clamp(54px, 16vw, 76px);
+  font-size: clamp(54px, calc(var(--eff-w) * 0.16), 76px);
 }
 
 /* Pet Stage */
 .pet-stage-wrap {
   position: relative;
-  width: min(240px, 64vw, 29vh);
+  width: min(240px, calc(var(--eff-w) * 0.64), calc(var(--eff-h) * 0.29));
   aspect-ratio: 180 / 158;
   display: flex;
   align-items: center;
@@ -694,7 +723,7 @@ body.standby-active.standby-portrait .retro-clock-time {
 
 .retro-clock-time {
   font-family: var(--font-mono);
-  font-size: clamp(38px, 11vw, 58px);
+  font-size: clamp(38px, calc(var(--eff-w) * 0.11), 58px);
   font-weight: 800;
   letter-spacing: -0.04em;
   line-height: 1;
@@ -1033,25 +1062,60 @@ body.standby-active.standby-portrait .retro-clock-time {
   background: rgba(248, 113, 113, 0.16);
 }
 
-.vol-slider {
+.vol-step-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.07);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  display: grid;
+  place-items: center;
+  color: var(--text);
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1;
+  flex-shrink: 0;
+}
+
+.vol-track {
+  position: relative;
   flex: 1;
-  -webkit-appearance: none;
-  appearance: none;
+  height: 28px;
+  display: flex;
+  align-items: center;
+  cursor: pointer;
+  touch-action: none;
+}
+
+.vol-track::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
   height: 6px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.14);
-  outline: none;
 }
 
-.vol-slider::-webkit-slider-thumb {
-  -webkit-appearance: none;
-  appearance: none;
+.vol-fill {
+  position: relative;
+  height: 6px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(var(--accent-rgb), 0.72), var(--accent));
+  pointer-events: none;
+}
+
+.vol-thumb {
+  position: absolute;
+  top: 50%;
   width: 20px;
   height: 20px;
   border-radius: 50%;
   background: var(--accent);
   border: 2px solid #070a10;
   box-shadow: 0 0 10px rgba(var(--accent-rgb), 0.6);
+  transform: translate(-50%, -50%);
+  pointer-events: none;
 }
 
 .vol-pct {
@@ -1121,7 +1185,7 @@ body.standby-active.standby-portrait .retro-clock-time {
 
 /* Tactile 6-Digit Pairing Overlay */
 .pair-overlay {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 60;
   background: radial-gradient(circle at 50% 25%, rgba(var(--accent-rgb), 0.18), rgba(5, 8, 14, 0.97) 68%);
@@ -1263,7 +1327,7 @@ body.standby-active.standby-portrait .retro-clock-time {
 
 /* Slide-Up Pixel Hub Drawer */
 .hub-backdrop {
-  position: fixed;
+  position: absolute;
   inset: 0;
   z-index: 50;
   background: rgba(3, 6, 12, 0.68);
@@ -1285,7 +1349,7 @@ body.standby-active.standby-portrait .retro-clock-time {
 .hub-sheet {
   width: 100%;
   max-width: 680px;
-  height: min(82vh, 620px);
+  height: min(calc(var(--eff-h) * 0.84), 620px);
   background: #0c1220;
   border-top: 1px solid var(--accent-border);
   border-radius: 24px 24px 0 0;
@@ -1531,7 +1595,7 @@ body.standby-active.standby-portrait .retro-clock-time {
 
 /* Toast Notification */
 .toast {
-  position: fixed;
+  position: absolute;
   left: 50%;
   bottom: calc(var(--safe-bottom) + 74px);
   transform: translateX(-50%) translateY(16px);
@@ -1568,6 +1632,7 @@ body.standby-active.standby-portrait .retro-clock-time {
 </head>
 <body>
 
+<div id="rotRoot">
 <div id="installBanner" class="install-banner hidden" role="status">
   <svg class="share-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M12 3v12"></path>
@@ -1585,6 +1650,7 @@ body.standby-active.standby-portrait .retro-clock-time {
       <span id="statusLabel">Pixel Pal</span>
     </div>
     <div class="top-actions">
+      <button id="btnRotateTop" class="mini-btn" type="button" aria-label="Rotate 90°">⟳ 90°</button>
       <button id="btnStandbyTop" class="mini-btn" type="button"></button>
       <button id="btnUnpair" class="mini-btn" type="button" title="PIN / Pair">PIN</button>
     </div>
@@ -1656,7 +1722,12 @@ body.standby-active.standby-portrait .retro-clock-time {
   <footer class="controls-dock">
     <div id="volRow" class="vol-row hidden">
       <button id="btnMute" class="vol-mute-btn" type="button" aria-label="Mute"></button>
-      <input id="volSlider" class="vol-slider" type="range" min="0" max="100" value="50">
+      <button id="btnVolDown" class="vol-step-btn" type="button" aria-label="Volume Down">&minus;</button>
+      <div id="volTrack" class="vol-track" role="slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
+        <div id="volFill" class="vol-fill" style="width:50%"></div>
+        <div id="volThumb" class="vol-thumb" style="left:50%"></div>
+      </div>
+      <button id="btnVolUp" class="vol-step-btn" type="button" aria-label="Volume Up">+</button>
       <span id="volPct" class="vol-pct">50%</span>
     </div>
 
@@ -1728,6 +1799,7 @@ body.standby-active.standby-portrait .retro-clock-time {
 </div>
 
 <div id="toast" class="toast"></div>
+</div>
 <video id="noSleepVideo" playsinline webkit-playsinline muted loop preload="none"></video>
 
 <script>
@@ -1739,6 +1811,7 @@ body.standby-active.standby-portrait .retro-clock-time {
   const LS_SLEEP_FRAME = "pixelpal_pwa_sleep_frame";
   const LS_SOUND = "pixelpal_pwa_sound";
   const LS_STANDBY = "pixelpal_pwa_standby";
+  const LS_ROT = "pixelpal_pwa_rot";
   const LS_INSTALL_DISMISSED = "pixelpal_pwa_install_dismissed";
   const DEVICE_NAME = "iPhone / iPad (PWA)";
 
@@ -1765,6 +1838,10 @@ body.standby-active.standby-portrait .retro-clock-time {
   let activeHubTab = "notifs";
   let hubOpen = false;
   let standbyManual = localStorage.getItem(LS_STANDBY) === "1";
+  let forcedRot = parseInt(localStorage.getItem(LS_ROT) || "0", 10);
+  if (forcedRot !== 90 && forcedRot !== -90) forcedRot = 0;
+  let effectiveRot = 0;
+  let standbyAutoRot = false;
   let pwaSoundEnabled = localStorage.getItem(LS_SOUND) !== "0";
   let keepAwakeEnabled = false;
   let wakeLockSentinel = null;
@@ -1775,6 +1852,7 @@ body.standby-active.standby-portrait .retro-clock-time {
   let cachedImgData = null;
   let volSendTimer = null;
   let volDragging = false;
+  let currentVol = 50;
   let toastTimer = null;
 
   const canvas = $("petCanvas");
@@ -2529,11 +2607,83 @@ body.standby-active.standby-portrait .retro-clock-time {
     }
   }
 
+  function applyRotationLayout() {
+    const root = $("rotRoot");
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const physPortrait = vw < vh;
+
+    root.classList.remove("rot-90", "rot-m90", "rot-180");
+
+    let effW = vw;
+    let effH = vh;
+
+    if ((forcedRot === 90 || forcedRot === -90) && physPortrait) {
+      effectiveRot = forcedRot;
+      effW = vh;
+      effH = vw;
+      root.style.top = "50%";
+      root.style.left = "50%";
+      root.style.width = vh + "px";
+      root.style.height = vw + "px";
+      root.style.transform = "translate(-50%, -50%) rotate(" + forcedRot + "deg)";
+      root.style.transformOrigin = "center center";
+      root.classList.add(forcedRot === 90 ? "rot-90" : "rot-m90");
+    } else if (!physPortrait && forcedRot === -90) {
+      effectiveRot = 180;
+      effW = vw;
+      effH = vh;
+      root.style.top = "50%";
+      root.style.left = "50%";
+      root.style.width = vw + "px";
+      root.style.height = vh + "px";
+      root.style.transform = "translate(-50%, -50%) rotate(180deg)";
+      root.style.transformOrigin = "center center";
+      root.classList.add("rot-180");
+    } else {
+      effectiveRot = 0;
+      effW = vw;
+      effH = vh;
+      root.style.top = "0";
+      root.style.left = "0";
+      root.style.width = vw + "px";
+      root.style.height = vh + "px";
+      root.style.transform = "none";
+      root.style.transformOrigin = "center center";
+    }
+
+    root.style.setProperty("--eff-w", effW + "px");
+    root.style.setProperty("--eff-h", effH + "px");
+
+    const isEffLand = effW > effH && effW >= 560;
+    document.body.classList.toggle("standby-landscape", isEffLand);
+    document.body.classList.toggle("standby-active", standbyManual || isEffLand);
+    document.body.classList.toggle("standby-portrait", standbyManual && !isEffLand);
+    $("btnStandbyTop").classList.toggle("active", standbyManual || isEffLand);
+
+    const rotBtn = $("btnRotateTop");
+    rotBtn.classList.toggle("active", forcedRot !== 0);
+    if (forcedRot === 90) {
+      rotBtn.textContent = "⟳ +90°";
+    } else if (forcedRot === -90) {
+      rotBtn.textContent = "⟳ −90°";
+    } else {
+      rotBtn.textContent = "⟳ 90°";
+    }
+    rotBtn.title = t("Повернуть экран 90° / Перевернуть", "Rotate Screen 90° / Flip");
+  }
+
   function updateStandbyClass() {
-    const isLand = window.innerWidth > window.innerHeight && window.innerWidth >= 560;
-    document.body.classList.toggle("standby-active", standbyManual || isLand);
-    document.body.classList.toggle("standby-portrait", standbyManual && !isLand);
-    $("btnStandbyTop").classList.toggle("active", standbyManual || isLand);
+    applyRotationLayout();
+  }
+
+  function renderVolumeUI(lvl, muted) {
+    currentVol = Math.max(0, Math.min(100, Math.round(Number(lvl) || 0)));
+    const track = $("volTrack");
+    if (track) track.setAttribute("aria-valuenow", String(currentVol));
+    $("volFill").style.width = currentVol + "%";
+    $("volThumb").style.left = currentVol + "%";
+    $("volPct").textContent = muted ? t("ВЫКЛ", "MUTE") : currentVol + "%";
   }
 
   function renderStaticLabels() {
@@ -2649,8 +2799,7 @@ body.standby-active.standby-portrait .retro-clock-time {
     if (typeof st.sysVolume === "number") {
       volRow.classList.remove("hidden");
       if (!volDragging) {
-        $("volSlider").value = String(st.sysVolume);
-        $("volPct").textContent = st.sysMuted ? t("ВЫКЛ", "MUTE") : st.sysVolume + "%";
+        renderVolumeUI(st.sysVolume, !!st.sysMuted);
       }
       const muteBtn = $("btnMute");
       muteBtn.classList.toggle("muted", !!st.sysMuted);
@@ -3196,7 +3345,42 @@ body.standby-active.standby-portrait .retro-clock-time {
   $("btnStandbyTop").onclick = () => {
     standbyManual = !standbyManual;
     localStorage.setItem(LS_STANDBY, standbyManual ? "1" : "0");
+    if (standbyManual) {
+      // If iPhone has Portrait Orientation Lock ON, automatically engage +90° Forced Landscape!
+      if (window.innerWidth < window.innerHeight && forcedRot === 0) {
+        forcedRot = 90;
+        standbyAutoRot = true;
+        localStorage.setItem(LS_ROT, "90");
+        showToast(t("StandBy · Ландшафт +90° (обход блокировки)", "StandBy · Landscape +90° (Lock bypass)"));
+      }
+    } else if (standbyAutoRot) {
+      forcedRot = 0;
+      standbyAutoRot = false;
+      localStorage.setItem(LS_ROT, "0");
+    }
+    applyRotationLayout();
     renderStaticLabels();
+  };
+
+  $("btnRotateTop").onclick = () => {
+    if (forcedRot === 0) {
+      forcedRot = 90;
+    } else if (forcedRot === 90) {
+      forcedRot = -90;
+    } else {
+      forcedRot = 0;
+      standbyAutoRot = false;
+    }
+    localStorage.setItem(LS_ROT, String(forcedRot));
+    applyRotationLayout();
+    renderStaticLabels();
+    if (forcedRot === 90) {
+      showToast(t("Поворот +90° (Ландшафт)", "Rotated +90° (Landscape)"));
+    } else if (forcedRot === -90) {
+      showToast(t("Поворот −90° (Перевёрнутый)", "Rotated −90° (Flipped)"));
+    } else {
+      showToast(t("Автоориентация (0°)", "Auto Orientation (0°)"));
+    }
   };
 
   $("btnUnpair").onclick = () => {
@@ -3244,20 +3428,49 @@ body.standby-active.standby-portrait .retro-clock-time {
   $("btnMediaNext").onclick = () => wsSend({ type: "media", cmd: "next" });
 
   $("btnMute").onclick = () => wsSend({ type: "toggle_mute" });
-  const volSlider = $("volSlider");
-  volSlider.addEventListener("pointerdown", () => { volDragging = true; });
-  volSlider.addEventListener("pointerup", () => { volDragging = false; });
-  volSlider.addEventListener("change", () => {
-    volDragging = false;
-    const lvl = parseInt(volSlider.value, 10) || 0;
-    wsSend({ type: "set_volume", level: lvl });
-  });
-  volSlider.addEventListener("input", () => {
-    const lvl = parseInt(volSlider.value, 10) || 0;
-    $("volPct").textContent = lvl + "%";
+  const volTrack = $("volTrack");
+  function volFromPointerEvent(e) {
+    const rect = volTrack.getBoundingClientRect();
+    let frac;
+    if (effectiveRot === 90) {
+      frac = rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0.5;
+    } else if (effectiveRot === -90) {
+      frac = rect.height > 0 ? (rect.bottom - e.clientY) / rect.height : 0.5;
+    } else if (effectiveRot === 180) {
+      frac = rect.width > 0 ? (rect.right - e.clientX) / rect.width : 0.5;
+    } else {
+      frac = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0.5;
+    }
+    return Math.max(0, Math.min(100, Math.round(frac * 100)));
+  }
+  function pushVolLevel(lvl, immediate) {
+    renderVolumeUI(lvl, false);
     clearTimeout(volSendTimer);
-    volSendTimer = setTimeout(() => wsSend({ type: "set_volume", level: lvl }), 55);
+    if (immediate) {
+      wsSend({ type: "set_volume", level: currentVol });
+    } else {
+      volSendTimer = setTimeout(() => wsSend({ type: "set_volume", level: currentVol }), 55);
+    }
+  }
+  volTrack.addEventListener("pointerdown", (e) => {
+    volDragging = true;
+    try { volTrack.setPointerCapture(e.pointerId); } catch (_) {}
+    pushVolLevel(volFromPointerEvent(e), false);
   });
+  volTrack.addEventListener("pointermove", (e) => {
+    if (!volDragging) return;
+    pushVolLevel(volFromPointerEvent(e), false);
+  });
+  function endVolDrag(e) {
+    if (!volDragging) return;
+    volDragging = false;
+    try { volTrack.releasePointerCapture(e.pointerId); } catch (_) {}
+    pushVolLevel(volFromPointerEvent(e), true);
+  }
+  volTrack.addEventListener("pointerup", endVolDrag);
+  volTrack.addEventListener("pointercancel", () => { volDragging = false; });
+  $("btnVolDown").onclick = () => pushVolLevel(currentVol - 5, true);
+  $("btnVolUp").onclick = () => pushVolLevel(currentVol + 5, true);
 
   // Keypad + hidden numeric input for paste/hardware keyboard
   $("pinSlots").onclick = () => $("pinInput").focus();
@@ -3297,8 +3510,11 @@ body.standby-active.standby-portrait .retro-clock-time {
     localStorage.setItem(LS_INSTALL_DISMISSED, "1");
   };
 
-  window.addEventListener("resize", updateStandbyClass);
-  window.addEventListener("orientationchange", updateStandbyClass);
+  window.addEventListener("resize", applyRotationLayout);
+  window.addEventListener("orientationchange", applyRotationLayout);
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener("resize", applyRotationLayout);
+  }
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       if (keepAwakeEnabled && !wakeLockSentinel && navigator.wakeLock && navigator.wakeLock.request) {
@@ -3378,5 +3594,13 @@ mod tests {
         assert!(INDEX_HTML.contains("pixelpal_pwa_token"));
         assert!(INDEX_HTML.contains("inflateZlibPure"));
         assert!(INDEX_HTML.contains("bubble_action"));
+        assert!(INDEX_HTML.contains("id=\"rotRoot\""));
+        assert!(INDEX_HTML.contains("applyRotationLayout"));
+        assert!(INDEX_HTML.contains("pixelpal_pwa_rot"));
+        assert!(INDEX_HTML.contains("btnRotateTop"));
+        assert!(INDEX_HTML.contains("forcedRot === 90"));
+        assert!(INDEX_HTML.contains("forcedRot === -90"));
+        assert!(INDEX_HTML.contains("standby-landscape"));
+        assert!(INDEX_HTML.contains("volFromPointerEvent"));
     }
 }

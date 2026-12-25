@@ -337,6 +337,7 @@ struct SettingsWindow {
     period: period::Filter,
     daily_stats: DailyStatsData,
     skins: Vec<SkinRecord>,
+    skins_loaded: bool,
     skin_thumbs: HashMap<String, TextureHandle>,
     acc_thumbs: HashMap<String, TextureHandle>,
     expanded_branch: Option<&'static str>,
@@ -527,7 +528,10 @@ pub fn set_active_skin(id: &str) {
             if let Ok(mut guard) = c.try_borrow_mut() {
                 if let Some(win) = guard.as_mut() {
                     win.settings.active_skin_id = id.to_string();
-                    win.studio_compiled = Some(CompiledSkin::compile(crate::skins::load_single_skin(id)));
+                    if win.skins_loaded || win.studio_compiled.is_some() {
+                        win.studio_compiled =
+                            Some(CompiledSkin::compile(crate::skins::load_single_skin(id)));
+                    }
                     win.wardrobe_compiled = None;
                     win.acc_thumbs.clear();
                 }
@@ -541,7 +545,9 @@ pub fn reload_skins() {
     SETTINGS_WIN.with(|c| {
         if let Ok(mut guard) = c.try_borrow_mut() {
             if let Some(win) = guard.as_mut() {
-                win.skins = load_all_skins();
+                if win.skins_loaded {
+                    win.skins = load_all_skins();
+                }
                 win.skin_thumbs.clear();
                 win.wardrobe_compiled = None;
                 win.dirty = true;
@@ -779,7 +785,17 @@ pub fn open_or_focus(
             .with_allow_raster_opt(true)
             .with_convert_tris_to_rects(true);
 
-        let skins = if quick { vec![] } else { load_all_skins() };
+        let load_skins_now = !quick
+            && !is_files
+            && matches!(
+                start_tab,
+                SettingsTab::Skins | SettingsTab::Studio | SettingsTab::Wardrobe
+            );
+        let skins = if load_skins_now {
+            load_all_skins()
+        } else {
+            Vec::new()
+        };
         let active_skin = skins
             .iter()
             .find(|s| s.id == settings.active_skin_id)
@@ -831,6 +847,7 @@ pub fn open_or_focus(
                 DailyStatsStore::load().data
             },
             skins,
+            skins_loaded: load_skins_now,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
             expanded_branch: None,
@@ -2061,6 +2078,22 @@ impl SettingsWindow {
         tex
     }
 
+    fn ensure_skins_loaded(&mut self) {
+        if self.skins_loaded {
+            return;
+        }
+        self.skins = load_all_skins();
+        self.skins_loaded = true;
+        if self.studio_compiled.is_none() {
+            self.studio_compiled = self
+                .skins
+                .iter()
+                .find(|s| s.id == self.settings.active_skin_id)
+                .or_else(|| self.skins.first())
+                .map(|r| CompiledSkin::compile(r.skin.clone()));
+        }
+    }
+
     fn ensure_wardrobe_compiled(&mut self) {
         let active_id = self.settings.active_skin_id.clone();
         let needs_recompile = self
@@ -2075,7 +2108,7 @@ impl SettingsWindow {
                 .find(|s| s.id == active_id)
                 .or_else(|| self.skins.first())
                 .map(|r| r.skin.clone())
-                .unwrap_or_else(|| crate::skins::load_single_skin("clawd"));
+                .unwrap_or_else(|| crate::skins::load_single_skin(&active_id));
             self.wardrobe_compiled = Some((active_id, CompiledSkin::compile(skin)));
         }
     }
@@ -2275,6 +2308,12 @@ impl SettingsWindow {
     fn render_frame(&mut self) {
         if self.width == 0 || self.height == 0 {
             return;
+        }
+        if matches!(
+            self.tab,
+            SettingsTab::Skins | SettingsTab::Studio | SettingsTab::Wardrobe
+        ) {
+            self.ensure_skins_loaded();
         }
         if self.tab == SettingsTab::Studio {
             self.update_studio_preview();
@@ -2614,9 +2653,17 @@ impl SettingsWindow {
         ui.add_space(14.);
         match self.tab {
             SettingsTab::Achievements => return self.ui_achievements_tab(ui, pal, lang),
-            SettingsTab::Wardrobe => return self.ui_wardrobe_tab(ui, pal, lang),
-            SettingsTab::Studio => return self.ui_studio_tab(ui, pal, lang),
-            _ => {}
+            SettingsTab::Wardrobe => {
+                self.ensure_skins_loaded();
+                return self.ui_wardrobe_tab(ui, pal, lang);
+            }
+            SettingsTab::Studio => {
+                self.ensure_skins_loaded();
+                return self.ui_studio_tab(ui, pal, lang);
+            }
+            _ => {
+                self.ensure_skins_loaded();
+            }
         }
 
         // Delete confirmation card if open
@@ -2654,6 +2701,7 @@ impl SettingsWindow {
                                     self.commit_settings();
                                 }
                                 self.skins = load_all_skins();
+                                self.skins_loaded = true;
                                 self.skin_thumbs.clear();
                                 self.bus.send(AppEvent::SkinsUpdated);
                                 self.set_toast(i18n::tr(lang, "Скин удалён", "Skin deleted"));
@@ -3227,6 +3275,7 @@ impl SettingsWindow {
                     if let Ok(saved_id) = storage::save_custom_skin(&skin.id, &res.cleaned_json) {
                         self.settings.active_skin_id = saved_id;
                         self.skins = load_all_skins();
+                        self.skins_loaded = true;
                         self.skin_thumbs.clear();
                         self.studio_json.clear();
                         self.commit_settings();
@@ -4027,17 +4076,37 @@ impl SettingsWindow {
                                 Ok(()) => {
                                     self.settings.screenshot_hotkey = "PrintScreen".to_string();
                                     self.settings.screenshot_full_hotkey = "Ctrl+PrintScreen".to_string();
+                                    // Commit settings FIRST so shared_settings has PrintScreen before any timer tick.
+                                    self.commit_settings();
+                                    let main_hwnd = self.bus.main_hwnd();
                                     let _ = crate::screenshot::bind_shortcut(
-                                        self.bus.main_hwnd(),
-                                        crate::screenshot::HOTKEY_ID_REGION,
-                                        "PrintScreen",
-                                    );
-                                    let _ = crate::screenshot::bind_shortcut(
-                                        self.bus.main_hwnd(),
+                                        main_hwnd,
                                         crate::screenshot::HOTKEY_ID_FULL,
                                         "Ctrl+PrintScreen",
                                     );
-                                    self.commit_settings();
+                                    // Windows 11 explorer.exe releases VK_SNAPSHOT asynchronously (~30-250ms)
+                                    // after WM_SETTINGCHANGE("Keyboard"); micro-retry up to 250ms to claim
+                                    // native kernel RegisterHotKey immediately instead of leaving WH_KEYBOARD_LL active.
+                                    for attempt in 0..10 {
+                                        let _ = crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_REGION,
+                                            "PrintScreen",
+                                        );
+                                        if crate::screenshot::is_prtsc_ll_active() {
+                                            let _ = crate::screenshot::bind_shortcut(
+                                                main_hwnd,
+                                                crate::screenshot::HOTKEY_ID_FULL,
+                                                "Ctrl+PrintScreen",
+                                            );
+                                        }
+                                        if !crate::screenshot::is_prtsc_ll_active() {
+                                            break;
+                                        }
+                                        if attempt < 9 {
+                                            std::thread::sleep(Duration::from_millis(25));
+                                        }
+                                    }
                                     self.set_toast(i18n::tr(
                                         lang,
                                         "Системный PrtSc отключён: назначены PrtSc и Ctrl + PrtSc",
@@ -7918,19 +7987,18 @@ unsafe fn panel_proc(
             slot.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
-                        // Windows delivers PrintScreen (0x2C) only on KEYUP, and Alt+key / F10 via WM_SYSKEYDOWN!
-                        let trigger_record = pressed || vk == 0x2C;
-                        if trigger_record && win.handle_hotkey_record(vk) {
-                            win.dirty = true;
-                            let _ = InvalidateRect(hwnd, None, false);
-                            handled = true;
-                            return;
-                        }
                         if win.recording_hotkey != RecordingHotkey::None {
+                            // Windows delivers PrintScreen (0x2C) only on KEYUP, and Alt+key / F10 via WM_SYSKEYDOWN!
+                            let trigger_record = pressed || vk == 0x2C;
+                            if trigger_record && win.handle_hotkey_record(vk) {
+                                win.dirty = true;
+                                let _ = InvalidateRect(hwnd, None, false);
+                            }
                             handled = true;
                             return;
                         }
-                        if is_sys {
+                        // Never interfere with VK_SNAPSHOT when not recording a hotkey
+                        if is_sys || vk == 0x2C {
                             return;
                         }
                         let mods = current_modifiers();
@@ -7958,7 +8026,7 @@ unsafe fn panel_proc(
                     }
                 }
             });
-            if handled || !is_sys {
+            if handled || (!is_sys && vk != 0x2C) {
                 return LRESULT(0);
             }
         }
@@ -8352,6 +8420,7 @@ mod tests {
             period: Default::default(),
             daily_stats: DailyStatsData::default(),
             skins,
+            skins_loaded: true,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
             expanded_branch: None,
@@ -8717,6 +8786,7 @@ mod tests {
             period: Default::default(),
             daily_stats: DailyStatsData::default(),
             skins,
+            skins_loaded: true,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
             expanded_branch: None,
@@ -8860,6 +8930,7 @@ mod tests {
             period: Default::default(),
             daily_stats: DailyStatsData::default(),
             skins,
+            skins_loaded: true,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
             expanded_branch: None,
@@ -9014,6 +9085,7 @@ mod tests {
             period: Default::default(),
             daily_stats: DailyStatsData::default(),
             skins: Vec::new(),
+            skins_loaded: false,
             skin_thumbs: HashMap::new(),
             acc_thumbs: HashMap::new(),
             expanded_branch: None,
@@ -9063,6 +9135,19 @@ mod tests {
                 "K::Screenshots search terms missing '{kw}': {terms}"
             );
         }
+
+        // Verify lazy skin loading: rendering Screenshots/Remote keeps skins unloaded,
+        // switching to Skins/Studio/Wardrobe loads them automatically on demand.
+        assert!(!win.skins_loaded, "Screenshots tab must not eagerly load all skins");
+        assert!(win.skins.is_empty());
+        win.tab = SettingsTab::Remote;
+        win.render_frame();
+        assert!(!win.skins_loaded, "Remote tab must not eagerly load all skins");
+        assert!(win.skins.is_empty());
+        win.tab = SettingsTab::Skins;
+        win.render_frame();
+        assert!(win.skins_loaded, "Entering Skins tab must lazily load skins");
+        assert!(!win.skins.is_empty());
     }
 }
 

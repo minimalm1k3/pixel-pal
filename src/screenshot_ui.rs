@@ -16,7 +16,7 @@ use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, REC
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateSolidBrush,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, InvalidateRect, SelectObject,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GdiFlush, InvalidateRect, SelectObject,
     SetBkMode, SetTextColor, UpdateWindow, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DEFAULT_QUALITY, DIB_RGB_COLORS, DT_CENTER, DT_NOCLIP,
     DT_SINGLELINE, DT_VCENTER, FW_BOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
@@ -233,20 +233,6 @@ impl GdiBuffer {
         }
     }
 
-    /// Pre-darkens the screenshot once (`rgba(0,0,0,0.45)` => multiply RGB by 141/256).
-    fn copy_dimmed_from_bgra(&mut self, bgra: &[u8]) {
-        let pixels = ((self.width as usize) * (self.height as usize)).min(bgra.len() / 4);
-        unsafe {
-            let dst = std::slice::from_raw_parts_mut(self.bits, pixels * 4);
-            for (d, s) in dst.chunks_exact_mut(4).zip(bgra.chunks_exact(4)) {
-                d[0] = ((s[0] as u32 * 141) >> 8) as u8;
-                d[1] = ((s[1] as u32 * 141) >> 8) as u8;
-                d[2] = ((s[2] as u32 * 141) >> 8) as u8;
-                d[3] = 255;
-            }
-        }
-    }
-
     fn copy_bytes(&self) -> Vec<u8> {
         self.as_slice().to_vec()
     }
@@ -254,6 +240,78 @@ impl GdiBuffer {
     fn as_slice(&self) -> &[u8] {
         let len = (self.width as usize) * (self.height as usize) * 4;
         unsafe { std::slice::from_raw_parts(self.bits, len) }
+    }
+
+    fn as_slice_mut(&mut self) -> &mut [u8] {
+        let len = (self.width as usize) * (self.height as usize) * 4;
+        unsafe { std::slice::from_raw_parts_mut(self.bits, len) }
+    }
+}
+
+#[allow(dead_code)]
+#[inline(always)]
+fn darken_bgra_span(span: &mut [u8]) {
+    for px in span.chunks_exact_mut(4) {
+        px[0] = ((px[0] as u32 * 141) >> 8) as u8;
+        px[1] = ((px[1] as u32 * 141) >> 8) as u8;
+        px[2] = ((px[2] as u32 * 141) >> 8) as u8;
+        px[3] = 255;
+    }
+}
+
+/// Darkens BGRA pixels in-place (`141/256`, matching `rgba(0,0,0,0.45)`) over `dirty`
+/// while leaving `undimmed_sel` (if any) untouched so no third full-screen `dim_buf` is needed.
+#[allow(dead_code)]
+fn darken_bgra_rect_outside_sel(
+    buf: &mut [u8],
+    stride_w: i32,
+    height: i32,
+    dirty: [i32; 4],
+    undimmed_sel: Option<[i32; 4]>,
+) {
+    if stride_w <= 0 || height <= 0 {
+        return;
+    }
+    let dx0 = dirty[0].clamp(0, stride_w);
+    let dy0 = dirty[1].clamp(0, height);
+    let dx1 = dirty[2].clamp(dx0, stride_w);
+    let dy1 = dirty[3].clamp(dy0, height);
+    if dx1 <= dx0 || dy1 <= dy0 {
+        return;
+    }
+    let row_bytes = (stride_w as usize) * 4;
+    let sel_clamped = undimmed_sel.and_then(|[sx0, sy0, sx1, sy1]| {
+        let ix0 = sx0.min(sx1).clamp(dx0, dx1);
+        let iy0 = sy0.min(sy1).clamp(dy0, dy1);
+        let ix1 = sx0.max(sx1).clamp(ix0, dx1);
+        let iy1 = sy0.max(sy1).clamp(iy0, dy1);
+        if ix1 > ix0 && iy1 > iy0 {
+            Some([ix0, iy0, ix1, iy1])
+        } else {
+            None
+        }
+    });
+
+    for y in dy0..dy1 {
+        let row_off = (y as usize) * row_bytes;
+        if let Some([ix0, iy0, ix1, iy1]) = sel_clamped {
+            if y >= iy0 && y < iy1 {
+                if ix0 > dx0 {
+                    let s0 = row_off + (dx0 as usize) * 4;
+                    let s1 = row_off + (ix0 as usize) * 4;
+                    darken_bgra_span(&mut buf[s0..s1]);
+                }
+                if dx1 > ix1 {
+                    let s0 = row_off + (ix1 as usize) * 4;
+                    let s1 = row_off + (dx1 as usize) * 4;
+                    darken_bgra_span(&mut buf[s0..s1]);
+                }
+                continue;
+            }
+        }
+        let s0 = row_off + (dx0 as usize) * 4;
+        let s1 = row_off + (dx1 as usize) * 4;
+        darken_bgra_span(&mut buf[s0..s1]);
     }
 }
 
@@ -344,11 +402,9 @@ struct ShotState {
     dpi_scale: f32,
     d2d: D2dContext,
 
-    // Fast GDI backbuffer + pre-dimmed background (0% CPU alpha blending on 4K/5K desktop!)
+    // Fast GDI orig + backbuffer (no separate dim_buf: saves 16.6–33+ MB RAM on dual-1080p/4K!)
     #[cfg(windows)]
     orig_buf: GdiBuffer,
-    #[cfg(windows)]
-    dim_buf: GdiBuffer,
     #[cfg(windows)]
     back_buf: GdiBuffer,
     #[cfg(windows)]
@@ -1256,21 +1312,27 @@ impl ShotState {
     ) -> Result<Self, String> {
         let d2d = D2dContext::new()?;
         #[cfg(windows)]
-        let (orig_buf, dim_buf, back_buf, gdi_style) = {
+        let (orig_buf, back_buf, gdi_style) = {
             let mut orig_buf = GdiBuffer::new(capture.width, capture.height)?;
             orig_buf.copy_from_bgra(&capture.bgra);
-            let mut dim_buf = GdiBuffer::new(capture.width, capture.height)?;
-            dim_buf.copy_dimmed_from_bgra(&capture.bgra);
-            // Free the raw 4K/5K Vec<u8> immediately (-32 MB+ while editor is open);
+            // Free the raw multi-monitor Vec<u8> BEFORE allocating back_buf (-16.6 to 33+ MB peak!);
             // pixelate and export paths read directly from `orig_buf` instead.
             capture.bgra = Vec::new();
             capture.bgra.shrink_to_fit();
-            let back_buf = GdiBuffer::new(capture.width, capture.height)?;
+            let mut back_buf = GdiBuffer::new(capture.width, capture.height)?;
             unsafe {
-                let _ = BitBlt(back_buf.dc, 0, 0, capture.width, capture.height, dim_buf.dc, 0, 0, SRCCOPY);
+                let _ = BitBlt(back_buf.dc, 0, 0, capture.width, capture.height, orig_buf.dc, 0, 0, SRCCOPY);
+                let _ = GdiFlush();
             }
+            darken_bgra_rect_outside_sel(
+                back_buf.as_slice_mut(),
+                capture.width,
+                capture.height,
+                [0, 0, capture.width, capture.height],
+                None,
+            );
             let gdi_style = GdiStyleCache::new(dpi_scale);
-            (orig_buf, dim_buf, back_buf, gdi_style)
+            (orig_buf, back_buf, gdi_style)
         };
 
         let rgb = LAST_COLOR_RGB.load(Ordering::Relaxed);
@@ -1305,8 +1367,6 @@ impl ShotState {
             d2d,
             #[cfg(windows)]
             orig_buf,
-            #[cfg(windows)]
-            dim_buf,
             #[cfg(windows)]
             back_buf,
             #[cfg(windows)]
@@ -1760,12 +1820,23 @@ impl ShotState {
         #[cfg(windows)]
         let dc = self.back_buf.dc;
 
-        // 1. Restore pre-dimmed desktop over dirty rect in a single hardware BitBlt (~0.08 ms!)
+        // 1. Restore desktop over dirty rect from orig_buf and darken outside selection in-place
+        // (eliminates third full-screen dim_buf while skipping inside-selection pixels completely!).
         #[cfg(target_os = "macos")]
         self.canvas.restore(&self.capture.bgra, [dx0,dy0,dx1,dy1], true);
         #[cfg(windows)]
-        unsafe {
-            let _ = BitBlt(dc, dx0, dy0, dw, dh, self.dim_buf.dc, dx0, dy0, SRCCOPY);
+        {
+            unsafe {
+                let _ = BitBlt(dc, dx0, dy0, dw, dh, self.orig_buf.dc, dx0, dy0, SRCCOPY);
+                let _ = GdiFlush();
+            }
+            darken_bgra_rect_outside_sel(
+                self.back_buf.as_slice_mut(),
+                self.capture.width,
+                self.capture.height,
+                [dx0, dy0, dx1, dy1],
+                self.sel,
+            );
         }
 
         let mut cur_bounds: Option<[i32; 4]>;
@@ -1780,17 +1851,15 @@ impl ShotState {
             let hpad = (8.0 * d).ceil() as i32;
             cur_bounds = Some([sx0 - hpad, sy0 - hpad, sx1 + hpad, sy1 + hpad]);
 
-            // 2. Blit crisp undimmed original pixels inside selection (~0.05 ms!)
-            let ix0 = sx0.max(dx0);
-            let iy0 = sy0.max(dy0);
-            let ix1 = sx1.min(dx1);
-            let iy1 = sy1.min(dy1);
-            if ix1 > ix0 && iy1 > iy0 {
-                #[cfg(target_os = "macos")]
-                self.canvas.restore(&self.capture.bgra, [ix0,iy0,ix1,iy1], false);
-                #[cfg(windows)]
-                unsafe {
-                    let _ = BitBlt(dc, ix0, iy0, ix1 - ix0, iy1 - iy0, self.orig_buf.dc, ix0, iy0, SRCCOPY);
+            // 2. On macOS restore crisp undimmed pixels inside selection (on Windows already crisp!).
+            #[cfg(target_os = "macos")]
+            {
+                let ix0 = sx0.max(dx0);
+                let iy0 = sy0.max(dy0);
+                let ix1 = sx1.min(dx1);
+                let iy1 = sy1.min(dy1);
+                if ix1 > ix0 && iy1 > iy0 {
+                    self.canvas.restore(&self.capture.bgra, [ix0,iy0,ix1,iy1], false);
                 }
             }
 
@@ -2253,10 +2322,39 @@ mod tests {
         .expect("ShotState::new");
         assert!(
             st.capture.bgra.is_empty(),
-            "capture.bgra must be freed immediately after copying into orig_buf/dim_buf"
+            "capture.bgra must be freed immediately after copying into orig_buf"
         );
         st.composite_pending();
         assert!(!st.ui_hits.is_empty(), "toolbar hits must be populated");
+
+        // Verify dim_buf-free compositing: exact 141/256 dimmed outside sel, crisp orig inside sel!
+        {
+            let check_px = |x: i32, y: i32| -> ([u8; 4], [u8; 4]) {
+                let off = ((y * w + x) * 4) as usize;
+                let orig = &st.orig_buf.as_slice()[off..off + 4];
+                let back = &st.back_buf.as_slice()[off..off + 4];
+                (
+                    [orig[0], orig[1], orig[2], orig[3]],
+                    [back[0], back[1], back[2], back[3]],
+                )
+            };
+            // Inside selection [200, 140, 900, 620] away from border/handles: exact original pixels
+            let (orig_in, back_in) = check_px(550, 380);
+            assert_eq!(back_in, orig_in, "inside selection must stay crisp undimmed orig_buf");
+
+            // Outside selection & away from toolbars/badges: exact 141/256 darkened pixels
+            let (orig_out, back_out) = check_px(20, 20);
+            let expected_dim = [
+                ((orig_out[0] as u32 * 141) >> 8) as u8,
+                ((orig_out[1] as u32 * 141) >> 8) as u8,
+                ((orig_out[2] as u32 * 141) >> 8) as u8,
+                255,
+            ];
+            assert_eq!(
+                back_out, expected_dim,
+                "outside selection must be darkened by exact 141/256 factor"
+            );
+        }
 
         // Stress test: 60 huge rapid jumps across a 3840x1440 screen WITH MovingSel + chrome visible!
         st.drag_mode = DragMode::MovingSel;

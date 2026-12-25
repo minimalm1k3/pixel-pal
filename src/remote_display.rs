@@ -17,8 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use flate2::write::ZlibEncoder;
-use flate2::Compression;
+use flate2::{Compress, Compression, FlushCompress, Status};
 use serde::{Deserialize, Serialize};
 use tungstenite::protocol::frame::coding::CloseCode;
 use tungstenite::protocol::CloseFrame;
@@ -138,10 +137,102 @@ impl SharedState {
     }
 }
 
+struct FrameCompressor {
+    zlib: Compress,
+    raw_buf: Vec<u8>,
+    z_buf: Vec<u8>,
+}
+
+impl FrameCompressor {
+    fn new() -> Self {
+        Self {
+            zlib: Compress::new(Compression::fast(), true),
+            raw_buf: Vec::new(),
+            z_buf: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    fn compress_frame(&mut self, pixels: &[Rgba], width: u16, height: u16, is_sleep: bool) -> Option<(u64, Vec<u8>)> {
+        let raw_len = pixels.len() * 4;
+        self.raw_buf.clear();
+        if self.raw_buf.capacity() < raw_len {
+            self.raw_buf.reserve(raw_len - self.raw_buf.capacity());
+        }
+        for p in pixels {
+            self.raw_buf.push(p.0);
+            self.raw_buf.push(p.1);
+            self.raw_buf.push(p.2);
+            self.raw_buf.push(p.3);
+        }
+        let hash = fnv1a_bytes(&self.raw_buf) ^ if is_sleep { 1 } else { 0 };
+        let packet = self.compress_prepared_raw(width, height, is_sleep)?;
+        Some((hash, packet))
+    }
+
+    fn prepare_raw(&mut self, pixels: &[Rgba], is_sleep: bool) -> u64 {
+        let raw_len = pixels.len() * 4;
+        self.raw_buf.clear();
+        if self.raw_buf.capacity() < raw_len {
+            self.raw_buf.reserve(raw_len - self.raw_buf.capacity());
+        }
+        for p in pixels {
+            self.raw_buf.push(p.0);
+            self.raw_buf.push(p.1);
+            self.raw_buf.push(p.2);
+            self.raw_buf.push(p.3);
+        }
+        fnv1a_bytes(&self.raw_buf) ^ if is_sleep { 1 } else { 0 }
+    }
+
+    fn compress_prepared_raw(&mut self, width: u16, height: u16, is_sleep: bool) -> Option<Vec<u8>> {
+        self.zlib.reset();
+        self.z_buf.clear();
+        if self.z_buf.capacity() < 8192 {
+            self.z_buf.reserve(8192 - self.z_buf.capacity());
+        }
+
+        let mut in_pos = 0usize;
+        loop {
+            if self.z_buf.len() == self.z_buf.capacity() {
+                let grow = self.z_buf.capacity().max(4096);
+                self.z_buf.reserve(grow);
+            }
+            let before_in = self.zlib.total_in() as usize;
+            match self.zlib.compress_vec(
+                &self.raw_buf[in_pos..],
+                &mut self.z_buf,
+                FlushCompress::Finish,
+            ) {
+                Ok(Status::StreamEnd) => break,
+                Ok(Status::Ok) | Ok(Status::BufError) => {
+                    let consumed = (self.zlib.total_in() as usize).saturating_sub(before_in);
+                    in_pos = (in_pos + consumed).min(self.raw_buf.len());
+                    if self.z_buf.len() == self.z_buf.capacity() || consumed == 0 {
+                        let grow = self.z_buf.capacity().max(4096);
+                        self.z_buf.reserve(grow);
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+
+        let mut packet = Vec::with_capacity(8 + self.z_buf.len());
+        packet.push(FRAME_MAGIC);
+        packet.push(if is_sleep { FRAME_FLAG_SLEEP } else { 0 });
+        packet.extend_from_slice(&width.to_le_bytes());
+        packet.extend_from_slice(&height.to_le_bytes());
+        packet.extend_from_slice(&0u16.to_le_bytes());
+        packet.extend_from_slice(&self.z_buf);
+        Some(packet)
+    }
+}
+
 #[derive(Clone)]
 pub struct RemoteServerHandle {
     shared: Arc<Mutex<SharedState>>,
     outbox: Arc<Mutex<Outbox>>,
+    compressor: Arc<Mutex<Option<FrameCompressor>>>,
     connected: Arc<AtomicBool>,
     active_session_id: Arc<AtomicU64>,
     next_session_id: Arc<AtomicU64>,
@@ -541,6 +632,7 @@ impl RemoteServerHandle {
             last_error: None,
         }));
         let outbox = Arc::new(Mutex::new(Outbox::new()));
+        let compressor = Arc::new(Mutex::new(None));
         let connected = Arc::new(AtomicBool::new(false));
         let active_session_id = Arc::new(AtomicU64::new(0));
         let next_session_id = Arc::new(AtomicU64::new(1));
@@ -549,6 +641,7 @@ impl RemoteServerHandle {
         Self {
             shared,
             outbox,
+            compressor,
             connected,
             active_session_id,
             next_session_id,
@@ -626,28 +719,38 @@ impl RemoteServerHandle {
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        let both_disabled = {
+        let (changed, both_disabled) = {
             let mut st = lock_unpoison(&self.shared);
+            let changed = st.enabled != enabled;
             st.enabled = enabled;
-            !st.any_enabled()
+            (changed, !st.any_enabled())
         };
         if both_disabled {
             lock_unpoison(&self.outbox).kick_active = true;
+            *lock_unpoison(&self.compressor) = None;
         }
         self.ensure_workers();
+        if changed {
+            crate::win_monitor::trim_process_memory();
+        }
     }
 
     #[allow(dead_code)]
     pub fn set_ios_pwa_enabled(&self, enabled: bool) {
-        let both_disabled = {
+        let (changed, both_disabled) = {
             let mut st = lock_unpoison(&self.shared);
+            let changed = st.ios_pwa_enabled != enabled;
             st.ios_pwa_enabled = enabled;
-            !st.any_enabled()
+            (changed, !st.any_enabled())
         };
         if both_disabled {
             lock_unpoison(&self.outbox).kick_active = true;
+            *lock_unpoison(&self.compressor) = None;
         }
         self.ensure_workers();
+        if changed {
+            crate::win_monitor::trim_process_memory();
+        }
     }
 
     #[allow(dead_code)]
@@ -711,22 +814,9 @@ impl RemoteServerHandle {
         }
         let now = Instant::now();
 
-        // Fast check under lock for rate limit and hash
-        let raw_len = pixels.len() * 4;
-        let mut raw = Vec::with_capacity(raw_len);
-        for p in pixels {
-            raw.push(p.0);
-            raw.push(p.1);
-            raw.push(p.2);
-            raw.push(p.3);
-        }
-        let hash = fnv1a_bytes(&raw) ^ if is_sleep { 1 } else { 0 };
-
+        // Rate-limit check before touching pixel buffer
         {
             let ob = lock_unpoison(&self.outbox);
-            if ob.last_frame_hash == hash {
-                return;
-            }
             if ob
                 .last_frame_at
                 .is_some_and(|t| now.duration_since(t) < Duration::from_millis(36))
@@ -735,20 +825,22 @@ impl RemoteServerHandle {
             }
         }
 
-        // Compress outside lock
-        let mut enc = ZlibEncoder::new(Vec::with_capacity(4096), Compression::fast());
-        if enc.write_all(&raw).is_err() {
-            return;
-        }
-        let Ok(compressed) = enc.finish() else { return };
+        // Reuse persistent raw_buf + Compress state (zero ~494KB/frame heap churn at 27 FPS)
+        let mut comp_guard = lock_unpoison(&self.compressor);
+        let comp = comp_guard.get_or_insert_with(FrameCompressor::new);
+        let hash = comp.prepare_raw(pixels, is_sleep);
 
-        let mut packet = Vec::with_capacity(8 + compressed.len());
-        packet.push(FRAME_MAGIC);
-        packet.push(if is_sleep { FRAME_FLAG_SLEEP } else { 0 });
-        packet.extend_from_slice(&width.to_le_bytes());
-        packet.extend_from_slice(&height.to_le_bytes());
-        packet.extend_from_slice(&0u16.to_le_bytes());
-        packet.extend_from_slice(&compressed);
+        {
+            let ob = lock_unpoison(&self.outbox);
+            if ob.last_frame_hash == hash {
+                return;
+            }
+        }
+
+        let Some(packet) = comp.compress_prepared_raw(width, height, is_sleep) else {
+            return;
+        };
+        drop(comp_guard);
 
         let mut ob = lock_unpoison(&self.outbox);
         ob.last_frame_hash = hash;
@@ -815,9 +907,12 @@ fn run_ws_listener(handle: RemoteServerHandle) {
         let listener = match TcpListener::bind(&bind_addr) {
             Ok(l) => {
                 let _ = l.set_nonblocking(true);
-                let mut st = lock_unpoison(&handle.shared);
-                st.running = true;
-                st.last_error = None;
+                {
+                    let mut st = lock_unpoison(&handle.shared);
+                    st.running = true;
+                    st.last_error = None;
+                }
+                crate::win_monitor::trim_process_memory();
                 l
             }
             Err(err) => {
@@ -1671,6 +1766,49 @@ mod tests {
         assert!(hdr.starts_with("HTTP/1.1 403 Forbidden"), "hdr={hdr}");
         assert!(body.is_empty());
         th.join().unwrap();
+    }
+
+    #[test]
+    fn reusable_frame_compressor_produces_valid_zlib_frames_across_pushes() {
+        let mut comp = FrameCompressor::new();
+        let w = 180u16;
+        let h = 158u16;
+        let count = (w as usize) * (h as usize);
+
+        // Push 1: solid fill, sleep = true
+        let f1 = vec![Rgba(10, 20, 30, 255); count];
+        let (h1, p1) = comp.compress_frame(&f1, w, h, true).expect("frame 1");
+        assert_eq!(&p1[..8], &[FRAME_MAGIC, FRAME_FLAG_SLEEP, 180, 0, 158, 0, 0, 0]);
+        let mut dec1 = Vec::new();
+        flate2::read::ZlibDecoder::new(&p1[8..])
+            .read_to_end(&mut dec1)
+            .unwrap();
+        assert_eq!(dec1.len(), count * 4);
+        assert_eq!(&dec1[..4], &[10, 20, 30, 255]);
+
+        // Push 2: high-entropy gradient pattern, sleep = false (tests buffer growth & reset)
+        let f2: Vec<Rgba> = (0..count)
+            .map(|i| {
+                let v = (i.wrapping_mul(2654435761) >> 24) as u8;
+                Rgba(v, v.wrapping_add(53), v.wrapping_mul(3), 255)
+            })
+            .collect();
+        let (h2, p2) = comp.compress_frame(&f2, w, h, false).expect("frame 2");
+        assert_ne!(h1, h2);
+        assert_eq!(&p2[..8], &[FRAME_MAGIC, 0, 180, 0, 158, 0, 0, 0]);
+        let mut dec2 = Vec::new();
+        flate2::read::ZlibDecoder::new(&p2[8..])
+            .read_to_end(&mut dec2)
+            .unwrap();
+        assert_eq!(dec2.len(), count * 4);
+        for (i, px) in f2.iter().enumerate() {
+            assert_eq!(&dec2[i * 4..i * 4 + 4], &[px.0, px.1, px.2, px.3]);
+        }
+
+        // Push 3: identical to Push 1 -> identical packet bytes & hash
+        let (h3, p3) = comp.compress_frame(&f1, w, h, true).expect("frame 3");
+        assert_eq!(h3, h1);
+        assert_eq!(p3, p1);
     }
 
     #[test]

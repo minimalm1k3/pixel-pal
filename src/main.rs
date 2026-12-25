@@ -352,6 +352,7 @@ struct AppRuntime {
     remote: RemoteServerHandle,
     last_remote_hub_push: Instant,
     last_fs_check: Instant,
+    last_prtsc_retry: Instant,
     started_at: Instant,
     startup_trimmed: bool,
     mouse_tracked: bool,
@@ -750,6 +751,7 @@ pub(super) fn run() {
             remote: remote.clone(),
             last_remote_hub_push: now_init - Duration::from_secs(10),
             last_fs_check: now_init - Duration::from_secs(2),
+            last_prtsc_retry: now_init - Duration::from_secs(1),
             started_at: now_init,
             startup_trimmed: false,
             mouse_tracked: false,
@@ -1976,6 +1978,16 @@ unsafe extern "system" fn main_wnd_proc(
                         if !app.startup_trimmed && app.started_at.elapsed() >= Duration::from_secs(8) {
                             app.startup_trimmed = true;
                             win_monitor::trim_process_memory();
+                        }
+                        // Fast 150ms native RegisterHotKey upgrade while VK_SNAPSHOT is on LL fallback
+                        if screenshot::is_prtsc_ll_active()
+                            && app.last_prtsc_retry.elapsed() >= Duration::from_millis(150)
+                        {
+                            app.last_prtsc_retry = Instant::now();
+                            screenshot::retry_missing(
+                                app.main_hwnd,
+                                &app.shared_settings.lock().unwrap(),
+                            );
                         }
                         // Fullscreen & remote system volume check every 1.2s
                         if app.last_fs_check.elapsed() >= Duration::from_millis(1200) {
