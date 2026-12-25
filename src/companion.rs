@@ -532,6 +532,9 @@ pub struct CompanionState {
     pub last_bounce_sfx_at: Option<Instant>,
     pub flying: bool,
     pub punishment_flight: bool,
+    pub swipe_in_floor_y: Option<f32>,
+    pub swipe_in_rising: bool,
+    pub last_swipe_in_at: Option<Instant>,
     pub(crate) parachute: Parachute,
     pub(crate) chute_layer: Option<PixelStage>,
     pub gravity_dropping: bool,
@@ -737,6 +740,9 @@ impl CompanionState {
             last_bounce_sfx_at: None,
             flying: false,
             punishment_flight: false,
+            swipe_in_floor_y: None,
+            swipe_in_rising: false,
+            last_swipe_in_at: None,
             parachute: Parachute::Off,
             chute_layer: None,
             gravity_dropping: false,
@@ -1508,11 +1514,85 @@ impl CompanionState {
     pub(crate) fn cancel_flight(&mut self) {
         self.flying = false;
         self.punishment_flight = false;
+        self.swipe_in_floor_y = None;
+        self.swipe_in_rising = false;
         self.parachute = Parachute::Off;
         self.fly_vx = 0.;
         self.fly_vy = 0.;
         self.fly_impact_until = None;
         self.free_parachute_buffers_if_inactive();
+    }
+
+    /// Launches the companion upward from below the bottom monitor edge with bounce physics
+    /// so disconnecting the iOS PWA / External Display feels like swiping the pet back onto the PC screen.
+    pub fn launch_swipe_in_from_bottom(&mut self, wa: MonitorWorkArea) {
+        let now = Instant::now();
+        if self.dragging
+            || self
+                .last_swipe_in_at
+                .is_some_and(|t| now.duration_since(t) < Duration::from_millis(1500))
+        {
+            return;
+        }
+        self.last_swipe_in_at = Some(now);
+        self.last_tick_at = now;
+
+        let d = self.dpi_scale.max(1.0);
+        let (b_min_x, b_max_x, b_min_y, _) = self.drag_bounds(wa);
+        let taskbar_y = self.taskbar_dock_y(wa);
+        let target_floor_y = if self.settings.dock_to_taskbar {
+            taskbar_y
+        } else {
+            self.win_y.clamp(b_min_y, taskbar_y)
+        } as f32;
+
+        let target_x = self.win_x.clamp(b_min_x, b_max_x) as f32;
+        let side: f32 = if (i18n::rand_u64() & 1) == 0 { 1.0 } else { -1.0 };
+        let start_x = (target_x - side * 85.0 * d).clamp(b_min_x as f32, b_max_x as f32);
+        let vx = ((target_x - start_x) * 1.45).clamp(-340.0 * d, 340.0 * d);
+
+        let start_y = ((wa.monitor.y + wa.monitor.h + 12) as f32)
+            .max(target_floor_y + self.win_h as f32 * 0.75);
+        let desired_rise_above_floor =
+            (330.0 * d).min((target_floor_y - b_min_y as f32 - 36.0 * d).max(110.0 * d));
+        let apex_y = (target_floor_y - desired_rise_above_floor).max(b_min_y as f32 + 24.0 * d);
+        let climb_px = (start_y - apex_y).max(160.0 * d);
+        let gravity = 3800.0 * d;
+        let vy = -(2.0 * gravity * climb_px).sqrt();
+
+        self.cancel_flight();
+        self.sleeping = false;
+        self.stuck_wall = None;
+        self.stuck_pull = 0.0;
+        self.gravity_dropping = false;
+        self.parachute = Parachute::Off;
+        self.throw_can_stick = false;
+        self.swipe_in_floor_y = Some(target_floor_y);
+        self.swipe_in_rising = start_y > target_floor_y;
+        self.fly_x = start_x;
+        self.fly_y = start_y;
+        self.win_x = start_x.round() as i32;
+        self.win_y = start_y.round() as i32;
+        self.fly_vx = vx;
+        self.fly_vy = vy;
+        self.fly_init_speed = vx.hypot(vy);
+        self.fly_bounces = 0;
+        self.fly_impact_until = None;
+        self.flying = true;
+
+        self.set_hovered_pet(false);
+        self.hovered_ui = false;
+        self.hovered_radial = false;
+        self.radial_bridge = false;
+        self.hover_leave_at = None;
+
+        if !self.settings.dnd {
+            self.set_mood(CompanionMood::Excited, 2600);
+            self.spawn_particle("✦", ColorF::rgb(56, 189, 248));
+            self.play_sfx(SoundKind::BounceSoft);
+        }
+        self.needs_redraw = true;
+        self.hud_needs_redraw = true;
     }
 
     /// Launch a throw or gravity drop when docked to the taskbar.
@@ -3409,7 +3489,10 @@ impl CompanionState {
         self.parachute.fold(dt);
         self.free_parachute_buffers_if_inactive();
         if self.flying {
-            if !self.settings.dock_to_taskbar && !self.punishment_flight {
+            if !self.settings.dock_to_taskbar
+                && !self.punishment_flight
+                && self.swipe_in_floor_y.is_none()
+            {
                 self.cancel_flight();
             } else {
                 let d = self.dpi_scale.max(1.0);
@@ -3418,7 +3501,9 @@ impl CompanionState {
                 let min_x = b_min_x as f32;
                 let max_x = b_max_x as f32;
                 let min_y = b_min_y as f32;
-                let floor_y = self.taskbar_dock_y(wa) as f32;
+                let floor_y = self
+                    .swipe_in_floor_y
+                    .unwrap_or_else(|| self.taskbar_dock_y(wa) as f32);
 
                 let px = self.pet_stage_layout(self.win_w as f32, self.win_h as f32).px_scale;
                 let glide = self.parachute.advance(
@@ -3434,6 +3519,9 @@ impl CompanionState {
                 }
                 self.fly_x += self.fly_vx * phys_dt;
                 self.fly_y += self.fly_vy * phys_dt;
+                if self.swipe_in_rising && (self.fly_y <= floor_y || self.fly_vy >= 0.0) {
+                    self.swipe_in_rising = false;
+                }
 
                 let prev_bounces = self.fly_bounces;
                 let mut stuck_side: Option<WallStickSide> = None;
@@ -3495,14 +3583,16 @@ impl CompanionState {
                 }
 
                 if let Some(side) = stuck_side {
+                    self.swipe_in_floor_y = None;
+                    self.swipe_in_rising = false;
                     self.win_x = self.fly_x.round() as i32;
                     self.win_y = self.fly_y.round() as i32;
                     self.stick_to_wall(wa, side, now);
                     pos_changed = true;
                 } else {
-                    // Taskbar floor bounce + slide friction
+                    // Taskbar / target floor bounce + slide friction
                     let mut on_floor = false;
-                    if self.fly_y >= floor_y {
+                    if !self.swipe_in_rising && self.fly_y >= floor_y {
                         self.fly_y = floor_y;
                         on_floor = true;
                         if glide {
@@ -3535,6 +3625,8 @@ impl CompanionState {
                     if on_floor && self.fly_vy.abs() < 1.0 && self.fly_vx.abs() < 18.0 * d {
                         self.flying = false;
                         self.punishment_flight = false;
+                        self.swipe_in_floor_y = None;
+                        self.swipe_in_rising = false;
                         self.fly_vx = 0.0;
                         self.fly_vy = 0.0;
                         self.fly_impact_until = None;
@@ -10105,4 +10197,94 @@ fn smoke_timer_flow_and_json_skin_drop_work_end_to_end() {
     assert_eq!(comp.compiled_skin.skin.name, "JSON Drop Pet");
     let _ = std::fs::remove_file(&json_path);
     let _ = storage::delete_custom_skin("json-drop-test");
+}
+
+#[test]
+fn swipe_in_from_bottom_flies_above_floor_bounces_and_settles_docked_and_undocked() {
+    let monitor = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 };
+    let work = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+    let wa = MonitorWorkArea { monitor, work };
+
+    for dock_to_taskbar in [true, false] {
+        let (bus, _rx) = EventBus::new();
+        let mut settings = AppSettings::default();
+        settings.sound_enabled = false;
+        settings.dock_to_taskbar = dock_to_taskbar;
+        let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+        comp.win_x = 1200;
+        comp.win_y = if dock_to_taskbar {
+            comp.taskbar_dock_y(wa)
+        } else {
+            420
+        };
+        let expected_floor = if dock_to_taskbar {
+            comp.taskbar_dock_y(wa) as f32
+        } else {
+            420.0
+        };
+
+        comp.launch_swipe_in_from_bottom(wa);
+        assert!(comp.flying, "dock={dock_to_taskbar}: must enter flying state");
+        assert!(comp.swipe_in_rising, "dock={dock_to_taskbar}: must start rising from below floor");
+        assert_eq!(comp.swipe_in_floor_y, Some(expected_floor));
+        assert!(comp.fly_y > expected_floor, "must start below floor_y");
+        assert!(comp.fly_vy < 0.0, "must launch upward with negative vy");
+
+        // Advance simulation in clean 16ms physics steps until settled
+        let mut min_seen_y = comp.fly_y;
+        let mut max_bounces = 0u32;
+        for _ in 0..300 {
+            comp.last_tick_at = Instant::now() - Duration::from_millis(16);
+            comp.tick(wa, (100, 100), 0);
+            if comp.fly_y < min_seen_y {
+                min_seen_y = comp.fly_y;
+            }
+            if comp.fly_bounces > max_bounces {
+                max_bounces = comp.fly_bounces;
+            }
+            if !comp.flying {
+                break;
+            }
+        }
+
+        assert!(
+            min_seen_y <= expected_floor - 100.0,
+            "dock={dock_to_taskbar}: pet must soar above floor_y without premature clamp (min_y={min_seen_y}, floor={expected_floor})"
+        );
+        assert!(
+            max_bounces >= 1,
+            "dock={dock_to_taskbar}: pet must bounce on landing (bounces={max_bounces})"
+        );
+        assert!(!comp.flying, "dock={dock_to_taskbar}: flight must settle");
+        assert!(comp.swipe_in_floor_y.is_none());
+        assert!(!comp.swipe_in_rising);
+        assert_eq!(comp.win_y, expected_floor.round() as i32);
+    }
+}
+
+#[test]
+fn swipe_in_from_bottom_debounces_double_trigger_within_1500ms() {
+    let monitor = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 };
+    let work = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+    let wa = MonitorWorkArea { monitor, work };
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+    comp.win_x = 1000;
+    comp.win_y = comp.taskbar_dock_y(wa);
+
+    comp.launch_swipe_in_from_bottom(wa);
+    for _ in 0..15 {
+        comp.last_tick_at = Instant::now() - Duration::from_millis(16);
+        comp.tick(wa, (100, 100), 0);
+    }
+    let mid_y = comp.fly_y;
+    let mid_vy = comp.fly_vy;
+    assert!(comp.flying);
+
+    // Second call within 1500ms must be ignored and NOT reset mid-air position/velocity
+    comp.launch_swipe_in_from_bottom(wa);
+    assert_eq!(comp.fly_y, mid_y);
+    assert_eq!(comp.fly_vy, mid_vy);
 }

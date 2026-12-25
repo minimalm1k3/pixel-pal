@@ -354,7 +354,17 @@ impl Desktop {
                 }
                 settings_ui::notify_remote_changed()
             }
-            ClientDisconnected => settings_ui::notify_remote_changed(),
+            ClientDisconnected => {
+                c.remote_hidden = match c.settings.remote_display_mode.as_str() {
+                    "phone_only" => true,
+                    "both" => false,
+                    _ => self.remote.is_connected(),
+                };
+                if !c.is_desktop_hidden() {
+                    c.launch_swipe_in_from_bottom(wa);
+                }
+                settings_ui::notify_remote_changed()
+            }
             PetTap => c.on_pet_poke(wa),
             PetShake => c.trigger_remote_shake(),
             BubbleClose(i) => {

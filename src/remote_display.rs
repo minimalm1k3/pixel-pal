@@ -37,6 +37,7 @@ const MAX_CONCURRENT_CLIENTS: usize = 8;
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
 const LOCAL_IP_CACHE_TTL: Duration = Duration::from_secs(20);
 const WORKER_STACK_SIZE: usize = 256 * 1024;
+const CLIENT_STACK_SIZE: usize = 1024 * 1024;
 const DEFAULT_DEVICE_NAME: &str = "External Display";
 
 static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -121,6 +122,7 @@ impl Outbox {
 struct SharedState {
     enabled: bool,
     ios_pwa_enabled: bool,
+    active_client_is_pwa: bool,
     running: bool,
     tcp_worker_active: bool,
     udp_worker_active: bool,
@@ -622,6 +624,7 @@ impl RemoteServerHandle {
         let shared = Arc::new(Mutex::new(SharedState {
             enabled,
             ios_pwa_enabled: false,
+            active_client_is_pwa: false,
             running: false,
             tcp_worker_active: false,
             udp_worker_active: false,
@@ -728,7 +731,6 @@ impl RemoteServerHandle {
             (changed, !st.any_enabled())
         };
         if both_disabled {
-            lock_unpoison(&self.outbox).kick_active = true;
             *lock_unpoison(&self.compressor) = None;
         }
         self.ensure_workers();
@@ -746,7 +748,6 @@ impl RemoteServerHandle {
             (changed, !st.any_enabled())
         };
         if both_disabled {
-            lock_unpoison(&self.outbox).kick_active = true;
             *lock_unpoison(&self.compressor) = None;
         }
         self.ensure_workers();
@@ -957,7 +958,7 @@ fn run_ws_listener(handle: RemoteServerHandle) {
                     let h = handle.clone();
                     let _ = std::thread::Builder::new()
                         .name("pixel-pal-ws-client".to_string())
-                        .stack_size(WORKER_STACK_SIZE)
+                        .stack_size(CLIENT_STACK_SIZE)
                         .spawn(move || {
                             let _guard = slot_guard;
                             handle_tcp_client(h, stream);
@@ -1161,6 +1162,17 @@ fn handle_http_request(
     wrote && keep_alive
 }
 
+fn has_origin_header(header_text: &str) -> bool {
+    for line in header_text.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("origin") && !value.trim().is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn handle_tcp_client(handle: RemoteServerHandle, mut stream: TcpStream) {
     // On Windows (Winsock2), accepted sockets inherit non-blocking mode from the listener!
     // Switch back to blocking mode so HTTP parsing, tungstenite::accept(), and timed reads work reliably.
@@ -1209,7 +1221,12 @@ fn handle_tcp_client(handle: RemoteServerHandle, mut stream: TcpStream) {
 
         let header_text = String::from_utf8_lossy(&buf[..end]).into_owned();
         if is_websocket_upgrade_headers(&header_text) {
-            if !lock_unpoison(&handle.shared).any_enabled() {
+            let from_pwa_origin = has_origin_header(&header_text);
+            let allowed = {
+                let st = lock_unpoison(&handle.shared);
+                st.any_enabled() && (!from_pwa_origin || st.ios_pwa_enabled)
+            };
+            if !allowed {
                 let _ = write_http_response(
                     &mut stream,
                     "403 Forbidden",
@@ -1222,7 +1239,7 @@ fn handle_tcp_client(handle: RemoteServerHandle, mut stream: TcpStream) {
                 );
                 return;
             }
-            handle_ws_stream(handle, PrefixedStream::new(buf, stream));
+            handle_ws_stream(handle, PrefixedStream::new(buf, stream), from_pwa_origin);
             return;
         }
 
@@ -1240,7 +1257,7 @@ fn handle_ws_client(handle: RemoteServerHandle, stream: TcpStream) {
     handle_tcp_client(handle, stream);
 }
 
-fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream) {
+fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, from_pwa_origin: bool) {
     let _ = stream
         .inner_ref()
         .set_read_timeout(Some(Duration::from_secs(5)));
@@ -1326,6 +1343,28 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream) {
         return;
     }
 
+    // Validate mode eligibility BEFORE sending auth_ok, claiming active_session_id,
+    // or emitting ClientConnected/ClientDisconnected.
+    let (is_pwa, mode_allowed) = {
+        let st = lock_unpoison(&handle.shared);
+        let is_pwa = from_pwa_origin
+            || device_name.to_ascii_lowercase().contains("pwa")
+            || (!st.enabled && st.ios_pwa_enabled);
+        let allowed = if is_pwa {
+            st.ios_pwa_enabled
+        } else {
+            st.enabled
+        };
+        (is_pwa, allowed)
+    };
+    if !mode_allowed {
+        let _ = ws.close(Some(CloseFrame {
+            code: CloseCode::Normal,
+            reason: "disabled".into(),
+        }));
+        return;
+    }
+
     let ok_payload = serde_json::json!({
         "type": "auth_ok",
         "token": token,
@@ -1340,7 +1379,11 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream) {
     let my_id = handle.next_session_id.fetch_add(1, Ordering::AcqRel);
     handle.active_session_id.store(my_id, Ordering::Release);
     handle.connected.store(true, Ordering::Release);
-    lock_unpoison(&handle.shared).connected_device = Some(device_name.clone());
+    {
+        let mut st = lock_unpoison(&handle.shared);
+        st.active_client_is_pwa = is_pwa;
+        st.connected_device = Some(device_name.clone());
+    }
     {
         let mut ob = lock_unpoison(&handle.outbox);
         ob.kick_active = false;
@@ -1373,7 +1416,11 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream) {
     // Clean up if we are still the active session
     if handle.active_session_id.load(Ordering::Acquire) == my_id {
         handle.connected.store(false, Ordering::Release);
-        lock_unpoison(&handle.shared).connected_device = None;
+        {
+            let mut st = lock_unpoison(&handle.shared);
+            st.connected_device = None;
+            st.active_client_is_pwa = false;
+        }
         handle
             .bus
             .send(AppEvent::RemoteCommand(RemoteCommand::ClientDisconnected));
@@ -1395,7 +1442,17 @@ fn run_client_loop(
             }));
             break 'client_loop;
         }
-        if !lock_unpoison(&handle.shared).any_enabled() {
+        let disabled_for_me = {
+            let st = lock_unpoison(&handle.shared);
+            if !st.any_enabled() {
+                true
+            } else if st.active_client_is_pwa {
+                !st.ios_pwa_enabled
+            } else {
+                !st.enabled
+            }
+        };
+        if disabled_for_me {
             let _ = ws.close(Some(CloseFrame {
                 code: CloseCode::Normal,
                 reason: "disabled".into(),
@@ -2008,5 +2065,118 @@ mod tests {
             assert_eq!(body, expected_body, "req {i} body mismatch");
         }
         th.join().unwrap();
+    }
+
+    #[test]
+    fn disabling_ios_pwa_kicks_active_pwa_client_even_while_android_enabled() {
+        let (bus, rx) = EventBus::new();
+        let handle = RemoteServerHandle::new(bus, true, 0, String::new(), "Test".into());
+        lock_unpoison(&handle.shared).ios_pwa_enabled = true;
+        let pin = lock_unpoison(&handle.shared).pin.clone();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = handle.clone();
+        let thread = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_tcp_client(server, stream);
+        });
+
+        let stream = TcpStream::connect(addr).unwrap();
+        let timeout = Duration::from_secs(3);
+        stream.set_read_timeout(Some(timeout)).unwrap();
+        let (mut client, _) = tungstenite::client(format!("ws://{addr}/"), stream).unwrap();
+        let pair = serde_json::json!({
+            "type": "pair",
+            "pin": pin,
+            "deviceName": "iPhone / iPad (PWA)"
+        });
+        client.send(Message::Text(pair.to_string())).unwrap();
+        let msg = client.read().unwrap();
+        let reply: serde_json::Value = serde_json::from_str(msg.to_text().unwrap()).unwrap();
+        assert_eq!(reply["type"], "auth_ok");
+        assert!(matches!(
+            rx.recv_timeout(timeout).unwrap(),
+            AppEvent::RemoteCommand(RemoteCommand::ClientConnected { .. })
+        ));
+        assert!(lock_unpoison(&handle.shared).active_client_is_pwa);
+
+        // Turn OFF iOS PWA while Android Display remains ON -> PWA client must be kicked immediately
+        handle.set_ios_pwa_enabled(false);
+        assert!(handle.is_enabled(), "Android display stays enabled");
+        assert!(
+            matches!(
+                rx.recv_timeout(timeout).unwrap(),
+                AppEvent::RemoteCommand(RemoteCommand::ClientDisconnected)
+            ),
+            "disabling iOS PWA must disconnect active PWA client and emit ClientDisconnected"
+        );
+        thread.join().unwrap();
+        assert!(!handle.is_connected());
+        assert!(!lock_unpoison(&handle.shared).active_client_is_pwa);
+        assert!(
+            !lock_unpoison(&handle.outbox).kick_active,
+            "disabling iOS PWA must not leave stale kick_active set"
+        );
+
+        // Subsequent PWA WebSocket upgrade WITH Origin header while ios_pwa_enabled == false
+        // and Android enabled == true must be rejected immediately with 403 Forbidden!
+        let listener2 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = handle.clone();
+        let th2 = std::thread::spawn(move || {
+            let (stream, _) = listener2.accept().unwrap();
+            handle_tcp_client(server2, stream);
+        });
+        let mut raw_ws = TcpStream::connect(addr2).unwrap();
+        raw_ws.set_read_timeout(Some(timeout)).unwrap();
+        let upgrade_req = format!(
+            "GET / HTTP/1.1\r\nHost: {addr2}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: http://{addr2}\r\n\r\n"
+        );
+        raw_ws.write_all(upgrade_req.as_bytes()).unwrap();
+        let mut resp = Vec::new();
+        let _ = raw_ws.read_to_end(&mut resp);
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 403 Forbidden"),
+            "PWA WS reconnect with Origin must be rejected with 403, got: {resp_str}"
+        );
+        th2.join().unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "rejected PWA WS reconnect must not emit ClientConnected/ClientDisconnected"
+        );
+
+        // Subsequent PWA WS without Origin header (identified by deviceName) must also be closed
+        // as disabled before auth_ok and without emitting ClientConnected/ClientDisconnected!
+        let listener3 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let server3 = handle.clone();
+        let th3 = std::thread::spawn(move || {
+            let (stream, _) = listener3.accept().unwrap();
+            handle_tcp_client(server3, stream);
+        });
+        let stream3 = TcpStream::connect(addr3).unwrap();
+        stream3.set_read_timeout(Some(timeout)).unwrap();
+        let (mut client3, _) = tungstenite::client(format!("ws://{addr3}/"), stream3).unwrap();
+        client3
+            .send(Message::Text(
+                serde_json::json!({
+                    "type": "pair",
+                    "pin": pin,
+                    "deviceName": "iPhone / iPad (PWA)"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        match client3.read() {
+            Ok(Message::Close(Some(cf))) => assert_eq!(cf.reason, "disabled"),
+            other => panic!("expected Close(disabled) for disabled PWA reconnect, got {other:?}"),
+        }
+        th3.join().unwrap();
+        assert!(
+            rx.try_recv().is_err(),
+            "disabled PWA reconnect must not emit ClientConnected/ClientDisconnected"
+        );
     }
 }

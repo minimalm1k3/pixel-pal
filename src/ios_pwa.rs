@@ -664,7 +664,8 @@ button svg *,
 }
 
 #rotRoot.layout-landscape #displayContent.bubble-focus #normalTop,
-#rotRoot.layout-landscape #displayContent.bubble-focus #normalBottom {
+#rotRoot.layout-landscape #displayContent.bubble-focus #volCard,
+#rotRoot.layout-landscape #displayContent.bubble-focus #mediaCard {
   display: none !important;
 }
 
@@ -728,14 +729,15 @@ button svg *,
   pointer-events: auto;
   display: none;
   flex-direction: column;
-  max-height: 42%;
+  max-height: 36%;
   overflow-y: auto;
   padding-top: 4px;
   width: 100%;
 }
 
 #rotRoot.layout-portrait #displayContent.bubble-focus #normalTop,
-#rotRoot.layout-portrait #displayContent.bubble-focus #normalBottom {
+#rotRoot.layout-portrait #displayContent.bubble-focus #volCard,
+#rotRoot.layout-portrait #displayContent.bubble-focus #mediaCard {
   display: none !important;
 }
 
@@ -768,6 +770,12 @@ button svg *,
 
 #petCanvas.tap-bounce {
   transform: scale(0.93);
+}
+
+#petCanvas.fly-to-pc {
+  transition: transform 200ms cubic-bezier(0.2, 0.7, 0.3, 1), opacity 200ms ease;
+  transform: translateY(-135%) scale(0.88, 1.16);
+  opacity: 0;
 }
 
 #particleLayer {
@@ -846,6 +854,43 @@ button svg *,
 
 .status-tag.offline .status-tag-text {
   color: var(--warn);
+}
+
+/* ==== Non-Blocking Rest Timer Banner (separated from bubble-focus!) ==== */
+.rest-banner {
+  --card-border: var(--good);
+  padding: 6px 8px 6px 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: calc(100% - 2px);
+}
+
+.rest-banner-text {
+  flex: 1;
+  min-width: 0;
+  color: var(--good);
+  font-size: 13.5px;
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rest-banner-close {
+  width: 36px;
+  height: 36px;
+  position: relative;
+  border-color: var(--good);
+  color: var(--good);
+  touch-action: none;
+}
+
+.rest-banner-close::after {
+  content: "";
+  position: absolute;
+  inset: -5px;
 }
 
 /* ==== PixelSysMonitorCard ==== */
@@ -1891,6 +1936,13 @@ button svg *,
             </div>
           </div>
 
+          <div id="restBanner" class="pixel-card compact rest-banner hidden" role="status">
+            <span id="restBannerText" class="rest-banner-text"></span>
+            <button id="restBannerClose" class="pixel-icon-btn rest-banner-close" type="button" aria-label="Close">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+            </button>
+          </div>
+
           <div id="hudCard" class="pixel-card hidden"></div>
 
           <div id="mediaCard" class="pixel-card hidden">
@@ -2238,6 +2290,8 @@ button svg *,
   // Signature-diff caches (0 DOM churn during active touches!)
   let lastThemeKey = "";
   let lastBubblesSig = "";
+  let lastRestSig = "";
+  let restBannerDismissedSession = false;
   let lastHudSig = "";
   let lastHubSig = "";
   let lastSettingsSig = "";
@@ -2245,6 +2299,7 @@ button svg *,
   let optimisticDismissed = []; // [{ fp, origIndex, until }]
   const optimisticCopied = new Map(); // fp -> until
   let optimisticPruneTimer = null;
+  let flyOutTimer = null;
 
   // Forced screen rotation bypassing iOS Portrait Orientation Lock (0, 90, -90)
   let forcedRot = parseInt(localStorage.getItem(LS_ROT) || "0", 10);
@@ -3267,8 +3322,19 @@ button svg *,
     pingTimer = null;
   }
 
+  function resetPetFlyClass() {
+    clearTimeout(flyOutTimer);
+    flyOutTimer = null;
+    if (!petCanvas.classList.contains("fly-to-pc")) return;
+    petCanvas.style.transition = "none";
+    petCanvas.classList.remove("fly-to-pc");
+    void petCanvas.offsetWidth;
+    petCanvas.style.transition = "";
+  }
+
   function connectSocket(pinOverride) {
     clearTimers();
+    resetPetFlyClass();
     if (ws) {
       try {
         ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
@@ -3354,6 +3420,14 @@ button svg *,
         loadCachedSleepFrame();
         return;
       }
+      if (reason === "disabled") {
+        shouldReconnect = false;
+        wsStatus = "disconnected";
+        renderDisplay();
+        showToast(t("ОТКЛЮЧЕНО НА ПК", "DISABLED ON PC"));
+        loadCachedSleepFrame();
+        return;
+      }
 
       if (wsStatus !== "auth_err") {
         wsStatus = "disconnected";
@@ -3378,6 +3452,7 @@ button svg *,
   function handleTextMessage(msg) {
     switch (msg.type) {
       case "auth_ok":
+        resetPetFlyClass();
         savedToken = msg.token || savedToken;
         pcName = msg.pcName || pcName;
         pendingPin = "";
@@ -3691,13 +3766,39 @@ button svg *,
       if (e.until > now) dismissedFps.add(e.fp);
     }
 
+    // Partition synthetic read-only rest timer out of speech bubbles so it NEVER triggers bubble-focus!
+    let restBubble = null;
     const visibleBubbles = [];
     if (isLive) {
       for (const b of rawBubbles) {
+        if (b.style === "rest" || b.index >= 2147483647) {
+          if (!restBubble) restBubble = b;
+          continue;
+        }
         const fp = bubbleFingerprint(b);
         if (dismissedFps.has(fp)) continue;
         const isCopied = !!(b.copied || ((optimisticCopied.get(fp) || 0) > now));
         visibleBubbles.push({ b, isCopied });
+      }
+    }
+
+    // Non-blocking #restBanner in #normalTop (signature-diffed; never detaches close button!)
+    if (!isLive || !restBubble) {
+      restBannerDismissedSession = false;
+      if (lastRestSig !== "") {
+        lastRestSig = "";
+        $("restBanner").classList.add("hidden");
+      }
+    } else {
+      const showRest = !restBannerDismissedSession;
+      const restText = restBubble.text || "";
+      const restSig = (showRest ? "1:" : "0:") + restText;
+      if (restSig !== lastRestSig) {
+        lastRestSig = restSig;
+        $("restBanner").classList.toggle("hidden", !showRest);
+        if (showRest && $("restBannerText").textContent !== restText) {
+          $("restBannerText").textContent = restText;
+        }
       }
     }
 
@@ -3734,7 +3835,6 @@ button svg *,
       const isBsod = style === "bsod";
       const isAch = style === "achievement";
       const isEsc = style === "escalated";
-      const isRest = style === "rest" || b.index >= 2147483647;
 
       const bg = isBsod ? "#0057D9" : (isAch ? (p.isDark ? "#1F1A0D" : "#FFFBEB") : p.surface);
       const borderCol = isBsod ? "#93C5FD"
@@ -3758,15 +3858,6 @@ button svg *,
         tail.className = "pixel-tail";
         tail.innerHTML = '<span class="pt-sh"></span><span class="pt-b1"></span><span class="pt-b2"></span><span class="pt-f1"></span><span class="pt-f2"></span>';
         card.appendChild(tail);
-      }
-
-      if (isRest) {
-        const rt = document.createElement("div");
-        rt.className = "bubble-rest-text";
-        rt.textContent = b.text || "";
-        card.appendChild(rt);
-        stack.appendChild(card);
-        return;
       }
 
       const hasBadge = !!(b.badge && b.badge.trim());
@@ -4272,6 +4363,43 @@ button svg *,
     return row;
   }
 
+  function disconnectToPc(unpair) {
+    closeSettings();
+    shouldReconnect = false;
+    clearTimers();
+    clearTimeout(flyOutTimer);
+    flyOutTimer = null;
+    const wasLive = wsStatus === "connected" && !!ws;
+    if (unpair) {
+      savedToken = "";
+      pendingPin = "";
+      pinDraft = "";
+      localStorage.removeItem(LS_TOKEN);
+    }
+    const finish = () => {
+      flyOutTimer = null;
+      if (ws) {
+        try {
+          ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+          ws.close(1000, "user_disconnect");
+        } catch (_) {}
+        ws = null;
+      }
+      wsStatus = "disconnected";
+      if (unpair) {
+        showPairingCard("", false);
+      }
+      renderDisplay();
+    };
+    if (wasLive) {
+      ws.onmessage = null;
+      petCanvas.classList.add("fly-to-pc");
+      flyOutTimer = setTimeout(finish, 180);
+    } else {
+      finish();
+    }
+  }
+
   function renderSettingsBody() {
     const settingsSig = JSON.stringify([
       lang,
@@ -4441,33 +4569,27 @@ button svg *,
 
     const btns = document.createElement("div");
     btns.className = "pc-info-btns";
-    const reconBtn = document.createElement("button");
-    reconBtn.type = "button";
-    reconBtn.className = "pixel-btn";
-    reconBtn.textContent = t("ПЕРЕПОДКЛ.", "RECONNECT");
-    bindTap(reconBtn, () => {
-      closeSettings();
-      shouldReconnect = true;
-      reconnectDelay = 1000;
-      connectSocket();
-    });
+    const primaryBtn = document.createElement("button");
+    primaryBtn.type = "button";
+    primaryBtn.className = "pixel-btn";
+    if (isLive) {
+      primaryBtn.textContent = t("ОТКЛЮЧИТЬ", "DISCONNECT");
+      bindTap(primaryBtn, () => disconnectToPc(false));
+    } else {
+      primaryBtn.textContent = t("ПЕРЕПОДКЛ.", "RECONNECT");
+      bindTap(primaryBtn, () => {
+        closeSettings();
+        shouldReconnect = true;
+        reconnectDelay = 1000;
+        connectSocket();
+      });
+    }
     const switchBtn = document.createElement("button");
     switchBtn.type = "button";
     switchBtn.className = "pixel-btn danger";
     switchBtn.textContent = t("СМЕНИТЬ ПК", "SWITCH PC");
-    bindTap(switchBtn, () => {
-      closeSettings();
-      shouldReconnect = false;
-      savedToken = "";
-      pendingPin = "";
-      pinDraft = "";
-      localStorage.removeItem(LS_TOKEN);
-      if (ws) { try { ws.close(); } catch (_) {} ws = null; }
-      wsStatus = "disconnected";
-      showPairingCard("", false);
-      renderDisplay();
-    });
-    btns.appendChild(reconBtn);
+    bindTap(switchBtn, () => disconnectToPc(true));
+    btns.appendChild(primaryBtn);
     btns.appendChild(switchBtn);
     pcCard.appendChild(btns);
     body.appendChild(pcCard);
@@ -4691,8 +4813,20 @@ button svg *,
   bindTap($("btnSettingsClose"), () => closeSettings());
   bindTap($("settingsScrim"), () => closeSettings(), { selfOnly: true });
 
+  bindTap($("restBannerClose"), () => {
+    restBannerDismissedSession = true;
+    lastRestSig = "";
+    $("restBanner").classList.add("hidden");
+    if (remoteState && remoteState.awayActive) {
+      wsSend({ type: "toggle_away" });
+    }
+  });
+
   bindTap($("btnDnd"), () => wsSend({ type: "toggle_dnd" }));
-  bindTap($("btnAway"), () => wsSend({ type: "toggle_away" }));
+  bindTap($("btnAway"), () => {
+    restBannerDismissedSession = false;
+    wsSend({ type: "toggle_away" });
+  });
   bindTap($("btnResetBreak"), () => {
     wsSend({ type: "reset_break" });
     showToast(t("ТАЙМЕР ПЕРЕРЫВА СБРОШЕН", "BREAK TIMER RESET"));
@@ -4898,6 +5032,15 @@ mod tests {
         assert!(INDEX_HTML.contains("optimisticDismissed"));
         assert!(INDEX_HTML.contains("optimisticCopied"));
         assert!(INDEX_HTML.contains("dataset.icon"));
+
+        // Non-blocking rest banner, always-visible quickDock, fly-to-pc disconnect polish
+        assert!(INDEX_HTML.contains("id=\"restBanner\""));
+        assert!(INDEX_HTML.contains("restBannerDismissedSession"));
+        assert!(INDEX_HTML.contains("fly-to-pc"));
+        assert!(INDEX_HTML.contains("disconnectToPc"));
+        assert!(INDEX_HTML.contains("resetPetFlyClass"));
+        assert!(INDEX_HTML.contains("reason === \"disabled\""));
+        assert!(!INDEX_HTML.contains(".bubble-focus #normalBottom"));
     }
 
     #[test]

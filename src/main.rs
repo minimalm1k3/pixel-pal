@@ -1449,7 +1449,21 @@ impl AppRuntime {
                             settings_ui::notify_remote_changed();
                         }
                         RemoteCommand::ClientDisconnected => {
+                            let was_remote_hidden = self.companion.remote_hidden;
+                            let still_phone_only =
+                                self.companion.settings.remote_display_mode == "phone_only";
+                            if !still_phone_only
+                                && !self.companion.user_hidden
+                                && !self.companion.hidden_for_fs
+                            {
+                                let pet_wa = self.companion.pet_work_area();
+                                self.companion.launch_swipe_in_from_bottom(pet_wa);
+                            }
                             self.sync_remote_visibility();
+                            if !was_remote_hidden && !self.companion.is_desktop_hidden() {
+                                self.present_main();
+                            }
+                            self.adjust_timer_rate();
                             settings_ui::notify_remote_changed();
                         }
                         RemoteCommand::PetTap => {
