@@ -5,7 +5,7 @@
 //! `SettingsSheet.kt`, `ConnectScreen.kt`) 1:1 while preserving all iOS Safari
 //! LAN PWA capabilities (`#rotRoot` ±90° forced landscape rotation, rotated
 //! touch math & safe-area insets, QR `?pin=` auto-pairing, `DecompressionStream`
-//! + pure-JS DEFLATE fallback, Web Audio 8-bit synth, Wake Lock + H.264 NoSleep
+//! with pure-JS DEFLATE fallback, Web Audio 8-bit synth, Wake Lock + H.264 NoSleep
 //! MP4, and row-streamed PNG icons).
 
 use std::io::Write;
@@ -2227,6 +2227,16 @@ button svg *,
 
   const $ = (id) => document.getElementById(id);
 
+  function lsGet(k) {
+    try { return localStorage.getItem(k); } catch (_) { return null; }
+  }
+  function lsSet(k, v) {
+    try { localStorage.setItem(k, v); } catch (_) {}
+  }
+  function lsRemove(k) {
+    try { localStorage.removeItem(k); } catch (_) {}
+  }
+
   // ---- Persisted Local Display Settings ----
   function loadLocalSettings() {
     const def = {
@@ -2239,7 +2249,7 @@ button svg *,
       nightDim: true,
     };
     try {
-      const raw = JSON.parse(localStorage.getItem(LS_SETTINGS) || "{}");
+      const raw = JSON.parse(lsGet(LS_SETTINGS) || "{}");
       if (raw && typeof raw === "object") {
         if (["AMOLED", "GRAPHITE", "LIGHT", "FOLLOW_PC"].includes(raw.bgMode)) def.bgMode = raw.bgMode;
         if (typeof raw.petScale === "number") def.petScale = Math.max(0.7, Math.min(1.5, Math.round(raw.petScale * 10) / 10));
@@ -2254,15 +2264,13 @@ button svg *,
   }
 
   function saveLocalSettings() {
-    try {
-      localStorage.setItem(LS_SETTINGS, JSON.stringify(localSettings));
-    } catch (_) {}
+    lsSet(LS_SETTINGS, JSON.stringify(localSettings));
   }
 
   let localSettings = loadLocalSettings();
   let lang = (navigator.language || "").toLowerCase().startsWith("en") ? "en" : "ru";
-  let pcName = localStorage.getItem(LS_PCNAME) || "Pixel Pal";
-  let savedToken = localStorage.getItem(LS_TOKEN) || "";
+  let pcName = lsGet(LS_PCNAME) || "Pixel Pal";
+  let savedToken = lsGet(LS_TOKEN) || "";
   let pendingPin = "";
   let pinDraft = "";
   let ws = null;
@@ -2276,7 +2284,7 @@ button svg *,
   let activeHubTab = 0; // 0=Alerts, 1=Clip, 2=Stats, 3=Type
   let hubOpen = false;
   let settingsOpen = false;
-  let pwaSoundEnabled = localStorage.getItem(LS_SOUND) !== "0";
+  let pwaSoundEnabled = lsGet(LS_SOUND) !== "0";
   let keepAwakeEnabled = false;
   let wakeLockSentinel = null;
   let usePureInflate = (typeof DecompressionStream === "undefined");
@@ -2296,15 +2304,15 @@ button svg *,
   let lastHubSig = "";
   let lastSettingsSig = "";
   let lastLangApplied = "";
-  let optimisticDismissed = []; // [{ fp, origIndex, until }]
-  const optimisticCopied = new Map(); // fp -> until
+  let optimisticDismissed = []; // [{ sig, remaining, exp, prevCount }]
+  const optimisticCopied = new Map(); // sig -> until
   let optimisticPruneTimer = null;
   let flyOutTimer = null;
   let dropInDelayTimer = null;
   let dropInRaf = 0;
 
   // Forced screen rotation bypassing iOS Portrait Orientation Lock (0, 90, -90)
-  let forcedRot = parseInt(localStorage.getItem(LS_ROT) || "0", 10);
+  let forcedRot = parseInt(lsGet(LS_ROT) || "0", 10);
   if (forcedRot !== 90 && forcedRot !== -90) forcedRot = 0;
   let effectiveRot = 0;
   let isLandscape = false;
@@ -2362,6 +2370,7 @@ button svg *,
   // ---- Fast Rotation-Safe Tap Helper (zero 300ms / scroll-cancel drop under ±90°!) ----
   function bindTap(el, handler, opts) {
     if (!el) return;
+    const TAP_SLOP = 18;
     const stop = !!(opts && opts.stopPropagation);
     const selfOnly = !!(opts && opts.selfOnly);
     let activePid = null;
@@ -2386,6 +2395,7 @@ button svg *,
       if (el.disabled) return;
       if (e.pointerType === "mouse" && e.button !== 0) return;
       if (selfOnly && e.target !== el) return;
+      if (activePid !== null) return;
       if (stop) e.stopPropagation();
       activePid = e.pointerId;
       startX = e.clientX;
@@ -2395,16 +2405,18 @@ button svg *,
     });
 
     el.addEventListener("pointermove", (e) => {
+      if (activePid !== null && e.pointerId !== activePid) return;
       if (activePid !== e.pointerId || moved) return;
-      if (Math.hypot(e.clientX - startX, e.clientY - startY) > 18) {
+      if (Math.hypot(e.clientX - startX, e.clientY - startY) > TAP_SLOP) {
         moved = true;
         clearPress();
       }
     });
 
     el.addEventListener("pointerup", (e) => {
+      if (activePid !== null && e.pointerId !== activePid) return;
       if (activePid !== e.pointerId) return;
-      const wasMoved = moved;
+      const wasMoved = moved || Math.hypot(e.clientX - startX, e.clientY - startY) > TAP_SLOP;
       clearPress();
       if (wasMoved || el.disabled) return;
       if (selfOnly && e.target !== el) return;
@@ -2418,7 +2430,8 @@ button svg *,
     });
 
     el.addEventListener("pointerleave", (e) => {
-      if (activePid === e.pointerId) {
+      if (activePid !== e.pointerId) return;
+      if (Math.hypot(e.clientX - startX, e.clientY - startY) > TAP_SLOP) {
         moved = true;
         clearPress();
       }
@@ -2527,11 +2540,19 @@ button svg *,
 
   function buildHuffman(lengths, offset, count) {
     const counts = new Int32Array(16);
-    for (let i = 0; i < count; i++) counts[lengths[offset + i]]++;
+    for (let i = 0; i < count; i++) {
+      const l = lengths[offset + i];
+      if (l > 15) throw new Error("huffman len");
+      counts[l]++;
+    }
     counts[0] = 0;
+    let left = 1;
     const offs = new Int32Array(16);
     let total = 0;
     for (let len = 1; len <= 15; len++) {
+      left <<= 1;
+      left -= counts[len];
+      if (left < 0) throw new Error("huffman oversubscribed");
       offs[len] = total;
       total += counts[len];
     }
@@ -2559,13 +2580,17 @@ button svg *,
   })();
 
   function inflateZlibPure(src, expectedHint) {
+    const MAX_OUT = 256 * 1024;
     if (src.length < 6) throw new Error("zlib short");
     const cmf = src[0];
     const flg = src[1];
     if ((cmf & 0x0f) !== 8 || (((cmf << 8) | flg) % 31) !== 0) {
       throw new Error("zlib header");
     }
-    let pos = (flg & 0x20) ? 6 : 2;
+    if ((flg & 0x20) !== 0) {
+      throw new Error("zlib fdict");
+    }
+    let pos = 2;
     let bitBuf = 0;
     let bitCnt = 0;
 
@@ -2605,13 +2630,14 @@ button svg *,
       throw new Error("deflate huffman");
     }
 
-    let out = new Uint8Array(expectedHint > 0 ? expectedHint : 114688);
+    let out = new Uint8Array(Math.min(MAX_OUT, expectedHint > 0 ? expectedHint : 114688));
     let outLen = 0;
 
     function ensure(extra) {
+      if (outLen + extra > MAX_OUT) throw new Error("deflate max size");
       if (outLen + extra <= out.length) return;
       let cap = out.length;
-      while (cap < outLen + extra) cap = Math.max(cap * 2, 4096);
+      while (cap < outLen + extra) cap = Math.min(MAX_OUT, Math.max(cap * 2, 4096));
       const next = new Uint8Array(cap);
       next.set(out.subarray(0, outLen));
       out = next;
@@ -2700,15 +2726,47 @@ button svg *,
         throw new Error("bad btype");
       }
     }
+
+    // Align to byte boundary and verify trailing 4-byte big-endian Adler-32 checksum
+    const drop = bitCnt & 7;
+    bitCnt -= drop;
+    pos -= (bitCnt >> 3);
+    if (pos + 4 > src.length) throw new Error("zlib adler eof");
+    const expectedAdler = (
+      ((src[pos] << 24) | (src[pos + 1] << 16) | (src[pos + 2] << 8) | src[pos + 3]) >>> 0
+    );
+    let s1 = 1;
+    let s2 = 0;
+    let ai = 0;
+    while (ai < outLen) {
+      const end = Math.min(outLen, ai + 2048);
+      for (; ai < end; ai++) {
+        s1 += out[ai];
+        s2 += s1;
+      }
+      s1 %= 65521;
+      s2 %= 65521;
+    }
+    const actualAdler = (((s2 << 16) | s1) >>> 0);
+    if (actualAdler !== expectedAdler) throw new Error("zlib adler mismatch");
+
     return out.subarray(0, outLen);
   }
 
   async function inflateZlib(compressed, expectedLen) {
     if (!usePureInflate) {
+      let ds;
       try {
-        const ds = new DecompressionStream("deflate");
+        ds = new DecompressionStream("deflate");
+      } catch (_) {
+        usePureInflate = true;
+        return inflateZlibPure(compressed, expectedLen);
+      }
+      try {
         const writer = ds.writable.getWriter();
-        const writeP = writer.write(compressed).then(() => writer.close());
+        const writeP = writer.write(compressed)
+          .then(() => writer.close())
+          .catch(() => {});
         const reader = ds.readable.getReader();
         const chunks = [];
         let total = 0;
@@ -2717,6 +2775,10 @@ button svg *,
           if (res.done) break;
           chunks.push(res.value);
           total += res.value.byteLength;
+          if (total > 256 * 1024) {
+            reader.cancel().catch(() => {});
+            throw new Error("deflate max size");
+          }
         }
         await writeP;
         if (chunks.length === 1) return chunks[0];
@@ -2728,7 +2790,7 @@ button svg *,
         }
         return merged;
       } catch (_) {
-        usePureInflate = true;
+        return inflateZlibPure(compressed, expectedLen);
       }
     }
     return inflateZlibPure(compressed, expectedLen);
@@ -2776,7 +2838,10 @@ button svg *,
     try {
       const Ctx = window.AudioContext || window.webkitAudioContext;
       if (!Ctx) return;
-      if (!audioCtx) audioCtx = new Ctx();
+      if (!audioCtx || audioCtx.state === "closed") {
+        audioCtx = new Ctx();
+        for (const k in soundCache) delete soundCache[k];
+      }
       if (audioCtx.state === "suspended") audioCtx.resume().catch(() => {});
     } catch (_) {}
   }
@@ -2854,10 +2919,18 @@ button svg *,
     keepAwakeEnabled = true;
     if (navigator.wakeLock && navigator.wakeLock.request) {
       try {
-        wakeLockSentinel = await navigator.wakeLock.request("screen");
-        wakeLockSentinel.addEventListener("release", () => { wakeLockSentinel = null; });
+        const lock = await navigator.wakeLock.request("screen");
+        if (!keepAwakeEnabled) {
+          try { lock.release(); } catch (_) {}
+          return;
+        }
+        wakeLockSentinel = lock;
+        lock.addEventListener("release", () => {
+          if (wakeLockSentinel === lock) wakeLockSentinel = null;
+        });
       } catch (_) {}
     }
+    if (!keepAwakeEnabled) return;
     try {
       if (!noSleepSrcReady) {
         noSleepVideo.src = "data:video/mp4;base64," + NOSLEEP_MP4_B64;
@@ -2937,7 +3010,7 @@ button svg *,
   }
 
   function loadCachedSleepFrame() {
-    const url = localStorage.getItem(LS_SLEEP_FRAME);
+    const url = lsGet(LS_SLEEP_FRAME);
     if (!url) return;
     const img = new Image();
     img.onload = () => {
@@ -2985,10 +3058,10 @@ button svg *,
     drawPetStage();
 
     const now = Date.now();
-    if ((isSleep && now - lastSleepCacheAt > 15000) || !localStorage.getItem(LS_SLEEP_FRAME)) {
+    if ((isSleep && now - lastSleepCacheAt > 15000) || !lsGet(LS_SLEEP_FRAME)) {
       lastSleepCacheAt = now;
       try {
-        localStorage.setItem(LS_SLEEP_FRAME, petSrcCanvas.toDataURL("image/png"));
+        lsSet(LS_SLEEP_FRAME, petSrcCanvas.toDataURL("image/png"));
       } catch (_) {}
     }
   }
@@ -3291,7 +3364,7 @@ button svg *,
 
   function setForcedRotation(nextRot, notify) {
     forcedRot = (nextRot === 90 || nextRot === -90) ? nextRot : 0;
-    localStorage.setItem(LS_ROT, String(forcedRot));
+    lsSet(LS_ROT, String(forcedRot));
     applyRotationLayout();
     if (settingsOpen) renderSettingsBody();
     if (notify) {
@@ -3503,6 +3576,9 @@ button svg *,
       ws = null;
       clearInterval(pingTimer);
       pingTimer = null;
+      clearTimeout(optimisticPruneTimer);
+      optimisticDismissed = [];
+      optimisticCopied.clear();
 
       const reason = (ev && ev.reason) || "";
       if (reason === "unpaired") {
@@ -3510,7 +3586,7 @@ button svg *,
         savedToken = "";
         pendingPin = "";
         shouldReconnect = false;
-        localStorage.removeItem(LS_TOKEN);
+        lsRemove(LS_TOKEN);
         wsStatus = "auth_err";
         showPairingCard(t("Устройство отвязано на ПК. Подключитесь заново.", "Unpaired on PC. Please pair again."), true);
         renderDisplay();
@@ -3566,8 +3642,11 @@ button svg *,
         shouldReconnect = true;
         reconnectDelay = 1000;
         wsStatus = "connected";
-        localStorage.setItem(LS_TOKEN, savedToken);
-        localStorage.setItem(LS_PCNAME, pcName);
+        clearTimeout(optimisticPruneTimer);
+        optimisticDismissed = [];
+        optimisticCopied.clear();
+        lsSet(LS_TOKEN, savedToken);
+        lsSet(LS_PCNAME, pcName);
         hidePairingCard();
         clearInterval(pingTimer);
         pingTimer = setInterval(() => wsSend({ type: "ping" }), 12000);
@@ -3581,14 +3660,18 @@ button svg *,
         const reason = msg.reason || "invalid_credentials";
         wsStatus = "auth_err";
         shouldReconnect = false;
-        if (!pendingPin && savedToken) {
+        if (reason === "invalid_credentials" && !pendingPin && savedToken) {
           savedToken = "";
-          localStorage.removeItem(LS_TOKEN);
+          lsRemove(LS_TOKEN);
         }
         pendingPin = "";
         pinDraft = "";
         renderPinSlots();
-        const errText = reason === "invalid_credentials"
+        const errText = reason === "locked"
+          ? t("Слишком много неверных попыток. Подождите 60 сек. и введите новый код с ПК.", "Too many wrong attempts. Wait 60s and enter the new PIN from PC.")
+          : reason === "disabled"
+          ? t("Внешний экран отключён на ПК.", "External Display is disabled on PC.")
+          : reason === "invalid_credentials"
           ? t("Неверный 6-значный код или устройство было отвязано.", "Invalid 6-digit PIN or device was unpaired.")
           : t("Ошибка авторизации: ", "Auth error: ") + reason;
         showPairingCard(errText, true);
@@ -3782,12 +3865,37 @@ button svg *,
     ].join("\x1f");
   }
 
+  function countServerBubbleSigs(serverBubbles) {
+    const counts = new Map();
+    for (const b of serverBubbles) {
+      if (b.style === "rest" || b.index >= 2147483647) continue;
+      const sig = bubbleFingerprint(b);
+      counts.set(sig, (counts.get(sig) || 0) + 1);
+    }
+    return counts;
+  }
+
   function pruneOptimisticBubbles(serverBubbles) {
     const now = Date.now();
-    const serverFps = new Set(serverBubbles.map(bubbleFingerprint));
-    optimisticDismissed = optimisticDismissed.filter((e) => e.until > now && serverFps.has(e.fp));
-    for (const [fp, until] of optimisticCopied.entries()) {
-      if (until <= now || !serverFps.has(fp)) optimisticCopied.delete(fp);
+    const serverCounts = countServerBubbleSigs(serverBubbles);
+    const consumedDrops = new Map();
+    const nextDismissed = [];
+    for (const e of optimisticDismissed) {
+      if (e.exp <= now || e.remaining <= 0) continue;
+      const curCount = serverCounts.get(e.sig) || 0;
+      if (curCount === 0) continue;
+      const alreadyConsumed = consumedDrops.get(e.sig) || 0;
+      const drop = Math.max(0, (e.prevCount || 0) - curCount - alreadyConsumed);
+      if (drop > 0) {
+        consumedDrops.set(e.sig, alreadyConsumed + 1);
+        continue;
+      }
+      e.prevCount = Math.min(e.prevCount || curCount, curCount);
+      nextDismissed.push(e);
+    }
+    optimisticDismissed = nextDismissed;
+    for (const [sig, until] of optimisticCopied.entries()) {
+      if (until <= now || !serverCounts.has(sig)) optimisticCopied.delete(sig);
     }
   }
 
@@ -3798,37 +3906,29 @@ button svg *,
       pruneOptimisticBubbles(raw);
       lastBubblesSig = "";
       renderBubbles(raw);
-    }, 1550);
+    }, 1250);
   }
 
-  function adjustedBubbleIndex(origIndex) {
+  function closeBubbleOrAlarm(b, origIndex) {
     const now = Date.now();
-    let earlier = 0;
-    for (const e of optimisticDismissed) {
-      if (e.until > now && e.origIndex < origIndex) earlier++;
-    }
-    return Math.max(0, origIndex - earlier);
-  }
-
-  function closeBubbleOrAlarm(b) {
-    const now = Date.now();
-    const fp = bubbleFingerprint(b);
-    const sendIndex = adjustedBubbleIndex(b.index);
+    const sig = bubbleFingerprint(b);
+    const raw = (remoteState && Array.isArray(remoteState.bubbles)) ? remoteState.bubbles : [];
+    const prevCount = countServerBubbleSigs(raw).get(sig) || 1;
     const firstAct = Array.isArray(b.actions) && b.actions.length ? b.actions[0] : null;
     if (firstAct && typeof firstAct.id === "string" && firstAct.id.startsWith("alarm:")) {
       const idx = firstAct.id.lastIndexOf(":");
       const dismissId = (idx >= 0 ? firstAct.id.slice(0, idx) : firstAct.id) + ":255";
-      wsSend({ type: "bubble_action", index: sendIndex, actionId: dismissId });
+      wsSend({ type: "bubble_action", index: origIndex, actionId: dismissId });
     } else {
-      wsSend({ type: "bubble_close", index: sendIndex });
+      wsSend({ type: "bubble_close", index: origIndex });
     }
-    optimisticDismissed.push({ fp, origIndex: b.index, until: now + 1500 });
+    optimisticDismissed.push({ sig, remaining: 1, exp: now + 1200, prevCount });
     lastBubblesSig = "";
     renderDisplay();
     scheduleOptimisticPrune();
   }
 
-  function makeBubbleMiniButtons(b, isCopied, fgSecondary, borderCol) {
+  function makeBubbleMiniButtons(b, origIndex, isCopied, fgSecondary, borderCol) {
     const wrap = document.createElement("div");
     wrap.className = "bubble-mini-btns";
     const p = getPalette();
@@ -3843,7 +3943,7 @@ button svg *,
       cb.setAttribute("aria-label", t("Копировать", "Copy"));
       bindTap(cb, () => {
         copyTextLocal(b.copyableText, false);
-        wsSend({ type: "bubble_copy", index: adjustedBubbleIndex(b.index) });
+        wsSend({ type: "bubble_copy", index: origIndex });
         optimisticCopied.set(bubbleFingerprint(b), Date.now() + 1200);
         lastBubblesSig = "";
         renderBubbles(remoteState && Array.isArray(remoteState.bubbles) ? remoteState.bubbles : []);
@@ -3859,7 +3959,7 @@ button svg *,
     xb.style.color = fgSecondary;
     xb.innerHTML = SVG.close;
     xb.setAttribute("aria-label", t("Закрыть", "Close"));
-    bindTap(xb, () => closeBubbleOrAlarm(b), { stopPropagation: true });
+    bindTap(xb, () => closeBubbleOrAlarm(b, origIndex), { stopPropagation: true });
     wrap.appendChild(xb);
     return wrap;
   }
@@ -3869,24 +3969,34 @@ button svg *,
     const stack = $("bubblesStack");
     const isLive = wsStatus === "connected";
     const now = Date.now();
-    const dismissedFps = new Set();
+    const dismissBudget = new Map();
     for (const e of optimisticDismissed) {
-      if (e.until > now) dismissedFps.add(e.fp);
+      if (e.exp > now && e.remaining > 0) {
+        dismissBudget.set(e.sig, (dismissBudget.get(e.sig) || 0) + e.remaining);
+      }
     }
 
     // Partition synthetic read-only rest timer out of speech bubbles so it NEVER triggers bubble-focus!
     let restBubble = null;
     const visibleBubbles = [];
+    let dismissedBefore = 0;
     if (isLive) {
-      for (const b of rawBubbles) {
+      for (let rawIdx = 0; rawIdx < rawBubbles.length; rawIdx++) {
+        const b = rawBubbles[rawIdx];
         if (b.style === "rest" || b.index >= 2147483647) {
           if (!restBubble) restBubble = b;
           continue;
         }
-        const fp = bubbleFingerprint(b);
-        if (dismissedFps.has(fp)) continue;
-        const isCopied = !!(b.copied || ((optimisticCopied.get(fp) || 0) > now));
-        visibleBubbles.push({ b, isCopied });
+        const sig = bubbleFingerprint(b);
+        const budget = dismissBudget.get(sig) || 0;
+        if (budget > 0) {
+          dismissBudget.set(sig, budget - 1);
+          dismissedBefore++;
+          continue;
+        }
+        const origIndex = Math.max(0, rawIdx - dismissedBefore);
+        const isCopied = !!(b.copied || ((optimisticCopied.get(sig) || 0) > now));
+        visibleBubbles.push({ b, origIndex, isCopied });
       }
     }
 
@@ -3916,7 +4026,7 @@ button svg *,
       lang,
       lastThemeKey,
       visibleBubbles.map((item) => [
-        item.b.index,
+        item.origIndex,
         item.b.style,
         item.b.badge,
         item.b.title,
@@ -3938,7 +4048,7 @@ button svg *,
     if (!hasBubbles) return;
 
     const p = getPalette();
-    visibleBubbles.forEach(({ b, isCopied }, visIdx) => {
+    visibleBubbles.forEach(({ b, origIndex, isCopied }, visIdx) => {
       const style = b.style || "normal";
       const isBsod = style === "bsod";
       const isAch = style === "achievement";
@@ -3958,7 +4068,7 @@ button svg *,
       card.style.setProperty("--card-bg", bg);
       card.style.setProperty("--card-border", borderCol);
       if (b.clickable) {
-        bindTap(card, () => wsSend({ type: "bubble_body_click", index: adjustedBubbleIndex(b.index) }));
+        bindTap(card, () => wsSend({ type: "bubble_body_click", index: origIndex }));
       }
 
       if (useTail) {
@@ -3995,7 +4105,7 @@ button svg *,
           sp.className = "bubble-spacer";
           head.appendChild(sp);
         }
-        head.appendChild(makeBubbleMiniButtons(b, isCopied, fgSecondary, borderCol));
+        head.appendChild(makeBubbleMiniButtons(b, origIndex, isCopied, fgSecondary, borderCol));
         card.appendChild(head);
 
         if (b.text && b.text.trim()) {
@@ -4030,7 +4140,7 @@ button svg *,
         txt.style.color = fgPrimary;
         txt.textContent = b.text || "";
         row.appendChild(txt);
-        row.appendChild(makeBubbleMiniButtons(b, isCopied, fgSecondary, borderCol));
+        row.appendChild(makeBubbleMiniButtons(b, origIndex, isCopied, fgSecondary, borderCol));
         card.appendChild(row);
       }
 
@@ -4053,7 +4163,7 @@ button svg *,
           }
           btn.textContent = a.label;
           bindTap(btn, () => {
-            wsSend({ type: "bubble_action", index: adjustedBubbleIndex(b.index), actionId: a.id });
+            wsSend({ type: "bubble_action", index: origIndex, actionId: a.id });
           }, { stopPropagation: true });
           acts.appendChild(btn);
         }
@@ -4481,7 +4591,7 @@ button svg *,
       savedToken = "";
       pendingPin = "";
       pinDraft = "";
-      localStorage.removeItem(LS_TOKEN);
+      lsRemove(LS_TOKEN);
     }
     const finish = () => {
       flyOutTimer = null;
@@ -4493,8 +4603,14 @@ button svg *,
         ws = null;
       }
       wsStatus = "disconnected";
+      clearTimeout(optimisticPruneTimer);
+      optimisticDismissed = [];
+      optimisticCopied.clear();
+      resetPetFlyClass();
       if (unpair) {
         showPairingCard("", false);
+      } else {
+        loadCachedSleepFrame();
       }
       renderDisplay();
     };
@@ -4505,7 +4621,7 @@ button svg *,
       petCanvas.style.opacity = "";
       void petCanvas.offsetWidth;
       petCanvas.classList.add("fly-to-pc");
-      flyOutTimer = setTimeout(finish, 180);
+      flyOutTimer = setTimeout(finish, 210);
     } else {
       finish();
     }
@@ -4642,7 +4758,7 @@ button svg *,
       (v) => {
         unlockAudio();
         pwaSoundEnabled = v;
-        localStorage.setItem(LS_SOUND, v ? "1" : "0");
+        lsSet(LS_SOUND, v ? "1" : "0");
         renderSettingsBody();
         if (v) playChipSound("click", 75);
       }
@@ -4984,26 +5100,37 @@ button svg *,
   const isIosBrowser = /iPhone|iPad|iPod/i.test(navigator.userAgent);
   const isStandalone = !!window.navigator.standalone ||
     (window.matchMedia && window.matchMedia("(display-mode: standalone)").matches);
-  if (isIosBrowser && !isStandalone && !localStorage.getItem(LS_INSTALL_DISMISSED)) {
+  if (isIosBrowser && !isStandalone && !lsGet(LS_INSTALL_DISMISSED)) {
     $("installBanner").classList.remove("hidden");
     $("rotRoot").classList.add("has-install-banner");
   }
   bindTap($("installClose"), () => {
     $("installBanner").classList.add("hidden");
     $("rotRoot").classList.remove("has-install-banner");
-    localStorage.setItem(LS_INSTALL_DISMISSED, "1");
+    lsSet(LS_INSTALL_DISMISSED, "1");
     requestAnimationFrame(() => { drawPetStage(); drawVolumeCanvas(); });
   });
 
   window.addEventListener("resize", applyRotationLayout);
   window.addEventListener("orientationchange", () => setTimeout(applyRotationLayout, 60));
   document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) {
-      if (keepAwakeEnabled && !wakeLockSentinel && navigator.wakeLock && navigator.wakeLock.request) {
-        navigator.wakeLock.request("screen").then((s) => {
-          wakeLockSentinel = s;
-          s.addEventListener("release", () => { if (wakeLockSentinel === s) wakeLockSentinel = null; });
-        }).catch(() => {});
+    if (document.visibilityState === "visible" || !document.hidden) {
+      if (keepAwakeEnabled) {
+        if (!wakeLockSentinel && navigator.wakeLock && navigator.wakeLock.request) {
+          navigator.wakeLock.request("screen").then((lock) => {
+            if (!keepAwakeEnabled) {
+              try { lock.release(); } catch (_) {}
+              return;
+            }
+            wakeLockSentinel = lock;
+            lock.addEventListener("release", () => {
+              if (wakeLockSentinel === lock) wakeLockSentinel = null;
+            });
+          }).catch(() => {});
+        }
+        if (noSleepVideo && noSleepVideo.paused) {
+          noSleepVideo.play().catch(() => {});
+        }
       }
       if (shouldReconnect && savedToken && (!ws || ws.readyState === WebSocket.CLOSED)) {
         reconnectDelay = 1000;
@@ -5156,6 +5283,48 @@ mod tests {
         assert!(INDEX_HTML.contains("function startPetDropInFromTop("));
         assert!(INDEX_HTML.contains("reason === \"disabled\""));
         assert!(!INDEX_HTML.contains(".bubble-focus #normalBottom"));
+    }
+
+    #[test]
+    fn pwa_security_and_reliability_hardening_invariants() {
+        // Safe localStorage wrappers and zero raw localStorage calls outside wrappers
+        assert!(INDEX_HTML.contains("function lsGet(k)"));
+        assert!(INDEX_HTML.contains("function lsSet(k, v)"));
+        assert!(INDEX_HTML.contains("function lsRemove(k)"));
+        assert_eq!(
+            INDEX_HTML.matches("localStorage.").count(),
+            3,
+            "all localStorage accesses must go through lsGet/lsSet/lsRemove"
+        );
+
+        // disconnectToPc must reset .fly-to-pc and wait 210ms for the 200ms transition
+        let disc_start = INDEX_HTML
+            .find("function disconnectToPc(unpair)")
+            .expect("disconnectToPc");
+        let disc_end = INDEX_HTML[disc_start..]
+            .find("function renderSettingsBody()")
+            .expect("renderSettingsBody after disconnectToPc");
+        let disc_body = &INDEX_HTML[disc_start..disc_start + disc_end];
+        assert!(
+            disc_body.contains("resetPetFlyClass()"),
+            "disconnectToPc must clear .fly-to-pc after disconnect"
+        );
+        assert!(
+            disc_body.contains("setTimeout(finish, 210)"),
+            "disconnectToPc timeout must allow 200ms CSS transition to finish"
+        );
+
+        // inflateZlibPure: FDICT rejection, max output cap, oversubscribed Huffman check, Adler-32 check
+        assert!(INDEX_HTML.contains("zlib fdict"));
+        assert!(INDEX_HTML.contains("deflate max size"));
+        assert!(INDEX_HTML.contains("huffman oversubscribed"));
+        assert!(INDEX_HTML.contains("zlib adler mismatch"));
+        assert!(INDEX_HTML.contains("65521"));
+
+        // AudioContext closed-state recreation & KeepAwake async release guard
+        assert!(INDEX_HTML.contains("audioCtx.state === \"closed\""));
+        assert!(INDEX_HTML.contains("if (!keepAwakeEnabled)"));
+        assert!(INDEX_HTML.contains("noSleepVideo.paused"));
     }
 
     #[test]

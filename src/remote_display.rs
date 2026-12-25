@@ -9,10 +9,10 @@
 mod ios_pwa;
 
 use std::collections::hash_map::RandomState;
-use std::collections::VecDeque;
-use std::hash::{BuildHasher, Hash, Hasher};
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasher, Hash};
 use std::io::{Cursor, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,8 +20,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use flate2::{Compress, Compression, FlushCompress, Status};
 use serde::{Deserialize, Serialize};
 use tungstenite::protocol::frame::coding::CloseCode;
-use tungstenite::protocol::CloseFrame;
-use tungstenite::{accept, Message, WebSocket};
+use tungstenite::protocol::{CloseFrame, WebSocketConfig};
+use tungstenite::{accept_with_config, Message, WebSocket};
 
 use crate::events::{AppEvent, EventBus};
 use crate::skin_engine::Rgba;
@@ -35,13 +35,19 @@ const FRAME_MAGIC: u8 = 0x01;
 const FRAME_FLAG_SLEEP: u8 = 0x01;
 const MAX_CONCURRENT_CLIENTS: usize = 8;
 const MAX_HTTP_HEADER_BYTES: usize = 8192;
+const MAX_WS_INCOMING_BYTES: usize = 64 * 1024;
 const LOCAL_IP_CACHE_TTL: Duration = Duration::from_secs(20);
 const WORKER_STACK_SIZE: usize = 256 * 1024;
-const CLIENT_STACK_SIZE: usize = 1024 * 1024;
+const CLIENT_STACK_SIZE: usize = 256 * 1024;
+const PIN_MAX_ATTEMPTS: u32 = 5;
+const PIN_LOCKOUT_DURATION: Duration = Duration::from_secs(60);
+const PIN_IP_WINDOW: Duration = Duration::from_secs(60);
+const PIN_IP_MAP_CAP: usize = 64;
 const DEFAULT_DEVICE_NAME: &str = "External Display";
 
 static RNG_COUNTER: AtomicU64 = AtomicU64::new(1);
-static LOCAL_IP_CACHE: OnceLock<Mutex<Option<(Instant, Vec<String>)>>> = OnceLock::new();
+type LocalIpCache = OnceLock<Mutex<Option<(Instant, Vec<String>)>>>;
+static LOCAL_IP_CACHE: LocalIpCache = OnceLock::new();
 
 fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -129,6 +135,9 @@ struct SharedState {
     port: u16,
     pin: String,
     token: String,
+    failed_pin_attempts: u32,
+    pin_locked_until: Option<Instant>,
+    pin_failures_by_ip: HashMap<IpAddr, (u32, Instant)>,
     pc_name: String,
     skin_name: String,
     connected_device: Option<String>,
@@ -138,6 +147,72 @@ struct SharedState {
 impl SharedState {
     fn any_enabled(&self) -> bool {
         self.enabled || self.ios_pwa_enabled
+    }
+
+    fn is_pin_locked(&mut self, peer_ip: Option<IpAddr>, now: Instant) -> bool {
+        if let Some(until) = self.pin_locked_until {
+            if now < until {
+                return true;
+            }
+            self.pin_locked_until = None;
+        }
+        if let Some(ip) = peer_ip {
+            if let Some(&(count, window_start)) = self.pin_failures_by_ip.get(&ip) {
+                if now.duration_since(window_start) >= PIN_IP_WINDOW {
+                    self.pin_failures_by_ip.remove(&ip);
+                } else if count >= PIN_MAX_ATTEMPTS {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn record_pin_failure(&mut self, peer_ip: Option<IpAddr>, now: Instant) -> bool {
+        if let Some(ip) = peer_ip {
+            if !self.pin_failures_by_ip.contains_key(&ip)
+                && self.pin_failures_by_ip.len() >= PIN_IP_MAP_CAP
+            {
+                self.pin_failures_by_ip
+                    .retain(|_, (_, start)| now.duration_since(*start) < PIN_IP_WINDOW);
+                if self.pin_failures_by_ip.len() >= PIN_IP_MAP_CAP {
+                    if let Some(oldest_ip) = self
+                        .pin_failures_by_ip
+                        .iter()
+                        .min_by_key(|(_, (_, start))| *start)
+                        .map(|(&k, _)| k)
+                    {
+                        self.pin_failures_by_ip.remove(&oldest_ip);
+                    }
+                }
+            }
+            let entry = self.pin_failures_by_ip.entry(ip).or_insert((0, now));
+            if now.duration_since(entry.1) >= PIN_IP_WINDOW {
+                *entry = (1, now);
+            } else {
+                entry.0 = entry.0.saturating_add(1);
+            }
+        }
+
+        self.failed_pin_attempts = self.failed_pin_attempts.saturating_add(1);
+        if self.failed_pin_attempts >= PIN_MAX_ATTEMPTS {
+            self.pin_locked_until = Some(now + PIN_LOCKOUT_DURATION);
+            let old_pin = self.pin.clone();
+            let mut new_pin = generate_pin();
+            if new_pin == old_pin {
+                new_pin = generate_pin();
+            }
+            self.pin = new_pin;
+            self.failed_pin_attempts = 0;
+            return true;
+        }
+        false
+    }
+
+    fn clear_pin_lockout(&mut self) {
+        self.failed_pin_attempts = 0;
+        self.pin_locked_until = None;
+        self.pin_failures_by_ip.clear();
     }
 }
 
@@ -400,9 +475,9 @@ fn splitmix64(state: &mut u64) -> u64 {
 
 fn hash_random_state<T: Hash>(value: &T) -> u64 {
     let state = RandomState::new();
-    let mut hasher = state.build_hasher();
-    value.hash(&mut hasher);
-    hasher.finish()
+    
+    
+    state.hash_one(value)
 }
 
 fn rand_seed() -> u64 {
@@ -430,19 +505,87 @@ fn rand_seed() -> u64 {
         ^ addr.rotate_left(29)
 }
 
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn fill_os_random(buf: &mut [u8]) -> bool {
+    #[cfg(windows)]
+    {
+        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+        #[link(name = "bcrypt")]
+        extern "system" {
+            fn BCryptGenRandom(
+                h_algorithm: *mut std::ffi::c_void,
+                pb_buffer: *mut u8,
+                cb_buffer: u32,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        let Ok(len) = u32::try_from(buf.len()) else {
+            return false;
+        };
+        // SAFETY: `buf` is a valid mutable byte slice of length `len`; passing a null
+        // algorithm handle with `BCRYPT_USE_SYSTEM_PREFERRED_RNG` fills it from OS CSPRNG.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                len,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        status == 0
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            return f.read_exact(buf).is_ok();
+        }
+        false
+    }
+}
+
+fn fill_random_bytes(buf: &mut [u8]) {
+    if fill_os_random(buf) {
+        return;
+    }
+    let mut st = rand_seed();
+    for chunk in buf.chunks_mut(8) {
+        let val = (splitmix64(&mut st) ^ hash_random_state(&st)).to_le_bytes();
+        chunk.copy_from_slice(&val[..chunk.len()]);
+    }
+}
+
 pub fn generate_token() -> String {
-    let mut st1 = rand_seed();
-    let mut st2 = rand_seed();
-    let a = splitmix64(&mut st1) ^ hash_random_state(&st1);
-    let b = splitmix64(&mut st2) ^ hash_random_state(&st2);
-    format!("{a:016x}{b:016x}")
+    use std::fmt::Write as _;
+    let mut bytes = [0u8; 16];
+    fill_random_bytes(&mut bytes);
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
 }
 
 pub fn generate_pin() -> String {
-    let mut st = rand_seed().wrapping_add(0x55aa_33cc);
-    let mixed = splitmix64(&mut st) ^ hash_random_state(&st);
-    let num = mixed % 1_000_000;
-    format!("{num:06}")
+    const BOUND: u32 = 1_000_000;
+    const LIMIT: u32 = u32::MAX - (u32::MAX % BOUND);
+    let mut buf = [0u8; 4];
+    loop {
+        fill_random_bytes(&mut buf);
+        let v = u32::from_le_bytes(buf);
+        if v < LIMIT {
+            return format!("{:06}", v % BOUND);
+        }
+    }
 }
 
 fn fnv1a_bytes(bytes: &[u8]) -> u64 {
@@ -532,23 +675,39 @@ fn list_local_ipv4s_uncached() -> Vec<String> {
     unsafe {
         let mut size: u32 = 0;
         let _ = GetIpAddrTable(None, &mut size, false);
-        if size > 0 {
-            let mut buf = vec![0u8; size as usize];
-            let ptr = buf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
-            if GetIpAddrTable(Some(ptr), &mut size, false) == 0 {
+        let alloc_bytes = size as usize;
+        if alloc_bytes >= std::mem::size_of::<u32>() {
+            let mut aligned = vec![0u32; alloc_bytes.div_ceil(4)];
+            let ptr = aligned.as_mut_ptr() as *mut MIB_IPADDRTABLE;
+            let mut out_size = size;
+            if GetIpAddrTable(Some(ptr), &mut out_size, false) == 0 {
+                let byte_len =
+                    (out_size as usize).min(aligned.len() * std::mem::size_of::<u32>());
                 let count = (*ptr).dwNumEntries as usize;
                 let base = std::ptr::addr_of!((*ptr).table)
                     as *const windows::Win32::NetworkManagement::IpHelper::MIB_IPADDRROW_XP;
-                for i in 0..count {
-                    let row = *base.add(i);
-                    let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
-                    if !ip.is_loopback()
-                        && !ip.is_unspecified()
-                        && !ip.is_link_local()
-                        && !ips.contains(&ip)
-                        && ip.is_private()
-                    {
-                        ips.push(ip);
+                let offset_of_table =
+                    (base as usize).saturating_sub(aligned.as_ptr() as usize);
+                let row_size = std::mem::size_of::<
+                    windows::Win32::NetworkManagement::IpHelper::MIB_IPADDRROW_XP,
+                >();
+                if let Some(needed) = count
+                    .checked_mul(row_size)
+                    .and_then(|n| offset_of_table.checked_add(n))
+                {
+                    if needed <= byte_len {
+                        let rows = std::slice::from_raw_parts(base, count);
+                        for row in rows {
+                            let ip = Ipv4Addr::from(row.dwAddr.to_ne_bytes());
+                            if !ip.is_loopback()
+                                && !ip.is_unspecified()
+                                && !ip.is_link_local()
+                                && !ips.contains(&ip)
+                                && ip.is_private()
+                            {
+                                ips.push(ip);
+                            }
+                        }
                     }
                 }
             }
@@ -631,6 +790,9 @@ impl RemoteServerHandle {
             port: effective_port,
             pin,
             token: effective_token,
+            failed_pin_attempts: 0,
+            pin_locked_until: None,
+            pin_failures_by_ip: HashMap::new(),
             pc_name,
             skin_name,
             connected_device: None,
@@ -777,19 +939,22 @@ impl RemoteServerHandle {
 
     pub fn regenerate_pin(&self) -> String {
         let pin = generate_pin();
-        lock_unpoison(&self.shared).pin = pin.clone();
+        let mut st = lock_unpoison(&self.shared);
+        st.pin = pin.clone();
+        st.clear_pin_lockout();
         pin
     }
 
     pub fn unpair_and_reset(&self) -> (String, String) {
         let token = generate_token();
         let pin = generate_pin();
-        {
-            let mut st = lock_unpoison(&self.shared);
-            st.token = token.clone();
-            st.pin = pin.clone();
-        }
-        lock_unpoison(&self.outbox).kick_active = true;
+        let mut st = lock_unpoison(&self.shared);
+        st.token = token.clone();
+        st.pin = pin.clone();
+        st.clear_pin_lockout();
+        let mut ob = lock_unpoison(&self.outbox);
+        ob.kick_active = true;
+        ob.pending_sounds.clear();
         (token, pin)
     }
 
@@ -1017,7 +1182,7 @@ fn write_http_response(
     }
     if keep_alive {
         resp.push_str(&format!(
-            "Content-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=2, max=6\r\n\r\n",
+            "Content-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=3, max=12\r\n\r\n",
             body.len()
         ));
     } else {
@@ -1162,35 +1327,143 @@ fn handle_http_request(
     wrote && keep_alive
 }
 
-fn has_origin_header(header_text: &str) -> bool {
-    for line in header_text.split("\r\n").skip(1) {
-        if let Some((name, value)) = line.split_once(':') {
-            if name.trim().eq_ignore_ascii_case("origin") && !value.trim().is_empty() {
-                return true;
-            }
+fn format_socket_host(addr: SocketAddr, port: u16) -> String {
+    match addr.ip() {
+        IpAddr::V4(v4) => format!("{v4}:{port}"),
+        IpAddr::V6(v6) => format!("[{v6}]:{port}"),
+    }
+}
+
+fn is_allowed_local_host(host_hdr: &str, listen_port: u16) -> bool {
+    let host = host_hdr.trim();
+    if host.is_empty() {
+        return false;
+    }
+    let localhost_v4 = format!("127.0.0.1:{listen_port}");
+    let localhost_name = format!("localhost:{listen_port}");
+    let localhost_v6 = format!("[::1]:{listen_port}");
+    if host.eq_ignore_ascii_case(&localhost_v4)
+        || host.eq_ignore_ascii_case(&localhost_name)
+        || host.eq_ignore_ascii_case(&localhost_v6)
+    {
+        return true;
+    }
+    for ip in list_local_ipv4s() {
+        let candidate = format!("{ip}:{listen_port}");
+        if host.eq_ignore_ascii_case(&candidate) {
+            return true;
         }
     }
     false
 }
 
+fn is_allowed_local_host_with_addr(
+    host_hdr: &str,
+    local_addr: Option<SocketAddr>,
+    listen_port: u16,
+) -> bool {
+    let host = host_hdr.trim();
+    if host.is_empty() {
+        return false;
+    }
+    if is_allowed_local_host(host, listen_port) {
+        return true;
+    }
+    if let Some(addr) = local_addr {
+        let expected = format_socket_host(addr, listen_port);
+        if host.eq_ignore_ascii_case(&expected) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validates HTTP/WebSocket `Host` and optional `Origin` headers against local addresses.
+/// Returns `Ok(true)` if a valid local browser `Origin` was present, `Ok(false)` if `Origin`
+/// was absent (non-browser native client), or `Err(())` if `Host` or `Origin` is disallowed.
+fn validate_request_host_and_origin(
+    raw_headers: &str,
+    local_addr: Option<SocketAddr>,
+    listen_port: u16,
+) -> Result<bool, ()> {
+    let mut host_hdr: Option<&str> = None;
+    let mut origin_hdr: Option<&str> = None;
+
+    for line in raw_headers.split("\r\n").skip(1) {
+        if let Some((name, value)) = line.split_once(':') {
+            let key = name.trim();
+            if key.eq_ignore_ascii_case("host") {
+                if host_hdr.is_some() {
+                    return Err(());
+                }
+                host_hdr = Some(value.trim());
+            } else if key.eq_ignore_ascii_case("origin") {
+                if origin_hdr.is_some() {
+                    return Err(());
+                }
+                origin_hdr = Some(value.trim());
+            }
+        }
+    }
+
+    let Some(host) = host_hdr else {
+        return Err(());
+    };
+    if !is_allowed_local_host_with_addr(host, local_addr, listen_port) {
+        return Err(());
+    }
+
+    let Some(orig) = origin_hdr else {
+        return Ok(false);
+    };
+
+    let trimmed = orig.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return Err(());
+    }
+    if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+        return Err(());
+    }
+    let origin_host = &trimmed[7..];
+    if !is_allowed_local_host_with_addr(origin_host, local_addr, listen_port) {
+        return Err(());
+    }
+    Ok(true)
+}
+
 fn handle_tcp_client(handle: RemoteServerHandle, mut stream: TcpStream) {
     // On Windows (Winsock2), accepted sockets inherit non-blocking mode from the listener!
-    // Switch back to blocking mode so HTTP parsing, tungstenite::accept(), and timed reads work reliably.
+    // Switch back to blocking mode so HTTP parsing, tungstenite accept, and timed reads work reliably.
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-    const MAX_KEEPALIVE_REQUESTS: usize = 6;
+    let local_addr = stream.local_addr().ok();
+    let listen_port = local_addr
+        .map(|a| a.port())
+        .unwrap_or_else(|| lock_unpoison(&handle.shared).port);
+
+    const MAX_KEEPALIVE_REQUESTS: usize = 12;
+    const INITIAL_HEADER_DEADLINE: Duration = Duration::from_secs(5);
+    const KEEPALIVE_IDLE_DEADLINE: Duration = Duration::from_secs(3);
+
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
 
     for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
-        if req_idx > 0 {
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-        }
+        let deadline = Instant::now()
+            + if req_idx == 0 {
+                INITIAL_HEADER_DEADLINE
+            } else {
+                KEEPALIVE_IDLE_DEADLINE
+            };
         let mut header_end = find_header_end(&buf);
         while header_end.is_none() && buf.len() < MAX_HTTP_HEADER_BYTES {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return;
+            }
+            let _ = stream.set_read_timeout(Some(remaining.min(Duration::from_secs(2))));
             let max_read = (MAX_HTTP_HEADER_BYTES - buf.len()).min(tmp.len());
             match stream.read(&mut tmp[..max_read]) {
                 Ok(0) => return,
@@ -1199,6 +1472,14 @@ fn handle_tcp_client(handle: RemoteServerHandle, mut stream: TcpStream) {
                     header_end = find_header_end(&buf);
                 }
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(ref e)
+                    if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut =>
+                {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    continue;
+                }
                 Err(_) => return,
             }
         }
@@ -1220,11 +1501,26 @@ fn handle_tcp_client(handle: RemoteServerHandle, mut stream: TcpStream) {
         };
 
         let header_text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        let Ok(is_browser_origin) =
+            validate_request_host_and_origin(&header_text, local_addr, listen_port)
+        else {
+            let _ = write_http_response(
+                &mut stream,
+                "403 Forbidden",
+                None,
+                None,
+                &[],
+                b"",
+                false,
+                false,
+            );
+            return;
+        };
+
         if is_websocket_upgrade_headers(&header_text) {
-            let from_pwa_origin = has_origin_header(&header_text);
             let allowed = {
                 let st = lock_unpoison(&handle.shared);
-                st.any_enabled() && (!from_pwa_origin || st.ios_pwa_enabled)
+                st.any_enabled() && (!is_browser_origin || st.ios_pwa_enabled)
             };
             if !allowed {
                 let _ = write_http_response(
@@ -1239,13 +1535,15 @@ fn handle_tcp_client(handle: RemoteServerHandle, mut stream: TcpStream) {
                 );
                 return;
             }
-            handle_ws_stream(handle, PrefixedStream::new(buf, stream), from_pwa_origin);
+            handle_ws_stream(handle, PrefixedStream::new(buf, stream), is_browser_origin);
             return;
         }
 
         buf.drain(..end + 4);
-        let allow_keep_alive =
-            req_idx + 1 < MAX_KEEPALIVE_REQUESTS && client_wants_keep_alive(&header_text);
+        let active_clients = handle.active_client_handlers.load(Ordering::Acquire);
+        let allow_keep_alive = req_idx + 1 < MAX_KEEPALIVE_REQUESTS
+            && active_clients < MAX_CONCURRENT_CLIENTS.saturating_sub(2)
+            && client_wants_keep_alive(&header_text);
         if !handle_http_request(&handle, &mut stream, &header_text, allow_keep_alive) {
             return;
         }
@@ -1257,7 +1555,8 @@ fn handle_ws_client(handle: RemoteServerHandle, stream: TcpStream) {
     handle_tcp_client(handle, stream);
 }
 
-fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, from_pwa_origin: bool) {
+fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, is_browser_origin: bool) {
+    let peer_ip = stream.inner_ref().peer_addr().ok().map(|a| a.ip());
     let _ = stream
         .inner_ref()
         .set_read_timeout(Some(Duration::from_secs(5)));
@@ -1265,7 +1564,12 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, from_pwa
         .inner_ref()
         .set_write_timeout(Some(Duration::from_secs(2)));
 
-    let Ok(mut ws) = accept(stream) else {
+    let ws_cfg = WebSocketConfig {
+        max_message_size: Some(MAX_WS_INCOMING_BYTES),
+        max_frame_size: Some(MAX_WS_INCOMING_BYTES),
+        ..Default::default()
+    };
+    let Ok(mut ws) = accept_with_config(stream, Some(ws_cfg)) else {
         return;
     };
 
@@ -1299,71 +1603,143 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, from_pwa
         return;
     };
 
-    let (ok, device_name, token, pc_name) = {
-        let st = lock_unpoison(&handle.shared);
-        if !st.any_enabled() {
-            (false, String::new(), String::new(), st.pc_name.clone())
+    enum AuthDecision {
+        Accepted {
+            my_id: u64,
+            device_name: String,
+            token: String,
+            pc_name: String,
+        },
+        Rejected {
+            reason: &'static str,
+            close_disabled: bool,
+            pin_rotated: bool,
+        },
+    }
+
+    // Perform mode check, credential check, rate limiting, outbox reset, and active-client
+    // registration atomically under `shared` (then `outbox`) to eliminate auth/unpair TOCTOU.
+    let decision = {
+        let mut st = lock_unpoison(&handle.shared);
+        let is_pwa = is_browser_origin;
+        let mode_allowed = if is_pwa {
+            st.ios_pwa_enabled
         } else {
-            match parsed {
+            st.enabled
+        };
+
+        if !mode_allowed {
+            AuthDecision::Rejected {
+                reason: "disabled",
+                close_disabled: true,
+                pin_rotated: false,
+            }
+        } else {
+            let auth_res: Result<String, (&'static str, bool)> = match parsed {
                 ClientMsg::Pair { pin, device_name } => {
-                    let clean_pin: String = pin.chars().filter(|c| c.is_ascii_digit()).collect();
-                    let name = if device_name.trim().is_empty() {
-                        DEFAULT_DEVICE_NAME.to_string()
+                    let now = Instant::now();
+                    if st.is_pin_locked(peer_ip, now) {
+                        Err(("locked", false))
                     } else {
-                        device_name.trim().chars().take(48).collect()
-                    };
-                    (
-                        clean_pin == st.pin,
-                        name,
-                        st.token.clone(),
-                        st.pc_name.clone(),
-                    )
+                        let clean_pin: String =
+                            pin.chars().filter(|c| c.is_ascii_digit()).collect();
+                        if ct_eq(clean_pin.as_bytes(), st.pin.as_bytes()) {
+                            st.failed_pin_attempts = 0;
+                            st.pin_locked_until = None;
+                            if let Some(ip) = peer_ip {
+                                st.pin_failures_by_ip.remove(&ip);
+                            }
+                            let name = if device_name.trim().is_empty() {
+                                DEFAULT_DEVICE_NAME.to_string()
+                            } else {
+                                device_name.trim().chars().take(48).collect()
+                            };
+                            Ok(name)
+                        } else {
+                            let rotated = st.record_pin_failure(peer_ip, now);
+                            Err(("invalid_credentials", rotated))
+                        }
+                    }
                 }
                 ClientMsg::Auth {
                     token: t,
                     device_name,
                 } => {
-                    let name = if device_name.trim().is_empty() {
-                        DEFAULT_DEVICE_NAME.to_string()
+                    if ct_eq(t.as_bytes(), st.token.as_bytes()) {
+                        let name = if device_name.trim().is_empty() {
+                            DEFAULT_DEVICE_NAME.to_string()
+                        } else {
+                            device_name.trim().chars().take(48).collect()
+                        };
+                        Ok(name)
                     } else {
-                        device_name.trim().chars().take(48).collect()
-                    };
-                    (t == st.token, name, st.token.clone(), st.pc_name.clone())
+                        Err(("invalid_credentials", false))
+                    }
                 }
-                _ => (false, String::new(), String::new(), st.pc_name.clone()),
+                _ => Err(("invalid_credentials", false)),
+            };
+
+            match auth_res {
+                Ok(device_name) => {
+                    let my_id = handle.next_session_id.fetch_add(1, Ordering::AcqRel);
+                    handle.active_session_id.store(my_id, Ordering::Release);
+                    handle.connected.store(true, Ordering::Release);
+                    st.active_client_is_pwa = is_pwa;
+                    st.connected_device = Some(device_name.clone());
+                    {
+                        let mut ob = lock_unpoison(&handle.outbox);
+                        ob.kick_active = false;
+                        ob.pending_sounds.clear();
+                        // Enqueue cached snapshots for immediate first render
+                        ob.pending_state = ob.cached_state.clone();
+                        ob.pending_frame = ob.cached_frame.clone();
+                        ob.pending_hub = ob.cached_hub.clone();
+                    }
+                    AuthDecision::Accepted {
+                        my_id,
+                        device_name,
+                        token: st.token.clone(),
+                        pc_name: st.pc_name.clone(),
+                    }
+                }
+                Err((reason, pin_rotated)) => AuthDecision::Rejected {
+                    reason,
+                    close_disabled: false,
+                    pin_rotated,
+                },
             }
         }
     };
 
-    if !ok {
-        let _ = ws.send(Message::Text(
-            r#"{"type":"auth_err","reason":"invalid_credentials"}"#.to_string(),
-        ));
-        let _ = ws.close(None);
-        return;
-    }
-
-    // Validate mode eligibility BEFORE sending auth_ok, claiming active_session_id,
-    // or emitting ClientConnected/ClientDisconnected.
-    let (is_pwa, mode_allowed) = {
-        let st = lock_unpoison(&handle.shared);
-        let is_pwa = from_pwa_origin
-            || device_name.to_ascii_lowercase().contains("pwa")
-            || (!st.enabled && st.ios_pwa_enabled);
-        let allowed = if is_pwa {
-            st.ios_pwa_enabled
-        } else {
-            st.enabled
-        };
-        (is_pwa, allowed)
+    let (my_id, device_name, token, pc_name) = match decision {
+        AuthDecision::Accepted {
+            my_id,
+            device_name,
+            token,
+            pc_name,
+        } => (my_id, device_name, token, pc_name),
+        AuthDecision::Rejected {
+            reason,
+            close_disabled,
+            pin_rotated,
+        } => {
+            if pin_rotated {
+                crate::settings_ui::notify_remote_changed();
+            }
+            let _ = ws.send(Message::Text(format!(
+                r#"{{"type":"auth_err","reason":"{reason}"}}"#
+            )));
+            if close_disabled {
+                let _ = ws.close(Some(CloseFrame {
+                    code: CloseCode::Normal,
+                    reason: "disabled".into(),
+                }));
+            } else {
+                let _ = ws.close(None);
+            }
+            return;
+        }
     };
-    if !mode_allowed {
-        let _ = ws.close(Some(CloseFrame {
-            code: CloseCode::Normal,
-            reason: "disabled".into(),
-        }));
-        return;
-    }
 
     let ok_payload = serde_json::json!({
         "type": "auth_ok",
@@ -1372,25 +1748,13 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, from_pwa
         "protocolVersion": PROTOCOL_VERSION,
     });
     if ws.send(Message::Text(ok_payload.to_string())).is_err() {
-        return;
-    }
-
-    // Claim active session slot (any previous client exits gracefully)
-    let my_id = handle.next_session_id.fetch_add(1, Ordering::AcqRel);
-    handle.active_session_id.store(my_id, Ordering::Release);
-    handle.connected.store(true, Ordering::Release);
-    {
         let mut st = lock_unpoison(&handle.shared);
-        st.active_client_is_pwa = is_pwa;
-        st.connected_device = Some(device_name.clone());
-    }
-    {
-        let mut ob = lock_unpoison(&handle.outbox);
-        ob.kick_active = false;
-        // Enqueue cached snapshots for immediate first render
-        ob.pending_state = ob.cached_state.clone();
-        ob.pending_frame = ob.cached_frame.clone();
-        ob.pending_hub = ob.cached_hub.clone();
+        if handle.active_session_id.load(Ordering::Acquire) == my_id {
+            handle.connected.store(false, Ordering::Release);
+            st.connected_device = None;
+            st.active_client_is_pwa = false;
+        }
+        return;
     }
 
     handle
@@ -1414,13 +1778,18 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, from_pwa
     run_client_loop(&handle, &mut ws, my_id, &mut last_rx, &mut last_ping);
 
     // Clean up if we are still the active session
-    if handle.active_session_id.load(Ordering::Acquire) == my_id {
-        handle.connected.store(false, Ordering::Release);
-        {
-            let mut st = lock_unpoison(&handle.shared);
+    let emitted_disconnect = {
+        let mut st = lock_unpoison(&handle.shared);
+        if handle.active_session_id.load(Ordering::Acquire) == my_id {
+            handle.connected.store(false, Ordering::Release);
             st.connected_device = None;
             st.active_client_is_pwa = false;
+            true
+        } else {
+            false
         }
+    };
+    if emitted_disconnect {
         handle
             .bus
             .send(AppEvent::RemoteCommand(RemoteCommand::ClientDisconnected));
@@ -1644,7 +2013,7 @@ fn run_udp_discovery(handle: RemoteServerHandle) {
             }
 
             // Periodic broadcast every 1.6s using cached local IPv4 list (20s TTL)
-            if last_bcast.map_or(true, |t| t.elapsed() >= Duration::from_millis(1600)) {
+            if last_bcast.is_none_or(|t| t.elapsed() >= Duration::from_millis(1600)) {
                 last_bcast = Some(Instant::now());
                 if let Some(payload) = make_beacon() {
                     let _ = sock.send_to(&payload, ("255.255.255.255", DISCOVERY_UDP_PORT));
@@ -1836,12 +2205,20 @@ mod tests {
         let (hdr_404, _) = http_request(addr, "GET", "/missing");
         assert!(hdr_404.starts_with("HTTP/1.1 404 Not Found"));
 
-        // 4. WebSocket upgrade on the exact same port, with pre-auth Ping tolerance & neutral default name
+        // 4. WebSocket upgrade on the exact same port (PWA Origin), with pre-auth Ping tolerance & neutral default name
         let pin = lock_unpoison(&handle.shared).pin.clone();
         let stream = TcpStream::connect(addr).expect("connect ws on same port");
         let timeout = Duration::from_secs(5);
         stream.set_read_timeout(Some(timeout)).unwrap();
-        let (mut ws_client, _) = tungstenite::client(format!("ws://{addr}/"), stream).unwrap();
+        let mut ws_req = tungstenite::client::IntoClientRequest::into_client_request(
+            format!("ws://{addr}/"),
+        )
+        .unwrap();
+        ws_req.headers_mut().insert(
+            tungstenite::http::header::ORIGIN,
+            format!("http://{addr}").parse().unwrap(),
+        );
+        let (mut ws_client, _) = tungstenite::client(ws_req, stream).unwrap();
 
         // Pre-auth Ping should receive Pong without dropping the socket
         ws_client.send(Message::Ping(vec![7, 8, 9])).unwrap();
@@ -2085,7 +2462,15 @@ mod tests {
         let stream = TcpStream::connect(addr).unwrap();
         let timeout = Duration::from_secs(3);
         stream.set_read_timeout(Some(timeout)).unwrap();
-        let (mut client, _) = tungstenite::client(format!("ws://{addr}/"), stream).unwrap();
+        let mut ws_req = tungstenite::client::IntoClientRequest::into_client_request(
+            format!("ws://{addr}/"),
+        )
+        .unwrap();
+        ws_req.headers_mut().insert(
+            tungstenite::http::header::ORIGIN,
+            format!("http://{addr}").parse().unwrap(),
+        );
+        let (mut client, _) = tungstenite::client(ws_req, stream).unwrap();
         let pair = serde_json::json!({
             "type": "pair",
             "pin": pin,
@@ -2147,8 +2532,10 @@ mod tests {
             "rejected PWA WS reconnect must not emit ClientConnected/ClientDisconnected"
         );
 
-        // Subsequent PWA WS without Origin header (identified by deviceName) must also be closed
-        // as disabled before auth_ok and without emitting ClientConnected/ClientDisconnected!
+        // Non-browser client WITHOUT Origin header cannot bypass `enabled == false` by spoofing
+        // `deviceName` as PWA even when `ios_pwa_enabled == true`.
+        handle.set_enabled(false);
+        handle.set_ios_pwa_enabled(true);
         let listener3 = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let addr3 = listener3.local_addr().unwrap();
         let server3 = handle.clone();
@@ -2169,14 +2556,191 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
+        let err_msg = client3.read().unwrap();
+        let err_json: serde_json::Value =
+            serde_json::from_str(err_msg.to_text().unwrap()).unwrap();
+        assert_eq!(err_json["type"], "auth_err");
+        assert_eq!(err_json["reason"], "disabled");
         match client3.read() {
             Ok(Message::Close(Some(cf))) => assert_eq!(cf.reason, "disabled"),
-            other => panic!("expected Close(disabled) for disabled PWA reconnect, got {other:?}"),
+            other => panic!("expected Close(disabled) for disabled Android reconnect, got {other:?}"),
         }
         th3.join().unwrap();
         assert!(
             rx.try_recv().is_err(),
-            "disabled PWA reconnect must not emit ClientConnected/ClientDisconnected"
+            "rejected non-Origin client must not emit ClientConnected/ClientDisconnected"
         );
+    }
+
+    #[test]
+    fn pin_lockout_and_auto_rotation_after_five_failed_attempts() {
+        let (bus, _rx) = EventBus::new();
+        let handle = RemoteServerHandle::new(bus, true, 0, String::new(), "Test".into());
+        let initial_pin = lock_unpoison(&handle.shared).pin.clone();
+        let wrong_pin = if initial_pin == "000000" {
+            "999999"
+        } else {
+            "000000"
+        };
+        let timeout = Duration::from_secs(3);
+
+        let send_pair = |h: &RemoteServerHandle, pin_try: &str| -> serde_json::Value {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = h.clone();
+            let th = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handle_tcp_client(srv, stream);
+            });
+            let stream = TcpStream::connect(addr).unwrap();
+            stream.set_read_timeout(Some(timeout)).unwrap();
+            let (mut client, _) = tungstenite::client(format!("ws://{addr}/"), stream).unwrap();
+            client
+                .send(Message::Text(
+                    serde_json::json!({
+                        "type": "pair",
+                        "pin": pin_try,
+                        "deviceName": "Probe"
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let reply_msg = client.read().unwrap();
+            let reply: serde_json::Value =
+                serde_json::from_str(reply_msg.to_text().unwrap()).unwrap();
+            let _ = client.close(None);
+            th.join().unwrap();
+            reply
+        };
+
+        for attempt in 1..=5 {
+            let reply = send_pair(&handle, wrong_pin);
+            assert_eq!(
+                reply["type"], "auth_err",
+                "attempt {attempt} must fail with auth_err"
+            );
+            assert_eq!(
+                reply["reason"], "invalid_credentials",
+                "attempt {attempt} must report invalid_credentials"
+            );
+        }
+
+        let rotated_pin = {
+            let st = lock_unpoison(&handle.shared);
+            assert!(
+                st.pin_locked_until.is_some_and(|u| u > Instant::now()),
+                "PIN lockout must be active after 5 failed attempts"
+            );
+            assert_eq!(st.failed_pin_attempts, 0, "failed counter must reset after rotation");
+            assert_ne!(st.pin, initial_pin, "PIN must rotate automatically after 5 failures");
+            st.pin.clone()
+        };
+
+        // 6th attempt even with the newly rotated PIN must be immediately rejected as locked
+        let locked_reply = send_pair(&handle, &rotated_pin);
+        assert_eq!(locked_reply["type"], "auth_err");
+        assert_eq!(locked_reply["reason"], "locked");
+
+        // Explicit user PIN regeneration clears lockout so pairing works immediately
+        let fresh_pin = handle.regenerate_pin();
+        assert!(lock_unpoison(&handle.shared).pin_locked_until.is_none());
+        let ok_reply = send_pair(&handle, &fresh_pin);
+        assert_eq!(ok_reply["type"], "auth_ok");
+    }
+
+    #[test]
+    fn host_and_origin_validation_blocks_cross_origin_and_dns_rebinding() {
+        let port = 47831u16;
+        let local_lan = Some(SocketAddr::from(([192, 168, 77, 88], port)));
+
+        // Valid LAN Host + matching Origin -> Ok(true)
+        let req_valid_lan =
+            "GET / HTTP/1.1\r\nHost: 192.168.77.88:47831\r\nOrigin: http://192.168.77.88:47831\r\n";
+        assert_eq!(
+            validate_request_host_and_origin(req_valid_lan, local_lan, port),
+            Ok(true)
+        );
+
+        // Trailing slash + case-insensitive Origin -> Ok(true)
+        let req_valid_loopback =
+            "GET / HTTP/1.1\r\nHost: LOCALHOST:47831\r\nOrigin: HTTP://127.0.0.1:47831/\r\n";
+        assert_eq!(
+            validate_request_host_and_origin(req_valid_loopback, local_lan, port),
+            Ok(true)
+        );
+
+        // Android native client: Origin absent + valid Host -> Ok(false)
+        let req_android = "GET / HTTP/1.1\r\nHost: 192.168.77.88:47831\r\n";
+        assert_eq!(
+            validate_request_host_and_origin(req_android, local_lan, port),
+            Ok(false)
+        );
+
+        // Missing Host -> Err
+        let req_no_host = "GET / HTTP/1.1\r\nUser-Agent: test\r\n";
+        assert_eq!(
+            validate_request_host_and_origin(req_no_host, local_lan, port),
+            Err(())
+        );
+
+        // DNS rebinding / foreign Host -> Err
+        let req_bad_host = "GET / HTTP/1.1\r\nHost: evil.attacker.test:47831\r\n";
+        assert_eq!(
+            validate_request_host_and_origin(req_bad_host, local_lan, port),
+            Err(())
+        );
+
+        // Cross-site Origin -> Err
+        let req_evil_origin =
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:47831\r\nOrigin: https://attacker.test\r\n";
+        assert_eq!(
+            validate_request_host_and_origin(req_evil_origin, local_lan, port),
+            Err(())
+        );
+
+        // Wrong-port Origin -> Err
+        let req_wrong_port_origin =
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:47831\r\nOrigin: http://127.0.0.1:8080\r\n";
+        assert_eq!(
+            validate_request_host_and_origin(req_wrong_port_origin, local_lan, port),
+            Err(())
+        );
+
+        // Null Origin -> Err
+        let req_null_origin = "GET / HTTP/1.1\r\nHost: 127.0.0.1:47831\r\nOrigin: null\r\n";
+        assert_eq!(
+            validate_request_host_and_origin(req_null_origin, local_lan, port),
+            Err(())
+        );
+
+        // End-to-end TCP rejection on HTTP and WebSocket Upgrade with bad Host / cross-site Origin
+        let (bus, _rx) = EventBus::new();
+        let handle = RemoteServerHandle::new(bus, true, 0, String::new(), "Test".into());
+        lock_unpoison(&handle.shared).ios_pwa_enabled = true;
+
+        for raw_req in [
+            "GET / HTTP/1.1\r\nHost: attacker.test:47831\r\nConnection: close\r\n\r\n".to_string(),
+            "GET / HTTP/1.1\r\nHost: {ADDR}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://attacker.test\r\n\r\n".to_string(),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = handle.clone();
+            let th = std::thread::spawn(move || {
+                let (stream, _) = listener.accept().unwrap();
+                handle_tcp_client(srv, stream);
+            });
+            let mut s = TcpStream::connect(addr).unwrap();
+            s.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            let payload = raw_req.replace("{ADDR}", &addr.to_string());
+            s.write_all(payload.as_bytes()).unwrap();
+            let mut resp = Vec::new();
+            let _ = s.read_to_end(&mut resp);
+            let resp_str = String::from_utf8_lossy(&resp);
+            assert!(
+                resp_str.starts_with("HTTP/1.1 403 Forbidden"),
+                "expected 403 Forbidden, got: {resp_str}"
+            );
+            th.join().unwrap();
+        }
     }
 }
