@@ -20,6 +20,7 @@ pub(crate) enum Action {
     Half,
     Fit(u32),
     Webp,
+    MakeSkin,
     Trash,
     Cancel,
 }
@@ -49,6 +50,9 @@ pub(crate) fn options(paths: &[PathBuf], trash: bool) -> Vec<Action> {
             Action::Fit(1280),
             Action::Fit(1920),
         ]);
+        if paths.len() == 1 {
+            list.push(Action::MakeSkin);
+        }
     }
     if trash {
         list.push(Action::Trash);
@@ -82,6 +86,51 @@ impl DropMenu {
                 let ok = crate::watcher::set_clipboard_text(&text).is_ok();
                 bus.send(AppEvent::FileFeedback(labels::copied(lang, ok).into(), ok));
             }
+            Action::MakeSkin => {
+                static BUSY: AtomicBool = AtomicBool::new(false);
+                if BUSY.swap(true, Ordering::AcqRel) {
+                    bus.send(AppEvent::FileFeedback(labels::busy(lang).into(), false));
+                    return;
+                }
+                let sender = bus.clone();
+                let worker = std::thread::Builder::new()
+                    .name("image-to-skin".into())
+                    .spawn(move || {
+                        let result = std::panic::catch_unwind(|| {
+                            create_skin_from_dropped_image(&paths[0], lang)
+                        });
+                        BUSY.store(false, Ordering::Release);
+                        match result {
+                            Ok(Ok((saved_id, name))) => {
+                                sender.send(AppEvent::SkinsUpdated);
+                                sender.send(AppEvent::SkinActivated(saved_id));
+                                let msg = match lang {
+                                    Lang::Ru => format!("Скин «{name}» создан из картинки и надет!"),
+                                    Lang::En => format!("Skin \"{name}\" created from image and equipped!"),
+                                };
+                                sender.send(AppEvent::FileFeedback(msg, true));
+                            }
+                            Ok(Err(msg)) => {
+                                sender.send(AppEvent::FileFeedback(msg, false));
+                            }
+                            Err(_) => {
+                                sender.send(AppEvent::FileFeedback(
+                                    crate::i18n::tr(
+                                        lang,
+                                        "Не удалось создать скин из изображения.",
+                                        "Could not create a skin from this image.",
+                                    )
+                                    .into(),
+                                    false,
+                                ));
+                            }
+                        }
+                    });
+                if worker.is_err() {
+                    BUSY.store(false, Ordering::Release);
+                    bus.send(AppEvent::FileFeedback(labels::error(lang).into(), false));
+                }
+            }
             action => {
                 // A large batch must not multiply peak memory by spawning parallel decoders.
                 static BUSY: AtomicBool = AtomicBool::new(false);
@@ -107,6 +156,54 @@ impl DropMenu {
             }
         }
     }
+}
+
+fn create_skin_from_dropped_image(
+    path: &Path,
+    lang: Lang,
+) -> std::result::Result<(String, String), String> {
+    let meta = std::fs::metadata(path).map_err(|_| {
+        crate::i18n::tr(lang, "Не удалось открыть файл.", "Could not open file.").to_string()
+    })?;
+    if !meta.is_file() || meta.len() > 50 * 1024 * 1024 {
+        return Err(crate::i18n::tr(
+            lang,
+            "Файл слишком большой для создания скина.",
+            "File is too large to turn into a skin.",
+        )
+        .to_string());
+    }
+    let bytes = std::fs::read(path).map_err(|_| {
+        crate::i18n::tr(lang, "Не удалось прочитать файл.", "Could not read file.").to_string()
+    })?;
+    let (id_hint, name_hint) = crate::image_to_skin::hints_from_path(path, &bytes);
+    let cleaned_json = crate::image_to_skin::generate_skin_from_image_bytes(
+        &bytes,
+        &crate::image_to_skin::ImageSkinOptions {
+            id_hint: id_hint.clone(),
+            name_hint: name_hint.clone(),
+            face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
+        },
+    )
+    .map_err(|_| {
+        crate::i18n::tr(
+            lang,
+            "Не удалось собрать скин из этого изображения.",
+            "Could not build a skin from this image.",
+        )
+        .to_string()
+    })?;
+    let val = crate::skins::validate_skin_json(&cleaned_json);
+    let skin = val.skin.ok_or_else(|| {
+        crate::i18n::tr(
+            lang,
+            "Сгенерированный скин не прошёл проверку.",
+            "Generated skin failed validation.",
+        )
+        .to_string()
+    })?;
+    let saved_id = crate::storage::save_custom_skin(&skin.id, &val.cleaned_json)?;
+    Ok((saved_id, skin.name))
 }
 
 fn export_batch(paths: &[PathBuf], action: Action, lang: Lang) -> (String, bool) {
@@ -285,6 +382,8 @@ mod tests {
         ];
         assert!(use_menu(&photos));
         assert!(options(&photos, false).contains(&Action::Webp));
+        assert!(!options(&photos, false).contains(&Action::MakeSkin));
+        assert!(options(&["single.png".into()], false).contains(&Action::MakeSkin));
         assert!(!options(&photos, false).contains(&Action::Trash));
         assert_eq!(
             options(&["a.png".into(), "b.pdf".into()], true),

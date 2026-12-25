@@ -1641,8 +1641,23 @@ impl CompanionState {
             AppEvent::SkinsUpdated => {
                 self.reload_skin();
             }
-            // Sent by this struct after it has already applied the skin.
-            AppEvent::SkinActivated(_) => {}
+            // Sent either by this struct after applying a skin, or by a background worker (e.g. PNG-to-skin).
+            AppEvent::SkinActivated(id) => {
+                if self.settings.active_skin_id != id {
+                    self.settings.active_skin_id = id;
+                    let _ = storage::save_settings(&self.settings);
+                    self.reload_skin();
+                    if !is_builtin_skin(&self.settings.active_skin_id) {
+                        let newly = achievements::record_custom_skin_equipped(&mut self.achievements);
+                        self.handle_achievement_unlocks(newly);
+                    }
+                    if self.settings.dock_to_taskbar && self.last_wa.work.w > 0 {
+                        self.snap_to_taskbar(self.last_wa);
+                    }
+                    self.set_mood(CompanionMood::Excited, 5000);
+                    self.needs_redraw = true;
+                }
+            }
             AppEvent::AchievementsUpdated(data) => {
                 self.achievements = data;
                 self.needs_redraw = true;
