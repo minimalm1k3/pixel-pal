@@ -271,8 +271,6 @@ impl SettingsWindow {
         {
             self.studio_tex = None;
             self.wardrobe_tex = None;
-            self.anim_frames_since_sw_reset = 0;
-            self.reset_sw_renderer();
         }
         self.search = Search {
             target,

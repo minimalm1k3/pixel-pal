@@ -241,8 +241,10 @@ impl RadialMenuState {
             .clamp(94.0 * d, 152.0 * d),
         };
 
-        // Generous surface around pet center so buttons + tooltip never clip
-        let half_ext = (orbit_r + btn_r_base + 130.0 * d).ceil() as i32;
+        // Generous surface around pet center so buttons (including 5-button horizontal strip) + tooltip never clip
+        let half_ext = (orbit_r + btn_r_base + 130.0 * d)
+            .max(pet_half_w + btn_r_base * 2.0 + 4.0 * (btn_r_base * 2.35) + 40.0 * d)
+            .ceil() as i32;
         let sw = (half_ext * 2).max(220);
         let sh = (half_ext * 2).max(220);
 
@@ -306,27 +308,39 @@ impl RadialMenuState {
                 RadialSide::Left | RadialSide::Right => {
                     let dir = if self.side == RadialSide::Left { -1.0f32 } else { 1.0f32 };
                     let near_x = origin_x + dir * (pet_half_w + btn_r_base + 14.0 * d);
-                    // Balanced 2-column staggered layout: 3 inner buttons (0, 1, 2) + 2 outer buttons (3, 4)
-                    // vertically centered so the 5th button never juts out into a 3rd column.
                     let row_step = (btn_r_base * 2.40).ceil();
-                    let row_half = row_step * 0.5;
-                    let col_step = (btn_r_base * 2.18).ceil();
-                    let min_cy_work = min_local_y + row_step;
-                    let max_cy_work = (max_local_y - row_step).max(min_cy_work);
-                    let mut min_cy = min_cy_work;
-                    if let Some(ov_bottom_screen) = overlay_bottom_screen_y {
-                        let ov_bottom_local = (ov_bottom_screen - self.win_y) as f32;
-                        let clear_cy = ov_bottom_local + row_step + btn_r_base + 8.0 * d;
-                        min_cy = min_cy.max(clear_cy).min(max_cy_work);
-                    }
-                    let safe_cy = (origin_y + 6.0 * d).clamp(min_cy, max_cy_work);
-                    if i < 3 {
-                        let ty = safe_cy + (i as f32 - 1.0) * row_step;
-                        (near_x, ty)
+                    let ov_top_bound = overlay_bottom_screen_y
+                        .map(|y| ((y - self.win_y) as f32 + btn_r_base + 4.0 * d).max(min_local_y))
+                        .unwrap_or(min_local_y);
+                    let avail_h = max_local_y - ov_top_bound;
+                    if overlay_bottom_screen_y.is_some() && avail_h < row_step * 2.1 {
+                        // Pet is near/docked on the taskbar with a top overlay (Mini-Player / bubble):
+                        // arrange all 5 buttons in a sleek horizontal row beside the pet inside [ov_top_bound, max_local_y].
+                        let cy = if ov_top_bound <= max_local_y {
+                            (ov_top_bound + max_local_y) * 0.5
+                        } else {
+                            max_local_y
+                        };
+                        let step_x = (btn_r_base * 2.32).ceil();
+                        let tx = near_x + dir * (i as f32) * step_x;
+                        (tx, cy)
                     } else {
-                        let tx = near_x + dir * col_step;
-                        let ty = safe_cy + if i == 3 { -row_half } else { row_half };
-                        (tx, ty)
+                        // Balanced 2-column staggered layout: 3 inner buttons (0, 1, 2) + 2 outer buttons (3, 4)
+                        // vertically centered so the 5th button never juts out into a 3rd column.
+                        let row_half = row_step * 0.5;
+                        let col_step = (btn_r_base * 2.18).ceil();
+                        let min_cy_work = min_local_y + row_step;
+                        let max_cy_work = (max_local_y - row_step).max(min_cy_work);
+                        let min_cy = (ov_top_bound + row_step).max(min_cy_work).min(max_cy_work);
+                        let safe_cy = (origin_y + 6.0 * d).clamp(min_cy, max_cy_work);
+                        if i < 3 {
+                            let ty = safe_cy + (i as f32 - 1.0) * row_step;
+                            (near_x, ty)
+                        } else {
+                            let tx = near_x + dir * col_step;
+                            let ty = safe_cy + if i == 3 { -row_half } else { row_half };
+                            (tx, ty)
+                        }
                     }
                 }
                 RadialSide::Top | RadialSide::Bottom => {
@@ -697,6 +711,98 @@ fn side_layout_uses_two_columns_and_clears_persistent_overlay_above() {
                 top_screen >= overlay_bottom as f32,
                 "{side:?} button top ({top_screen}) overlapped persistent overlay bottom ({overlay_bottom})"
             );
+        }
+    }
+}
+
+#[test]
+fn taskbar_docked_pet_with_mini_player_uses_horizontal_strip_with_zero_overlap() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+    }
+    let ctx = D2dContext::new().unwrap();
+    let mut surf = LayeredSurface::new(&ctx, 320, 320).unwrap();
+    let area = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+    let wa = MonitorWorkArea {
+        monitor: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+        work: area,
+    };
+
+    // Bottom-right taskbar-docked pet + Mini-Player rect right above its head
+    let cases = [
+        (
+            RadialSide::Left,
+            (1855, 995, 1805, 950, 1905, 1040),
+            (1680.0f32, 892.0f32, 1912.0f32, 958.0f32),
+            964,
+        ),
+        (
+            RadialSide::Right,
+            (65, 995, 15, 950, 115, 1040),
+            (8.0f32, 892.0f32, 240.0f32, 958.0f32),
+            964,
+        ),
+    ];
+
+    for (expected_side, pet_bounds, (mp_l, mp_t, mp_r, mp_b), ov_bot) in cases {
+        let mut menu = RadialMenuState {
+            progress: 1.0,
+            ..Default::default()
+        };
+        menu.render(
+            &ctx,
+            &mut surf,
+            pet_bounds,
+            wa,
+            1.0,
+            Lang::En,
+            false,
+            true,
+            false,
+            true,
+            false,
+            Some(ov_bot),
+        )
+        .unwrap();
+        let _ = surf.end_draw_to_dib();
+        assert_eq!(menu.side, expected_side);
+        assert_eq!(menu.hits.len(), 5);
+
+        let y0 = menu.hits[0].cy;
+        for (i, h) in menu.hits.iter().enumerate() {
+            assert!(
+                (h.cy - y0).abs() <= 1.0,
+                "{expected_side:?} button {i} must lie on the same horizontal row"
+            );
+            assert!(
+                h.cx - h.radius >= 0.0 && h.cx + h.radius <= menu.win_w as f32,
+                "{expected_side:?} button {i} clipped horizontally outside surface"
+            );
+            let bx = menu.win_x as f32 + h.cx;
+            let by = menu.win_y as f32 + h.cy;
+            let closest_x = bx.clamp(mp_l, mp_r);
+            let closest_y = by.clamp(mp_t, mp_b);
+            let dist = (bx - closest_x).hypot(by - closest_y);
+            assert!(
+                dist >= h.radius,
+                "{expected_side:?} button {i} intersects Mini-Player (dist={dist:.1}, r={:.1})",
+                h.radius
+            );
+            assert!(
+                by + h.radius <= 1040.0,
+                "{expected_side:?} button {i} exceeds work_bottom (bottom={:.1})",
+                by + h.radius
+            );
+            for (j, prev) in menu.hits[..i].iter().enumerate() {
+                assert!(
+                    (h.cx - prev.cx).hypot(h.cy - prev.cy) >= h.radius + prev.radius - 0.5,
+                    "{expected_side:?} buttons {i} and {j} overlap"
+                );
+            }
         }
     }
 }

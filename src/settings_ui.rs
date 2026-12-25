@@ -7,6 +7,8 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+#[cfg(windows)]
+use std::time::Duration;
 use std::time::Instant;
 
 use egui::{
@@ -23,8 +25,8 @@ use windows::Win32::Foundation::{BOOL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, W
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, SetDIBitsToDevice, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
-    DIB_RGB_COLORS, PAINTSTRUCT,
+    BeginPaint, EndPaint, InvalidateRect, SetDIBitsToDevice, UpdateWindow, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, PAINTSTRUCT,
 };
 #[cfg(windows)]
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -312,12 +314,14 @@ struct SettingsWindow {
 
     ctx: Context,
     sw: EguiSoftwareRender,
-    anim_frames_since_sw_reset: u32,
     fb: Vec<[u8; 4]>,
     width: usize,
     height: usize,
     dpi_scale: f32,
     last_dark_titlebar: Option<bool>,
+    last_visuals_dark: Option<bool>,
+    #[cfg(windows)]
+    last_present_at: Instant,
     start_time: Instant,
     pending_events: Vec<Event>,
     pending_dialog: Option<PendingFileDialog>,
@@ -771,8 +775,9 @@ pub fn open_or_focus(
         let ctx = Context::default();
         install_fonts(&ctx, quick || is_files);
         let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
-            .with_caching(true)
-            .with_allow_raster_opt(true);
+            .with_caching(false)
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
 
         let skins = if quick { vec![] } else { load_all_skins() };
         let active_skin = skins
@@ -801,12 +806,14 @@ pub fn open_or_focus(
             remote_qr_ios,
             ctx,
             sw,
-            anim_frames_since_sw_reset: 0,
             fb: vec![[39, 30, 21, 255]; w * h],
             width: w,
             height: h,
             dpi_scale,
             last_dark_titlebar: None,
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now() - Duration::from_secs(1),
             start_time: Instant::now(),
             pending_events: Vec::new(),
             pending_dialog: None,
@@ -2018,12 +2025,6 @@ impl SettingsWindow {
         self.last_synced_scale = self.settings.scale;
     }
 
-    fn reset_sw_renderer(&mut self) {
-        self.sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
-            .with_caching(true)
-            .with_allow_raster_opt(true);
-    }
-
     fn commit_settings(&mut self) {
         self.sync_live_desktop_fields(false);
         self.settings.clamp_fields();
@@ -2277,18 +2278,8 @@ impl SettingsWindow {
         }
         if self.tab == SettingsTab::Studio {
             self.update_studio_preview();
-            self.anim_frames_since_sw_reset += 1;
-            if self.anim_frames_since_sw_reset >= 120 {
-                self.anim_frames_since_sw_reset = 0;
-                self.reset_sw_renderer();
-            }
         } else if self.tab == SettingsTab::Wardrobe {
             self.update_wardrobe_preview();
-            self.anim_frames_since_sw_reset += 1;
-            if self.anim_frames_since_sw_reset >= 120 {
-                self.anim_frames_since_sw_reset = 0;
-                self.reset_sw_renderer();
-            }
         }
 
         let dark = self.tab == SettingsTab::Quick || self.is_dark();
@@ -2303,27 +2294,30 @@ impl SettingsWindow {
         }
         let pal = Palette::for_mode(dark);
 
-        let mut vis = if dark { Visuals::dark() } else { Visuals::light() };
-        vis.panel_fill = pal.bg;
-        vis.window_fill = pal.surface;
-        vis.extreme_bg_color = pal.field_bg;
-        vis.override_text_color = Some(pal.ink);
-        vis.weak_text_color = Some(pal.ink_muted);
-        vis.selection.bg_fill = pal.accent;
-        vis.selection.stroke = Stroke::new(1.0, pal.accent);
-        vis.widgets.noninteractive.bg_fill = pal.surface;
-        vis.widgets.noninteractive.bg_stroke = Stroke::NONE;
-        vis.widgets.inactive.bg_fill = pal.field_bg;
-        vis.widgets.inactive.bg_stroke = Stroke::NONE;
-        vis.widgets.inactive.corner_radius = CornerRadius::same(10);
-        vis.widgets.hovered.bg_fill = pal.field_bg_hover;
-        vis.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
-        vis.widgets.hovered.corner_radius = CornerRadius::same(10);
-        vis.widgets.active.bg_fill = pal.accent;
-        vis.widgets.active.bg_stroke = Stroke::NONE;
-        vis.widgets.active.corner_radius = CornerRadius::same(10);
-        vis.slider_trailing_fill = true;
-        self.ctx.set_visuals(vis);
+        if self.last_visuals_dark != Some(dark) {
+            let mut vis = if dark { Visuals::dark() } else { Visuals::light() };
+            vis.panel_fill = pal.bg;
+            vis.window_fill = pal.surface;
+            vis.extreme_bg_color = pal.field_bg;
+            vis.override_text_color = Some(pal.ink);
+            vis.weak_text_color = Some(pal.ink_muted);
+            vis.selection.bg_fill = pal.accent;
+            vis.selection.stroke = Stroke::new(1.0, pal.accent);
+            vis.widgets.noninteractive.bg_fill = pal.surface;
+            vis.widgets.noninteractive.bg_stroke = Stroke::NONE;
+            vis.widgets.inactive.bg_fill = pal.field_bg;
+            vis.widgets.inactive.bg_stroke = Stroke::NONE;
+            vis.widgets.inactive.corner_radius = CornerRadius::same(10);
+            vis.widgets.hovered.bg_fill = pal.field_bg_hover;
+            vis.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
+            vis.widgets.hovered.corner_radius = CornerRadius::same(10);
+            vis.widgets.active.bg_fill = pal.accent;
+            vis.widgets.active.bg_stroke = Stroke::NONE;
+            vis.widgets.active.corner_radius = CornerRadius::same(10);
+            vis.slider_trailing_fill = true;
+            self.ctx.set_visuals(vis);
+            self.last_visuals_dark = Some(dark);
+        }
 
         let logical_w = self.width as f32 / self.dpi_scale;
         let logical_h = self.height as f32 / self.dpi_scale;
@@ -2359,6 +2353,10 @@ impl SettingsWindow {
         self.sw
             .render(&mut buf_ref, &primitives, &out.textures_delta, out.pixels_per_point);
         self.dirty = std::mem::take(&mut self.search.repaint);
+        #[cfg(windows)]
+        {
+            self.last_present_at = Instant::now();
+        }
     }
 
     fn build_ui(&mut self, ui: &mut egui::Ui, pal: Palette) {
@@ -2694,143 +2692,146 @@ impl SettingsWindow {
             .spacing([12.0, 12.0])
             .show(ui, |ui| {
                 for (idx, rec) in skins_clone.iter().enumerate() {
-                    let tex = self.ensure_skin_thumb(rec);
-                    let active = self.settings.active_skin_id == rec.id;
-
                     let (rect, mut resp) =
                         ui.allocate_exact_size(Vec2::new(card_w, 174.0), Sense::click());
-                    resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
-                    let hovered = resp.hovered();
 
-                    // Top-right circular action buttons hit rects
-                    let exp_r = Rect::from_min_size(
-                        Pos2::new(rect.right() - 34.0, rect.top() + 8.0),
-                        Vec2::new(26.0, 26.0),
-                    );
-                    let card_r = Rect::from_min_size(
-                        Pos2::new(rect.right() - 64.0, rect.top() + 8.0),
-                        Vec2::new(26.0, 26.0),
-                    );
-                    let del_r = Rect::from_min_size(
-                        Pos2::new(rect.right() - 94.0, rect.top() + 8.0),
-                        Vec2::new(26.0, 26.0),
-                    );
-                    let ptr_pos = ui.ctx().pointer_hover_pos();
-                    let over_exp = ptr_pos.map(|p| exp_r.contains(p)).unwrap_or(false);
-                    let over_card = ptr_pos.map(|p| card_r.contains(p)).unwrap_or(false);
-                    let over_del = !rec.builtin && ptr_pos.map(|p| del_r.contains(p)).unwrap_or(false);
-                    if over_exp {
-                        resp = resp.on_hover_text(i18n::tr(lang, "Выгрузить .json", "Export .json"));
-                    } else if over_card {
-                        resp = resp.on_hover_text(i18n::tr(lang, "PNG-карточка (.card.png)", "PNG Card (.card.png)"));
-                    } else if over_del {
-                        resp = resp.on_hover_text(i18n::tr(lang, "Удалить скин", "Delete skin"));
-                    }
+                    if ui.is_rect_visible(rect) {
+                        let tex = self.ensure_skin_thumb(rec);
+                        let active = self.settings.active_skin_id == rec.id;
 
-                    let bg = if active {
-                        pal.accent_soft
-                    } else if hovered {
-                        pal.surface_hover
-                    } else {
-                        pal.surface
-                    };
-                    let p = ui.painter();
-                    p.rect_filled(rect, CornerRadius::same(16), bg);
-                    if active {
-                        p.rect_stroke(
-                            rect,
-                            CornerRadius::same(16),
-                            Stroke::new(2.0, pal.accent),
-                            StrokeKind::Inside,
+                        resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                        let hovered = resp.hovered();
+
+                        // Top-right circular action buttons hit rects
+                        let exp_r = Rect::from_min_size(
+                            Pos2::new(rect.right() - 34.0, rect.top() + 8.0),
+                            Vec2::new(26.0, 26.0),
                         );
-                    }
+                        let card_r = Rect::from_min_size(
+                            Pos2::new(rect.right() - 64.0, rect.top() + 8.0),
+                            Vec2::new(26.0, 26.0),
+                        );
+                        let del_r = Rect::from_min_size(
+                            Pos2::new(rect.right() - 94.0, rect.top() + 8.0),
+                            Vec2::new(26.0, 26.0),
+                        );
+                        let ptr_pos = ui.ctx().pointer_hover_pos();
+                        let over_exp = ptr_pos.map(|p| exp_r.contains(p)).unwrap_or(false);
+                        let over_card = ptr_pos.map(|p| card_r.contains(p)).unwrap_or(false);
+                        let over_del = !rec.builtin && ptr_pos.map(|p| del_r.contains(p)).unwrap_or(false);
+                        if over_exp {
+                            resp = resp.on_hover_text(i18n::tr(lang, "Выгрузить .json", "Export .json"));
+                        } else if over_card {
+                            resp = resp.on_hover_text(i18n::tr(lang, "PNG-карточка (.card.png)", "PNG Card (.card.png)"));
+                        } else if over_del {
+                            resp = resp.on_hover_text(i18n::tr(lang, "Удалить скин", "Delete skin"));
+                        }
 
-                    // Sprite thumbnail centered
-                    let img_rect = Rect::from_center_size(
-                        Pos2::new(rect.center().x, rect.top() + 66.0),
-                        Vec2::new(114.0, 100.0),
-                    );
-                    p.image(
-                        tex.id(),
-                        img_rect,
-                        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
+                        let bg = if active {
+                            pal.accent_soft
+                        } else if hovered {
+                            pal.surface_hover
+                        } else {
+                            pal.surface
+                        };
+                        let p = ui.painter();
+                        p.rect_filled(rect, CornerRadius::same(16), bg);
+                        if active {
+                            p.rect_stroke(
+                                rect,
+                                CornerRadius::same(16),
+                                Stroke::new(2.0, pal.accent),
+                                StrokeKind::Inside,
+                            );
+                        }
 
-                    // Name + Meta
-                    p.text(
-                        Pos2::new(rect.center().x, rect.bottom() - 36.0),
-                        egui::Align2::CENTER_CENTER,
-                        &rec.name,
-                        egui::FontId::proportional(14.0),
-                        pal.ink,
-                    );
-                    let meta = if rec.builtin {
-                        i18n::tr(lang, "Встроенный", "Built-in")
-                    } else {
-                        i18n::tr(lang, "Пользовательский", "Custom")
-                    };
-                    p.text(
-                        Pos2::new(rect.center().x, rect.bottom() - 17.0),
-                        egui::Align2::CENTER_CENTER,
-                        meta,
-                        egui::FontId::proportional(11.5),
-                        pal.ink_muted,
-                    );
+                        // Sprite thumbnail centered
+                        let img_rect = Rect::from_center_size(
+                            Pos2::new(rect.center().x, rect.top() + 66.0),
+                            Vec2::new(114.0, 100.0),
+                        );
+                        p.image(
+                            tex.id(),
+                            img_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
 
-                    // Circular Export JSON button
-                    p.circle_filled(
-                        exp_r.center(),
-                        13.0,
-                        if over_exp { pal.accent } else { pal.field_bg },
-                    );
-                    p.text(
-                        exp_r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "↓",
-                        egui::FontId::proportional(13.0),
-                        if over_exp { Color32::WHITE } else { pal.ink_secondary },
-                    );
+                        // Name + Meta
+                        p.text(
+                            Pos2::new(rect.center().x, rect.bottom() - 36.0),
+                            egui::Align2::CENTER_CENTER,
+                            &rec.name,
+                            egui::FontId::proportional(14.0),
+                            pal.ink,
+                        );
+                        let meta = if rec.builtin {
+                            i18n::tr(lang, "Встроенный", "Built-in")
+                        } else {
+                            i18n::tr(lang, "Пользовательский", "Custom")
+                        };
+                        p.text(
+                            Pos2::new(rect.center().x, rect.bottom() - 17.0),
+                            egui::Align2::CENTER_CENTER,
+                            meta,
+                            egui::FontId::proportional(11.5),
+                            pal.ink_muted,
+                        );
 
-                    // Circular PNG Trading Card button
-                    p.circle_filled(
-                        card_r.center(),
-                        13.0,
-                        if over_card { pal.accent } else { pal.field_bg },
-                    );
-                    p.text(
-                        card_r.center(),
-                        egui::Align2::CENTER_CENTER,
-                        "P",
-                        egui::FontId::monospace(11.5),
-                        if over_card { Color32::WHITE } else { pal.accent },
-                    );
-
-                    // Circular Delete button (custom skins only)
-                    if !rec.builtin {
+                        // Circular Export JSON button
                         p.circle_filled(
-                            del_r.center(),
+                            exp_r.center(),
                             13.0,
-                            if over_del { pal.danger } else { pal.danger_soft },
+                            if over_exp { pal.accent } else { pal.field_bg },
                         );
                         p.text(
-                            del_r.center(),
+                            exp_r.center(),
                             egui::Align2::CENTER_CENTER,
-                            "×",
-                            egui::FontId::proportional(14.0),
-                            if over_del { Color32::WHITE } else { pal.danger },
+                            "↓",
+                            egui::FontId::proportional(13.0),
+                            if over_exp { Color32::WHITE } else { pal.ink_secondary },
                         );
-                    }
 
-                    if resp.clicked() {
-                        if over_exp {
-                            export_skin = Some(rec.clone());
-                        } else if over_card {
-                            export_card_skin = Some(rec.clone());
-                        } else if over_del {
-                            ask_delete = Some((rec.id.clone(), rec.name.clone()));
-                        } else {
-                            clicked_skin = Some(rec.clone());
+                        // Circular PNG Trading Card button
+                        p.circle_filled(
+                            card_r.center(),
+                            13.0,
+                            if over_card { pal.accent } else { pal.field_bg },
+                        );
+                        p.text(
+                            card_r.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "P",
+                            egui::FontId::monospace(11.5),
+                            if over_card { Color32::WHITE } else { pal.accent },
+                        );
+
+                        // Circular Delete button (custom skins only)
+                        if !rec.builtin {
+                            p.circle_filled(
+                                del_r.center(),
+                                13.0,
+                                if over_del { pal.danger } else { pal.danger_soft },
+                            );
+                            p.text(
+                                del_r.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "×",
+                                egui::FontId::proportional(14.0),
+                                if over_del { Color32::WHITE } else { pal.danger },
+                            );
+                        }
+
+                        if resp.clicked() {
+                            if over_exp {
+                                export_skin = Some(rec.clone());
+                            } else if over_card {
+                                export_card_skin = Some(rec.clone());
+                            } else if over_del {
+                                ask_delete = Some((rec.id.clone(), rec.name.clone()));
+                            } else {
+                                clicked_skin = Some(rec.clone());
+                            }
                         }
                     }
 
@@ -5539,7 +5540,6 @@ impl SettingsWindow {
                             let next_tier = def.next_tier(lvl);
                             let preview_tier = next_tier.unwrap_or_else(|| def.tiers.last().unwrap());
                             let preview_item = achievements::item_by_id(preview_tier.reward);
-                            let tex = self.ensure_acc_thumb(preview_tier.reward, maxed);
                             let is_expanded = self.expanded_branch == Some(def.id);
 
                             let border = if is_expanded {
@@ -5562,17 +5562,20 @@ impl SettingsWindow {
                                     ui.vertical(|ui| {
                                         ui.horizontal(|ui| {
                                             let (pr, _) = ui.allocate_exact_size(Vec2::new(62.0, 56.0), Sense::hover());
-                                            ui.painter().rect_filled(
-                                                pr,
-                                                CornerRadius::same(10),
-                                                Color32::from_rgba_unmultiplied(15, 23, 42, 145),
-                                            );
-                                            ui.painter().image(
-                                                tex.id(),
-                                                pr,
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                                Color32::WHITE,
-                                            );
+                                            if ui.is_rect_visible(pr) {
+                                                let tex = self.ensure_acc_thumb(preview_tier.reward, maxed);
+                                                ui.painter().rect_filled(
+                                                    pr,
+                                                    CornerRadius::same(10),
+                                                    Color32::from_rgba_unmultiplied(15, 23, 42, 145),
+                                                );
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    pr,
+                                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            }
                                             ui.add_space(2.0);
                                             ui.allocate_ui_with_layout(
                                                 Vec2::new(title_w, 56.0),
@@ -5624,24 +5627,26 @@ impl SettingsWindow {
                                         let seg_gap = 4.0;
                                         let seg_w = ((inner_w - seg_gap * (segs.saturating_sub(1) as f32)) / segs as f32).max(12.0);
                                         let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 7.0), Sense::hover());
-                                        for (si, td) in def.tiers.iter().enumerate() {
-                                            let sx = bar_rect.min.x + si as f32 * (seg_w + seg_gap);
-                                            let sr = Rect::from_min_size(Pos2::new(sx, bar_rect.min.y), Vec2::new(seg_w, 7.0));
-                                            ui.painter().rect_filled(
-                                                sr,
-                                                CornerRadius::same(3),
-                                                Color32::from_rgba_unmultiplied(148, 163, 184, 52),
-                                            );
-                                            let [r, g, b] = td.tier.color_rgb();
-                                            let col = Color32::from_rgb(r, g, b);
-                                            if lvl >= td.tier.level() {
-                                                ui.painter().rect_filled(sr, CornerRadius::same(3), col);
-                                            } else if lvl + 1 == td.tier.level() {
-                                                let cur = def.metric_for_tier(&self.achievements.stats, td.tier);
-                                                let f = (cur as f32 / td.target.max(1) as f32).clamp(0.0, 1.0);
-                                                if f > 0.01 {
-                                                    let fr = Rect::from_min_size(sr.min, Vec2::new((sr.width() * f).max(4.0), 7.0));
-                                                    ui.painter().rect_filled(fr, CornerRadius::same(3), col.gamma_multiply(0.85));
+                                        if ui.is_rect_visible(bar_rect) {
+                                            for (si, td) in def.tiers.iter().enumerate() {
+                                                let sx = bar_rect.min.x + si as f32 * (seg_w + seg_gap);
+                                                let sr = Rect::from_min_size(Pos2::new(sx, bar_rect.min.y), Vec2::new(seg_w, 7.0));
+                                                ui.painter().rect_filled(
+                                                    sr,
+                                                    CornerRadius::same(3),
+                                                    Color32::from_rgba_unmultiplied(148, 163, 184, 52),
+                                                );
+                                                let [r, g, b] = td.tier.color_rgb();
+                                                let col = Color32::from_rgb(r, g, b);
+                                                if lvl >= td.tier.level() {
+                                                    ui.painter().rect_filled(sr, CornerRadius::same(3), col);
+                                                } else if lvl + 1 == td.tier.level() {
+                                                    let cur = def.metric_for_tier(&self.achievements.stats, td.tier);
+                                                    let f = (cur as f32 / td.target.max(1) as f32).clamp(0.0, 1.0);
+                                                    if f > 0.01 {
+                                                        let fr = Rect::from_min_size(sr.min, Vec2::new((sr.width() * f).max(4.0), 7.0));
+                                                        ui.painter().rect_filled(fr, CornerRadius::same(3), col.gamma_multiply(0.85));
+                                                    }
                                                 }
                                             }
                                         }
@@ -5860,11 +5865,6 @@ impl SettingsWindow {
                             let equipped = item
                                 .map(|it| achievements::equipped_in(&self.achievements, it.slot) == Some(it.id))
                                 .unwrap_or(false);
-                            let tex_opt = if unlocked {
-                                Some(self.ensure_acc_thumb(sec.reward, true))
-                            } else {
-                                None
-                            };
 
                             egui::Frame::NONE
                                 .fill(if equipped { pal.accent_soft } else { pal.field_bg })
@@ -5885,26 +5885,29 @@ impl SettingsWindow {
                                     ui.set_min_height(72.0);
                                     ui.horizontal(|ui| {
                                         let (pr, _) = ui.allocate_exact_size(Vec2::new(52.0, 48.0), Sense::hover());
-                                        ui.painter().rect_filled(
-                                            pr,
-                                            CornerRadius::same(10),
-                                            Color32::from_rgba_unmultiplied(15, 23, 42, 150),
-                                        );
-                                        if let Some(tex) = tex_opt {
-                                            ui.painter().image(
-                                                tex.id(),
+                                        if ui.is_rect_visible(pr) {
+                                            ui.painter().rect_filled(
                                                 pr,
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                                Color32::WHITE,
+                                                CornerRadius::same(10),
+                                                Color32::from_rgba_unmultiplied(15, 23, 42, 150),
                                             );
-                                        } else {
-                                            ui.painter().text(
-                                                pr.center(),
-                                                egui::Align2::CENTER_CENTER,
-                                                "???",
-                                                egui::FontId::proportional(14.0),
-                                                pal.ink_muted,
-                                            );
+                                            if unlocked {
+                                                let tex = self.ensure_acc_thumb(sec.reward, true);
+                                                ui.painter().image(
+                                                    tex.id(),
+                                                    pr,
+                                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                    Color32::WHITE,
+                                                );
+                                            } else {
+                                                ui.painter().text(
+                                                    pr.center(),
+                                                    egui::Align2::CENTER_CENTER,
+                                                    "???",
+                                                    egui::FontId::proportional(14.0),
+                                                    pal.ink_muted,
+                                                );
+                                            }
                                         }
                                         ui.add_space(4.0);
                                         ui.allocate_ui_with_layout(
@@ -6066,25 +6069,27 @@ impl SettingsWindow {
                     ui.vertical(|ui| {
                         ui.set_width(left_w);
                         let (pr, _) = ui.allocate_exact_size(Vec2::new(left_w, 196.0), Sense::hover());
-                        ui.painter().rect_filled(
-                            pr,
-                            CornerRadius::same(14),
-                            Color32::from_rgba_unmultiplied(15, 23, 42, 180),
-                        );
-                        ui.painter().rect_stroke(
-                            pr,
-                            CornerRadius::same(14),
-                            Stroke::new(1.0, pal.border),
-                            StrokeKind::Inside,
-                        );
-                        if let Some(ref tex) = self.wardrobe_tex {
-                            let img_r = Rect::from_center_size(pr.center(), Vec2::new(210.0_f32.min(left_w - 8.0), 184.0));
-                            ui.painter().image(
-                                tex.id(),
-                                img_r,
-                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                Color32::WHITE,
+                        if ui.is_rect_visible(pr) {
+                            ui.painter().rect_filled(
+                                pr,
+                                CornerRadius::same(14),
+                                Color32::from_rgba_unmultiplied(15, 23, 42, 180),
                             );
+                            ui.painter().rect_stroke(
+                                pr,
+                                CornerRadius::same(14),
+                                Stroke::new(1.0, pal.border),
+                                StrokeKind::Inside,
+                            );
+                            if let Some(ref tex) = self.wardrobe_tex {
+                                let img_r = Rect::from_center_size(pr.center(), Vec2::new(210.0_f32.min(left_w - 8.0), 184.0));
+                                ui.painter().image(
+                                    tex.id(),
+                                    img_r,
+                                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                    Color32::WHITE,
+                                );
+                            }
                         }
                         ui.add_space(10.0);
                         egui::Frame::NONE
@@ -7693,7 +7698,8 @@ unsafe fn panel_proc(
         WM_MOUSEMOVE => {
             let px = loword_i16(lparam.0);
             let py = hiword_i16(lparam.0);
-            slot.with(|c| {
+            let dragging = (wparam.0 & 0x0001) != 0;
+            let flush = slot.with(|c| {
                 if let Ok(mut guard) = c.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
                         if !win.tracking_mouse_leave {
@@ -7709,12 +7715,21 @@ unsafe fn panel_proc(
                         }
                         let pos = Pos2::new(px / win.dpi_scale, py / win.dpi_scale);
                         win.cursor_pos = pos;
-                        win.pending_events.push(Event::PointerMoved(pos));
+                        if let Some(Event::PointerMoved(prev)) = win.pending_events.last_mut() {
+                            *prev = pos;
+                        } else {
+                            win.pending_events.push(Event::PointerMoved(pos));
+                        }
                         win.dirty = true;
                         let _ = InvalidateRect(hwnd, None, false);
+                        return dragging && win.last_present_at.elapsed() >= Duration::from_millis(8);
                     }
                 }
+                false
             });
+            if flush {
+                let _ = UpdateWindow(hwnd);
+            }
             return LRESULT(0);
         }
         WM_MOUSELEAVE => {
@@ -7802,20 +7817,43 @@ unsafe fn panel_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) as u16) as i16 as f32 / 120.0;
-            slot.with(|c| {
+            let flush = slot.with(|c| {
                 if let Ok(mut guard) = c.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
-                        win.pending_events.push(Event::MouseWheel {
-                            unit: egui::MouseWheelUnit::Line,
-                            delta: Vec2::new(0.0, delta * 3.0),
-                            modifiers: current_modifiers(),
-                            phase: egui::TouchPhase::Move,
-                        });
+                        let mods = current_modifiers();
+                        let dy = delta * 3.0;
+                        let coalesced = matches!(
+                            win.pending_events.last_mut(),
+                            Some(Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Line,
+                                modifiers,
+                                ..
+                            }) if *modifiers == mods
+                        );
+                        if coalesced {
+                            if let Some(Event::MouseWheel { delta: prev, .. }) =
+                                win.pending_events.last_mut()
+                            {
+                                prev.y += dy;
+                            }
+                        } else {
+                            win.pending_events.push(Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Line,
+                                delta: Vec2::new(0.0, dy),
+                                modifiers: mods,
+                                phase: egui::TouchPhase::Move,
+                            });
+                        }
                         win.dirty = true;
                         let _ = InvalidateRect(hwnd, None, false);
+                        return win.last_present_at.elapsed() >= Duration::from_millis(8);
                     }
                 }
+                false
             });
+            if flush {
+                let _ = UpdateWindow(hwnd);
+            }
             return LRESULT(0);
         }
         WM_CHAR => {
@@ -7936,6 +7974,7 @@ unsafe fn panel_proc(
                             &bmi,
                             DIB_RGB_COLORS,
                         );
+                        win.last_present_at = Instant::now();
                     }
                 }
             });
@@ -8221,7 +8260,8 @@ mod tests {
         install_fonts(&ctx, false);
         let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
             .with_caching(false)
-            .with_allow_raster_opt(true);
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
 
         let mut settings = AppSettings::default();
         settings.theme = "dark".to_string();
@@ -8268,12 +8308,14 @@ mod tests {
             remote_qr_ios: false,
             ctx,
             sw,
-            anim_frames_since_sw_reset: 0,
             fb: vec![[39, 30, 21, 255]; w * h],
             width: w,
             height: h,
             dpi_scale: 1.0,
             last_dark_titlebar: Some(true),
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now(),
             start_time: Instant::now(),
             pending_events: Vec::new(),
             pending_dialog: None,
@@ -8594,8 +8636,9 @@ mod tests {
         let ctx_full = Context::default();
         install_fonts(&ctx_full, false);
         let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
-            .with_caching(true)
-            .with_allow_raster_opt(true);
+            .with_caching(false)
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
 
         let mut settings = AppSettings::default();
         settings.scale = 1.0;
@@ -8630,12 +8673,14 @@ mod tests {
             remote_qr_ios: true,
             ctx: ctx_full,
             sw,
-            anim_frames_since_sw_reset: 0,
             fb: vec![[0; 4]; 960 * 760],
             width: 960,
             height: 760,
             dpi_scale: 1.0,
             last_dark_titlebar: Some(true),
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now(),
             start_time: Instant::now(),
             pending_events: Vec::new(),
             pending_dialog: None,
@@ -8727,6 +8772,168 @@ mod tests {
         win.render_frame();
         assert!(win.fb.iter().any(|px| px != &win.fb[0]));
         assert!(win.qr_cache.as_ref().is_some_and(|(u, _)| u.starts_with("http://")));
+    }
+
+    #[test]
+    fn studio_and_wardrobe_survive_150_frames_and_tab_switches_without_blank_ui() {
+        let w = 840usize;
+        let h = 620usize;
+        let ctx = Context::default();
+        install_fonts(&ctx, false);
+        let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+            .with_caching(false)
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
+
+        let mut settings = AppSettings::default();
+        settings.theme = "dark".to_string();
+        settings.language = "en".to_string();
+        let (bus, _rx) = EventBus::new();
+        let remote = RemoteServerHandle::start(
+            bus.clone(),
+            false,
+            0,
+            "test_tok".to_string(),
+            "Clawd".to_string(),
+        );
+        let skins = load_all_skins();
+        let studio_compiled = skins.first().map(|r| CompiledSkin::compile(r.skin.clone()));
+
+        let mut win = SettingsWindow {
+            popup: Default::default(),
+            search: navigation::Search::new(),
+            personal: Default::default(),
+            #[cfg(windows)]
+            hwnd: HWND::default(),
+            #[cfg(target_os = "macos")]
+            hwnd: 0,
+            bus,
+            shared_settings: Arc::new(Mutex::new(settings.clone())),
+            preview_flag: Arc::new(AtomicBool::new(false)),
+            force_metrics_flag: Arc::new(AtomicBool::new(false)),
+            remote,
+            qr_cache: None,
+            remote_qr_ios: false,
+            ctx,
+            sw,
+            fb: vec![[0; 4]; w * h],
+            width: w,
+            height: h,
+            dpi_scale: 1.0,
+            last_dark_titlebar: Some(true),
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now(),
+            start_time: Instant::now(),
+            pending_events: Vec::new(),
+            pending_dialog: None,
+            cursor_pos: Pos2::ZERO,
+            cursor_icon: egui::CursorIcon::Default,
+            tracking_mouse_leave: false,
+            tab: SettingsTab::Studio,
+            settings,
+            last_synced_scale: 1.0,
+            achievements: AchievementsData::default(),
+            period: Default::default(),
+            daily_stats: DailyStatsData::default(),
+            skins,
+            skin_thumbs: HashMap::new(),
+            acc_thumbs: HashMap::new(),
+            expanded_branch: None,
+            wardrobe_compiled: None,
+            wardrobe_tex: None,
+            wardrobe_stage: PixelStage::new(),
+            studio_json: String::new(),
+            studio_mood: CompanionMood::Neutral,
+            studio_event: 0,
+            studio_variant: 0,
+            studio_since: 0.0,
+            studio_gesture: false,
+            studio_compiled,
+            studio_tex: None,
+            studio_stage: PixelStage::new(),
+            studio_errors: Vec::new(),
+            studio_warnings: Vec::new(),
+            delete_confirm_skin: None,
+            ignored_apps_text: String::new(),
+            local_drives: vec!["C:".to_string()],
+            last_metrics: None,
+            recording_hotkey: RecordingHotkey::None,
+            update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
+            toast: None,
+            dirty: false,
+        };
+
+        let pal = Palette::for_mode(true);
+        let bg_px = [pal.bg.b(), pal.bg.g(), pal.bg.r(), 255];
+        let surf_px = [pal.surface.b(), pal.surface.g(), pal.surface.r(), 255];
+
+        // Count text/icon pixels in the sidebar (x: 16..220, y: 80..520) and right-pane header
+        // (x: 260..800, y: 16..120), both strictly outside the Studio/Wardrobe preview boxes.
+        let count_ui_pixels = |win: &SettingsWindow| -> (usize, usize) {
+            let mut sidebar_non_surf = 0usize;
+            for y in 80..520 {
+                let row = y * win.width;
+                for x in 16..220 {
+                    let px = win.fb[row + x];
+                    if px != surf_px && px != bg_px {
+                        sidebar_non_surf += 1;
+                    }
+                }
+            }
+            let mut header_non_bg = 0usize;
+            for y in 16..120 {
+                let row = y * win.width;
+                for x in 260..800 {
+                    let px = win.fb[row + x];
+                    if px != bg_px {
+                        header_non_bg += 1;
+                    }
+                }
+            }
+            (sidebar_non_surf, header_non_bg)
+        };
+
+        // 155 consecutive frames on Studio (previously went blank after frame 120!)
+        for _ in 0..155 {
+            win.render_frame();
+        }
+        let (sb_studio, hdr_studio) = count_ui_pixels(&win);
+        assert!(
+            sb_studio > 500,
+            "Sidebar text/widgets must remain rendered after 155 Studio frames (got {sb_studio} px)"
+        );
+        assert!(
+            hdr_studio > 500,
+            "Studio header/tabs outside preview rect must remain rendered after 155 frames (got {hdr_studio} px)"
+        );
+
+        // Switch to Wardrobe and render 155 more consecutive frames
+        win.navigate(SettingsTab::Wardrobe, None);
+        for _ in 0..155 {
+            win.render_frame();
+        }
+        let (sb_wardrobe, hdr_wardrobe) = count_ui_pixels(&win);
+        assert!(
+            sb_wardrobe > 500,
+            "Sidebar text/widgets must remain rendered after 155 Wardrobe frames (got {sb_wardrobe} px)"
+        );
+        assert!(
+            hdr_wardrobe > 500,
+            "Wardrobe header/tabs outside preview rect must remain rendered after 155 frames (got {hdr_wardrobe} px)"
+        );
+
+        // Switch to Skins and General tabs and confirm text/UI still renders cleanly
+        for tab in [SettingsTab::Skins, SettingsTab::General] {
+            win.navigate(tab, None);
+            win.render_frame();
+            win.render_frame();
+            let (sb, hdr) = count_ui_pixels(&win);
+            assert!(
+                sb > 500 && hdr > 500,
+                "Tab {tab:?} must render text/UI cleanly after Studio/Wardrobe (sb={sb}, hdr={hdr})"
+            );
+        }
     }
 }
 

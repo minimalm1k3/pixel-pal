@@ -1371,8 +1371,7 @@ impl CompanionState {
     pub fn is_mini_player_visible(&self) -> bool {
         !self.hub_open
             && !self.has_visible_bubbles()
-            && !self.is_radial_active()
-            && (self.hovered_pet || self.hovered_ui)
+            && (self.hovered_pet || self.hovered_ui || self.hovered_radial || self.radial_bridge)
             && self.settings.mini_player_enabled
             && self.activity.has_media_session
             && !self.sleeping
@@ -7096,6 +7095,13 @@ impl CompanionState {
             above
         };
         self.overlay_below_pet = below;
+        if !below {
+            let bot_screen = self.win_y + (mp_y + mp_h + 6.0 * d).ceil() as i32;
+            self.last_top_overlay_bottom_y = Some(
+                self.last_top_overlay_bottom_y
+                    .map_or(bot_screen, |prev| prev.max(bot_screen)),
+            );
+        }
 
         let tail_x = win_w * 0.5 + (self.win_x - self.main_surface_x()) as f32;
         surf.draw_pixel_card(mp_x, mp_y, mp_w, mp_h, bg, border, shadow, Some(tail_x), below, d);
@@ -9590,16 +9596,19 @@ fn mini_player_hides_when_radial_is_active_and_bubble_pause_uses_unique_id() {
     assert!(!comp.is_radial_active());
     assert!(comp.is_mini_player_visible());
 
-    // Once radial becomes active (e.g. hovered_radial or radial_bridge or delay elapsed): mini-player hides!
+    // Once radial becomes active (hovered_radial, radial_bridge, or delay elapsed): mini-player STAYS visible!
     comp.hovered_radial = true;
     assert!(comp.is_radial_active());
-    assert!(!comp.is_mini_player_visible());
+    assert!(comp.is_mini_player_visible());
     comp.hovered_radial = false;
     comp.radial_bridge = true;
     assert!(comp.is_radial_active());
-    assert!(!comp.is_mini_player_visible());
-    comp.radial_bridge = false;
+    assert!(comp.is_mini_player_visible());
     comp.set_hovered_pet(false);
+    // Moving mouse across radial bridge / radial buttons still keeps mini-player alive
+    assert!(comp.is_mini_player_visible());
+    comp.radial_bridge = false;
+    assert!(!comp.is_mini_player_visible());
 
     // Bubble hover-pause uses unique bubble.id instead of Vec index
     let mut b1 = BubbleState::personal("First".into());
@@ -9619,6 +9628,117 @@ fn mini_player_hides_when_radial_is_active_and_bubble_pause_uses_unique_id() {
     assert_eq!(comp.bubbles[0].id, id_first);
     comp.set_bubble_hovered(false);
     assert!(comp.bubbles[0].expires_at.is_some(), "surviving bubble must still resume expiry by id");
+}
+
+#[test]
+fn mini_player_and_radial_menu_coexist_with_zero_overlap_on_taskbar_bottom_right() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+    }
+    let ctx = D2dContext::new().unwrap();
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    settings.dock_to_taskbar = true;
+    settings.mini_player_enabled = true;
+    settings.radial_hover_delay_ms = 0;
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+
+    let wa = MonitorWorkArea {
+        monitor: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 },
+        work: crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 },
+    };
+    comp.last_wa = wa;
+    let (_, max_x, _, max_y) = comp.drag_bounds(wa);
+    comp.win_x = max_x;
+    comp.win_y = max_y;
+    comp.bubbles.clear();
+    comp.activity.has_media_session = true;
+    comp.activity.media_title = "Pixel Beats".to_string();
+    comp.activity.media_artist = "Chiptune".to_string();
+    comp.activity.media_playing = true;
+    comp.set_hovered_pet(true);
+
+    assert!(comp.is_mini_player_visible());
+    assert!(comp.is_radial_active());
+
+    let mut main_surf = LayeredSurface::new(&ctx, comp.win_w, comp.main_surface_height()).unwrap();
+    comp.render_main(&ctx, &mut main_surf);
+    let _ = main_surf.end_draw_to_dib();
+
+    let mp_hz = comp
+        .hit_zones
+        .iter()
+        .find(|z| matches!(z.action, HitAction::MiniPlayerArea))
+        .expect("MiniPlayerArea hit zone must be drawn");
+    let surf_x = comp.main_surface_x() as f32;
+    let mp_left = surf_x + mp_hz.rect.x;
+    let mp_top = comp.win_y as f32 + mp_hz.rect.y;
+    let mp_right = mp_left + mp_hz.rect.w;
+    let mp_bottom = mp_top + mp_hz.rect.h;
+
+    assert!(comp.overlay_occupies_top(), "Mini-Player must occupy top on taskbar-docked pet");
+    let ov_bot = comp
+        .overlay_bottom_screen_y()
+        .expect("draw_mini_player must record last_top_overlay_bottom_y");
+    assert!(ov_bot as f32 >= mp_bottom, "overlay bottom ({ov_bot}) must clear mp_bottom ({mp_bottom})");
+
+    let mut radial = crate::radial_menu::RadialMenuState {
+        progress: 1.0,
+        ..Default::default()
+    };
+    let mut radial_surf = LayeredSurface::new(&ctx, 320, 320).unwrap();
+    radial
+        .render(
+            &ctx,
+            &mut radial_surf,
+            comp.pet_screen_bounds(),
+            wa,
+            1.0,
+            crate::i18n::Lang::En,
+            false,
+            true,
+            false,
+            comp.overlay_occupies_top(),
+            comp.overlay_occupies_bottom(),
+            comp.overlay_bottom_screen_y(),
+        )
+        .unwrap();
+    let _ = radial_surf.end_draw_to_dib();
+
+    assert_eq!(radial.hits.len(), 5);
+    assert_eq!(radial.side, crate::radial_menu::RadialSide::Left);
+
+    let work_bottom = (wa.work.y + wa.work.h) as f32;
+    for (i, h) in radial.hits.iter().enumerate() {
+        let bx = radial.win_x as f32 + h.cx;
+        let by = radial.win_y as f32 + h.cy;
+        let r = h.radius;
+        // Zero circle-AABB intersection with Mini-Player rect
+        let closest_x = bx.clamp(mp_left, mp_right);
+        let closest_y = by.clamp(mp_top, mp_bottom);
+        let dist = (bx - closest_x).hypot(by - closest_y);
+        assert!(
+            dist >= r,
+            "Radial button {i} at ({bx:.1},{by:.1},r={r:.1}) intersects Mini-Player ({mp_left:.1},{mp_top:.1}..{mp_right:.1},{mp_bottom:.1}), dist={dist:.1}"
+        );
+        assert!(
+            by + r <= work_bottom,
+            "Radial button {i} bottom ({:.1}) exceeds work_bottom ({work_bottom:.1})",
+            by + r
+        );
+        for (j, prev) in radial.hits[..i].iter().enumerate() {
+            let d_btn = (h.cx - prev.cx).hypot(h.cy - prev.cy);
+            assert!(
+                d_btn >= h.radius + prev.radius - 0.5,
+                "Radial buttons {i} and {j} overlap (dist={d_btn:.1})"
+            );
+        }
+    }
 }
 
 #[test]
