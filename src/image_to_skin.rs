@@ -135,7 +135,16 @@ pub fn generate_skin_from_image_bytes(
     if bytes.is_empty() {
         return Err("Empty image buffer".to_string());
     }
-    let decoded = image::load_from_memory(bytes)
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("Failed to read image format: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(64 * 1024 * 1024);
+    reader.limits(limits);
+    let decoded = reader
+        .decode()
         .map_err(|e| format!("Failed to decode image: {e}"))?
         .to_rgba8();
 
@@ -174,6 +183,7 @@ pub fn generate_skin_from_image_bytes(
     let src_h = y1 - y0 + 1;
 
     let (dst_w, dst_h, dst_fg, dst_rgb) = if opts.face_mode == FaceMode::ChibiFullBody
+        && src_h >= 12
         && src_h * 100 > src_w * 145
     {
         resample_chibi_full_body(&fg, &clean_rgb, &img, w, x0, y0, src_w, src_h)
@@ -266,10 +276,17 @@ pub fn generate_skin_from_image_bytes(
     let contour = measure_contour(&grid, cw, ch);
     let body_h = (contour.foot_y.saturating_sub(contour.top_y)).max(8);
 
-    let min_anchor_y = ch.saturating_sub(68).max(10);
-    let max_anchor_y = ch.saturating_sub(12).max(min_anchor_y);
-    let anchor_y = (contour.top_y + (body_h * 36) / 100).clamp(min_anchor_y, max_anchor_y);
-    let head_cx = contour.head_cx.clamp(6, cw.saturating_sub(7).max(6));
+    let max_valid_y = ch.saturating_sub(2).max(1);
+    let anchor_y = if ch >= 24 {
+        let min_anchor_y = ch.saturating_sub(68).max(10);
+        let max_anchor_y = ch.saturating_sub(12).max(min_anchor_y);
+        (contour.top_y + (body_h * 36) / 100).clamp(min_anchor_y, max_anchor_y)
+    } else {
+        (contour.top_y + contour.foot_y) / 2
+    }
+    .clamp(1, max_valid_y);
+    let max_valid_x = cw.saturating_sub(2).max(1);
+    let head_cx = contour.head_cx.clamp(1, max_valid_x);
 
     let eye_dx = ((contour.head_w as i32) * 22 / 100).clamp(10, 26);
     let eye_dy = -((body_h as i32) * 6 / 100).clamp(3, 12);
@@ -1127,9 +1144,10 @@ fn resample_chibi_full_body(
 ) -> (usize, usize, Vec<bool>, Vec<[u8; 3]>) {
     // Split full-body figure into head (0..24%), torso (24..62%), legs (62..100%)
     // and re-proportion to chibi (head ~48%, torso ~32%, legs ~20%).
-    let sh_head = (src_h * 24 / 100).max(2);
-    let sh_torso = (src_h * 38 / 100).max(2);
-    let sh_legs = src_h.saturating_sub(sh_head + sh_torso).max(2);
+    let sh_head = (src_h * 24 / 100).clamp(1, src_h.saturating_sub(2).max(1));
+    let sh_torso = (src_h * 38 / 100).clamp(1, src_h.saturating_sub(sh_head + 1).max(1));
+    let sh_legs = src_h.saturating_sub(sh_head + sh_torso).max(1);
+    debug_assert!(sh_head + sh_torso + sh_legs <= src_h);
 
     let dh_total = 90usize;
     let dh_head = 43usize; // ~48%
@@ -3055,5 +3073,70 @@ mod tests {
         .unwrap();
         let solid_val = validate_skin_json(&solid_json);
         assert!(solid_val.valid && solid_val.errors.is_empty() && solid_val.warnings.is_empty());
+    }
+
+    #[test]
+    fn tiny_chibi_vertical_bbox_and_wide_horizontal_sliver_do_not_panic() {
+        // 1. 4x4 PNG with 2x4 vertical foreground in ChibiFullBody (previously panicked on src_h < 6).
+        let mut tiny = RgbaImage::from_pixel(4, 4, Rgba([0, 0, 0, 0]));
+        for y in 0..4 {
+            for x in 1..3 {
+                tiny.put_pixel(x, y, Rgba([220, 80, 120, 255]));
+            }
+        }
+        let tiny_bytes = encode_png(&tiny);
+        let tiny_json = generate_skin_from_image_bytes(
+            &tiny_bytes,
+            &ImageSkinOptions {
+                id_hint: "tiny_chibi".to_string(),
+                name_hint: "Tiny Chibi".to_string(),
+                face_mode: FaceMode::ChibiFullBody,
+            },
+        )
+        .unwrap();
+        let tiny_val = validate_skin_json(&tiny_json);
+        assert!(
+            tiny_val.valid && tiny_val.errors.is_empty() && tiny_val.warnings.is_empty(),
+            "tiny chibi errors={:?} warnings={:?}",
+            tiny_val.errors,
+            tiny_val.warnings
+        );
+
+        // 2. 60x4 wide horizontal sliver PNG (60x1 foreground row -> ch = 7, anchor_y must stay <= ch - 2).
+        let mut sliver = RgbaImage::from_pixel(60, 4, Rgba([0, 0, 0, 0]));
+        for x in 0..60 {
+            sliver.put_pixel(x, 2, Rgba([60, 190, 255, 255]));
+        }
+        let sliver_bytes = encode_png(&sliver);
+        let sliver_json = generate_skin_from_image_bytes(
+            &sliver_bytes,
+            &ImageSkinOptions {
+                id_hint: "wide_sliver".to_string(),
+                name_hint: "Wide Sliver".to_string(),
+                face_mode: FaceMode::PreserveOriginal,
+            },
+        )
+        .unwrap();
+        let sliver_val = validate_skin_json(&sliver_json);
+        assert!(
+            sliver_val.valid && sliver_val.errors.is_empty() && sliver_val.warnings.is_empty(),
+            "sliver errors={:?} warnings={:?}",
+            sliver_val.errors,
+            sliver_val.warnings
+        );
+        let sliver_skin = sliver_val.skin.unwrap();
+        let fb = &sliver_skin.sprites["faceBase"];
+        let h = fb.frames.as_ref().unwrap()["base"].len() as i32;
+        let anchor = fb.anchor.unwrap();
+        assert!(
+            anchor[1] >= 1 && anchor[1] <= (h - 2).max(1),
+            "anchor_y {} out of range for height {}",
+            anchor[1],
+            h
+        );
+        let compiled = CompiledSkin::compile(Arc::new(sliver_skin));
+        let mut stage = PixelStage::new();
+        render_skin(&mut stage, &compiled, &RenderState::default());
+        assert!(stage.pixels.iter().any(|p| p.3 > 0));
     }
 }

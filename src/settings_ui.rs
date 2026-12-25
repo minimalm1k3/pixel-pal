@@ -3327,6 +3327,7 @@ impl SettingsWindow {
                 };
                 match crate::image_to_skin::generate_skin_from_image_bytes(&bytes, &opts) {
                     Ok(cleaned_json) => {
+                        crate::win_monitor::trim_process_memory();
                         self.imported_face_mode = new_mode;
                         self.apply_generated_image_skin(
                             cleaned_json,
@@ -3338,6 +3339,7 @@ impl SettingsWindow {
                         );
                     }
                     Err(e) => {
+                        crate::win_monitor::trim_process_memory();
                         self.set_toast(e);
                     }
                 }
@@ -7605,6 +7607,49 @@ fn run_pending_file_dialog(
             let Some(path) = picked else {
                 return;
             };
+            let meta_ok = std::fs::metadata(&path)
+                .map(|m| m.is_file() && m.len() <= 32 * 1024 * 1024);
+            match meta_ok {
+                Ok(false) => {
+                    slot.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(win) = guard.as_mut() {
+                                win.set_toast(i18n::tr(
+                                    lang,
+                                    "Файл слишком большой (макс. 32 МБ)",
+                                    "File is too large (max 32 MB)",
+                                ));
+                                win.dirty = true;
+                                #[cfg(windows)]
+                                unsafe {
+                                    let _ = InvalidateRect(win.hwnd, None, false);
+                                }
+                            }
+                        }
+                    });
+                    return;
+                }
+                Err(_) => {
+                    slot.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(win) = guard.as_mut() {
+                                win.set_toast(i18n::tr(
+                                    lang,
+                                    "Не удалось прочитать файл",
+                                    "Failed to read file",
+                                ));
+                                win.dirty = true;
+                                #[cfg(windows)]
+                                unsafe {
+                                    let _ = InvalidateRect(win.hwnd, None, false);
+                                }
+                            }
+                        }
+                    });
+                    return;
+                }
+                Ok(true) => {}
+            }
             let Ok(bytes) = std::fs::read(&path) else {
                 slot.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -7665,7 +7710,9 @@ fn run_pending_file_dialog(
                         name_hint: name_hint.clone(),
                         face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
                     };
-                    crate::image_to_skin::generate_skin_from_image_bytes(&bytes, &opts)
+                    let res = crate::image_to_skin::generate_skin_from_image_bytes(&bytes, &opts);
+                    crate::win_monitor::trim_process_memory();
+                    res
                         .map(|cleaned_json| ImportedKind::GeneratedFromImage {
                             id_hint,
                             name_hint,
@@ -7685,7 +7732,9 @@ fn run_pending_file_dialog(
                     name_hint: name_hint.clone(),
                     face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
                 };
-                crate::image_to_skin::generate_skin_from_image_bytes(&bytes, &opts)
+                let res = crate::image_to_skin::generate_skin_from_image_bytes(&bytes, &opts);
+                crate::win_monitor::trim_process_memory();
+                res
                     .map(|cleaned_json| ImportedKind::GeneratedFromImage {
                         id_hint,
                         name_hint,

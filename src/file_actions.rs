@@ -165,7 +165,7 @@ fn create_skin_from_dropped_image(
     let meta = std::fs::metadata(path).map_err(|_| {
         crate::i18n::tr(lang, "Не удалось открыть файл.", "Could not open file.").to_string()
     })?;
-    if !meta.is_file() || meta.len() > 50 * 1024 * 1024 {
+    if !meta.is_file() || meta.len() > 32 * 1024 * 1024 {
         return Err(crate::i18n::tr(
             lang,
             "Файл слишком большой для создания скина.",
@@ -192,7 +192,9 @@ fn create_skin_from_dropped_image(
             "Could not build a skin from this image.",
         )
         .to_string()
-    })?;
+    });
+    crate::win_monitor::trim_process_memory();
+    let cleaned_json = cleaned_json?;
     let val = crate::skins::validate_skin_json(&cleaned_json);
     let skin = val.skin.ok_or_else(|| {
         crate::i18n::tr(
