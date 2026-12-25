@@ -168,22 +168,30 @@ pub fn install_update(bus: &EventBus, download_url: String) -> Result<(), String
         let _ = fs::remove_file(&staged_exe);
         return Err("Downloaded file is too small or corrupted".to_string());
     }
-    let header = fs::read(&staged_exe).map_err(|e| e.to_string())?;
-    if header.len() < 2 || header[0] != b'M' || header[1] != b'Z' {
-        let _ = fs::remove_file(&staged_exe);
-        return Err("Downloaded file is not a valid Windows executable".to_string());
+    let mut mz = [0u8; 2];
+    {
+        use std::io::Read;
+        let mut f = fs::File::open(&staged_exe).map_err(|e| e.to_string())?;
+        if f.read_exact(&mut mz).is_err() || mz != [b'M', b'Z'] {
+            let _ = fs::remove_file(&staged_exe);
+            return Err("Downloaded file is not a valid Windows executable".to_string());
+        }
     }
 
     let script_path = std::env::temp_dir().join("pixel-pal-self-update.cmd");
     let exe_str = current_exe.to_string_lossy();
     let script = format!(
         "@echo off\r\n\
+         @chcp 65001 >nul\r\n\
          setlocal\r\n\
          for /L %%i in (1,1,20) do (\r\n\
            move /Y \"{staged_str}\" \"{exe_str}\" >nul 2>&1\r\n\
            if not errorlevel 1 goto launched\r\n\
            ping -n 2 127.0.0.1 >nul\r\n\
          )\r\n\
+         del \"{staged_str}\" >nul 2>&1\r\n\
+         del \"%~f0\" >nul 2>&1\r\n\
+         exit /b 1\r\n\
          :launched\r\n\
          start \"\" \"{exe_str}\"\r\n\
          del \"%~f0\" >nul 2>&1\r\n"

@@ -1,16 +1,31 @@
-//! Lightweight in-memory PCM chime synthesizer played via Win32 PlaySoundW.
+//! Lightweight in-memory PCM chime synthesizer + native custom notification sound playback.
+//! Windows uses PlaySoundW + Media Foundation (IMFSourceReader) with a pure-Rust PCM WAV fast path.
 //! Zero background audio threads and zero idle RAM.
 
 use std::f32::consts::TAU;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::SystemTime;
 #[cfg(windows)]
 use windows::core::PCWSTR;
 #[cfg(windows)]
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
 
 const SAMPLE_RATE: u32 = 22050;
+const MAX_CUSTOM_SOUND_SECS: usize = 15;
 
 static LAST_WAV: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+struct CachedCustomSound {
+    path: PathBuf,
+    modified: Option<SystemTime>,
+    file_len: u64,
+    sample_rate: u32,
+    channels: u16,
+    pcm_i16: Vec<i16>,
+}
+
+static CUSTOM_SOUND_CACHE: Mutex<Option<CachedCustomSound>> = Mutex::new(None);
 
 #[derive(Clone, Copy)]
 enum Wave {
@@ -137,8 +152,393 @@ fn build_wav(tones: &[Tone], volume: u32) -> Vec<u8> {
     wav
 }
 
+fn write_pcm_wav(dst: &mut Vec<u8>, sample_rate: u32, channels: u16, pcm_i16: &[i16], volume: u8) {
+    let ch = channels.clamp(1, 2);
+    let data_bytes = (pcm_i16.len() * 2) as u32;
+    let file_size = 36u32.saturating_add(data_bytes);
+    let byte_rate = sample_rate.saturating_mul(ch as u32).saturating_mul(2);
+    let block_align = ch * 2;
+    dst.clear();
+    dst.reserve((44 + data_bytes) as usize);
+    dst.extend_from_slice(b"RIFF");
+    dst.extend_from_slice(&file_size.to_le_bytes());
+    dst.extend_from_slice(b"WAVE");
+    dst.extend_from_slice(b"fmt ");
+    dst.extend_from_slice(&16u32.to_le_bytes());
+    dst.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    dst.extend_from_slice(&ch.to_le_bytes());
+    dst.extend_from_slice(&sample_rate.to_le_bytes());
+    dst.extend_from_slice(&byte_rate.to_le_bytes());
+    dst.extend_from_slice(&block_align.to_le_bytes());
+    dst.extend_from_slice(&16u16.to_le_bytes());
+    dst.extend_from_slice(b"data");
+    dst.extend_from_slice(&data_bytes.to_le_bytes());
+    let gain = volume.min(100) as f32 / 100.0;
+    for &s in pcm_i16 {
+        let scaled = ((s as f32) * gain).round().clamp(i16::MIN as f32, i16::MAX as f32) as i16;
+        dst.extend_from_slice(&scaled.to_le_bytes());
+    }
+}
+
+/// Fast pure-Rust decoder for standard 8-bit or 16-bit PCM `.wav` files (capped at 15 seconds).
+fn decode_pcm_wav_bytes(data: &[u8]) -> Option<(u32, u16, Vec<i16>)> {
+    if data.len() < 44 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut pos = 12usize;
+    let mut audio_fmt: u16 = 0;
+    let mut channels: u16 = 0;
+    let mut sample_rate: u32 = 0;
+    let mut bits_per_sample: u16 = 0;
+    let mut raw_data: Option<&[u8]> = None;
+
+    while pos + 8 <= data.len() {
+        let id = &data[pos..pos + 4];
+        let size = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().ok()?) as usize;
+        let payload_start = pos + 8;
+        let payload_end = payload_start.saturating_add(size).min(data.len());
+        if id == b"fmt " && payload_end - payload_start >= 16 {
+            let fmt = &data[payload_start..payload_end];
+            audio_fmt = u16::from_le_bytes([fmt[0], fmt[1]]);
+            channels = u16::from_le_bytes([fmt[2], fmt[3]]);
+            sample_rate = u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]);
+            bits_per_sample = u16::from_le_bytes([fmt[14], fmt[15]]);
+        } else if id == b"data" {
+            raw_data = Some(&data[payload_start..payload_end]);
+        }
+        // Chunks are word-aligned
+        pos = payload_start.saturating_add(size).saturating_add(size & 1);
+    }
+
+    if audio_fmt != 1
+        || !(1..=2).contains(&channels)
+        || !(8_000..=192_000).contains(&sample_rate)
+        || !matches!(bits_per_sample, 8 | 16)
+    {
+        return None;
+    }
+    let bytes = raw_data?;
+    let max_samples = (sample_rate as usize)
+        .saturating_mul(channels as usize)
+        .saturating_mul(MAX_CUSTOM_SOUND_SECS);
+    let mut pcm = Vec::new();
+    match bits_per_sample {
+        16 => {
+            let count = (bytes.len() / 2).min(max_samples);
+            pcm.reserve(count);
+            for chunk in bytes.chunks_exact(2).take(count) {
+                pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+        }
+        8 => {
+            let count = bytes.len().min(max_samples);
+            pcm.reserve(count);
+            for &b in bytes.iter().take(count) {
+                pcm.push(((b as i16) - 128) << 8);
+            }
+        }
+        _ => return None,
+    }
+    if pcm.is_empty() {
+        None
+    } else {
+        Some((sample_rate, channels, pcm))
+    }
+}
+
+#[cfg(windows)]
+fn decode_with_media_foundation(path: &Path) -> Result<(u32, u16, Vec<i16>), String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::Win32::Foundation::{S_FALSE, S_OK};
+    use windows::Win32::Media::MediaFoundation::{
+        IMFMediaType, IMFSourceReader, MFAudioFormat_PCM, MFCreateMediaType,
+        MFCreateSourceReaderFromURL, MFMediaType_Audio, MFShutdown, MFStartup,
+        MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_VERSION,
+        MFSTARTUP_LITE,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let com_owned = hr == S_OK || hr == S_FALSE;
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+        let _com = ComGuard(com_owned);
+
+        MFStartup(MF_VERSION, MFSTARTUP_LITE)
+            .map_err(|e| format!("MFStartup failed: {e}"))?;
+        struct MfGuard;
+        impl Drop for MfGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    let _ = MFShutdown();
+                }
+            }
+        }
+        let _mf = MfGuard;
+
+        let reader: IMFSourceReader = MFCreateSourceReaderFromURL(PCWSTR(wide.as_ptr()), None)
+            .map_err(|e| format!("Failed to open audio file: {e}"))?;
+        let _ = reader.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false);
+        reader
+            .SetStreamSelection(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32, true)
+            .map_err(|e| format!("No audio stream found: {e}"))?;
+
+        let partial: IMFMediaType =
+            MFCreateMediaType().map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
+        partial
+            .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+            .map_err(|e| e.to_string())?;
+        partial
+            .SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_PCM)
+            .map_err(|e| e.to_string())?;
+        partial
+            .SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16)
+            .map_err(|e| e.to_string())?;
+
+        reader
+            .SetCurrentMediaType(
+                MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                None,
+                &partial,
+            )
+            .map_err(|e| format!("Unsupported audio format: {e}"))?;
+
+        let actual: IMFMediaType = reader
+            .GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
+            .map_err(|e| format!("GetCurrentMediaType failed: {e}"))?;
+        let sample_rate = actual
+            .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+            .unwrap_or(44_100)
+            .clamp(8_000, 192_000);
+        let raw_channels = actual
+            .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+            .unwrap_or(1)
+            .max(1) as usize;
+        let out_channels: u16 = if raw_channels >= 2 { 2 } else { 1 };
+        let max_samples = (sample_rate as usize)
+            .saturating_mul(out_channels as usize)
+            .saturating_mul(MAX_CUSTOM_SOUND_SECS);
+
+        let mut pcm: Vec<i16> = Vec::new();
+        loop {
+            let mut flags = 0u32;
+            let mut sample_opt = None;
+            reader
+                .ReadSample(
+                    MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    None,
+                    Some(&mut sample_opt),
+                )
+                .map_err(|e| format!("ReadSample failed: {e}"))?;
+
+            if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
+                break;
+            }
+            let Some(sample) = sample_opt else {
+                continue;
+            };
+            let buf = sample
+                .ConvertToContiguousBuffer()
+                .map_err(|e| format!("ConvertToContiguousBuffer failed: {e}"))?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            let mut cur_len: u32 = 0;
+            buf.Lock(&mut ptr, None, Some(&mut cur_len))
+                .map_err(|e| format!("Buffer Lock failed: {e}"))?;
+
+            if !ptr.is_null() && cur_len >= 2 {
+                let bytes = std::slice::from_raw_parts(ptr, cur_len as usize);
+                if raw_channels == out_channels as usize {
+                    let rem = max_samples.saturating_sub(pcm.len());
+                    for chunk in bytes.chunks_exact(2).take(rem) {
+                        pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+                    }
+                } else {
+                    // Downmix >2 channels (e.g. 5.1) to stereo L/R
+                    let frame_bytes = raw_channels * 2;
+                    for frame in bytes.chunks_exact(frame_bytes) {
+                        if pcm.len() + 2 > max_samples {
+                            break;
+                        }
+                        let l = i16::from_le_bytes([frame[0], frame[1]]);
+                        let r = i16::from_le_bytes([frame[2], frame[3]]);
+                        pcm.push(l);
+                        pcm.push(r);
+                    }
+                }
+            }
+            let _ = buf.Unlock();
+            if pcm.len() >= max_samples {
+                break;
+            }
+        }
+
+        if pcm.is_empty() {
+            return Err("Audio file contains no decodable samples".to_string());
+        }
+        Ok((sample_rate, out_channels, pcm))
+    }
+}
+
+fn load_or_decode_custom_sound(path: &Path) -> Result<(u32, u16, Vec<i16>), String> {
+    let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read sound file: {e}"))?;
+    if !meta.is_file() {
+        return Err("Custom sound path is not a file".to_string());
+    }
+    let modified = meta.modified().ok();
+    let file_len = meta.len();
+    if file_len == 0 {
+        return Err("Audio file is empty".to_string());
+    }
+
+    if let Ok(cache) = CUSTOM_SOUND_CACHE.lock() {
+        if let Some(ref c) = *cache {
+            if c.path == path && c.modified == modified && c.file_len == file_len {
+                return Ok((c.sample_rate, c.channels, c.pcm_i16.clone()));
+            }
+        }
+    }
+
+    // Fast path for standard 8/16-bit PCM WAV files (<= 32 MB) without invoking Media Foundation.
+    let decoded = if file_len <= 32 * 1024 * 1024
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+    {
+        if let Ok(raw) = std::fs::read(path) {
+            if let Some(wav) = decode_pcm_wav_bytes(&raw) {
+                Ok(wav)
+            } else {
+                #[cfg(windows)]
+                {
+                    decode_with_media_foundation(path)
+                }
+                #[cfg(not(windows))]
+                {
+                    Err("Unsupported WAV encoding".to_string())
+                }
+            }
+        } else {
+            Err("Failed to read WAV file".to_string())
+        }
+    } else {
+        #[cfg(windows)]
+        {
+            decode_with_media_foundation(path)
+        }
+        #[cfg(not(windows))]
+        {
+            if let Ok(raw) = std::fs::read(path) {
+                decode_pcm_wav_bytes(&raw)
+                    .ok_or_else(|| "Unsupported audio format on this platform".to_string())
+            } else {
+                Err("Failed to read audio file".to_string())
+            }
+        }
+    }?;
+
+    if let Ok(mut cache) = CUSTOM_SOUND_CACHE.lock() {
+        *cache = Some(CachedCustomSound {
+            path: path.to_path_buf(),
+            modified,
+            file_len,
+            sample_rate: decoded.0,
+            channels: decoded.1,
+            pcm_i16: decoded.2.clone(),
+        });
+    }
+    Ok(decoded)
+}
+
+#[cfg(windows)]
+fn play_pcm_buffer(sample_rate: u32, channels: u16, pcm_i16: &[i16], volume: u8) {
+    if volume == 0 || pcm_i16.is_empty() {
+        return;
+    }
+    if let Ok(mut slot) = LAST_WAV.lock() {
+        unsafe {
+            let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
+        }
+        write_pcm_wav(&mut slot, sample_rate, channels, pcm_i16, volume);
+        let ptr = slot.as_ptr() as *const u16;
+        unsafe {
+            let _ = PlaySoundW(PCWSTR(ptr), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn play_pcm_buffer(sample_rate: u32, channels: u16, pcm_i16: &[i16], volume: u8) {
+    if volume == 0 || pcm_i16.is_empty() {
+        return;
+    }
+    let mut wav = Vec::new();
+    write_pcm_wav(&mut wav, sample_rate, channels, pcm_i16, volume);
+    unsafe {
+        extern "C" {
+            fn pal_sound(data: *const u8, len: usize);
+        }
+        pal_sound(wav.as_ptr(), wav.len());
+    }
+}
+
+/// Plays a notification sound: custom audio file if configured and decodable,
+/// otherwise falls back cleanly to the built-in 8-bit `SoundKind::Notify` chime.
+pub fn play_notification_sound(volume: u8, custom_path: &str) {
+    if volume == 0 {
+        return;
+    }
+    let trimmed = custom_path.trim();
+    if trimmed.is_empty() {
+        play_sound(SoundKind::Notify, volume as u32);
+        return;
+    }
+    let path = Path::new(trimmed);
+    if let Ok((sr, ch, pcm)) = load_or_decode_custom_sound(path) {
+        play_pcm_buffer(sr, ch, &pcm, volume);
+    } else {
+        play_sound(SoundKind::Notify, volume as u32);
+    }
+}
+
+/// Validates a custom notification audio file (populating the 1-entry cache) and previews it if `volume > 0`.
+pub fn validate_or_preview_custom_sound(path: &str, volume: u8) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Empty sound path".to_string());
+    }
+    let (sr, ch, pcm) = load_or_decode_custom_sound(Path::new(trimmed))?;
+    if volume > 0 {
+        play_pcm_buffer(sr, ch, &pcm, volume);
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 fn play_tones(volume: u32, tones: &[Tone]) {
+    if volume == 0 {
+        return;
+    }
     let wav = build_wav(tones, volume);
     if let Ok(mut slot) = LAST_WAV.lock() {
         // Stop any previous async memory sound before dropping its buffer.
@@ -185,6 +585,9 @@ impl SoundKind {
 }
 
 pub fn play_sound(kind: SoundKind, volume: u32) {
+    if volume == 0 {
+        return;
+    }
     match kind {
         SoundKind::Click => play_pet_chirp(volume),
         SoundKind::Notify => play_notification_pop(volume),
@@ -267,6 +670,9 @@ fn play_pet_chirp(volume: u32) {
 
 #[cfg(target_os = "macos")]
 fn play_tones(volume: u32, tones: &[Tone]) {
+    if volume == 0 {
+        return;
+    }
     let wav = build_wav(tones, volume);
     unsafe { extern "C" { fn pal_sound(data: *const u8, len: usize); }
         pal_sound(wav.as_ptr(), wav.len());
@@ -318,5 +724,40 @@ mod tests {
         assert!(peak(100) > 0);
         assert_eq!(peak(50), peak(100) / 2);
         assert_eq!(peak(0), 0);
+    }
+
+    #[test]
+    fn custom_pcm_wav_decodes_caches_and_scales_volume() {
+        let tone = [Tone::fixed(523.25, 0., 0.08, Wave::Sine, 0.5)];
+        let wav = build_wav(&tone, 100);
+        let dir = crate::storage::data_dir().unwrap();
+        let file = dir.join("test_custom_notify.wav");
+        std::fs::write(&file, &wav).unwrap();
+
+        let (sr, ch, pcm) = load_or_decode_custom_sound(&file).expect("decode wav");
+        assert_eq!(sr, SAMPLE_RATE);
+        assert_eq!(ch, 1);
+        assert!(!pcm.is_empty());
+
+        // Validation with volume=0 validates without playing sound
+        validate_or_preview_custom_sound(file.to_str().unwrap(), 0).expect("validate wav");
+        assert!(validate_or_preview_custom_sound("", 0).is_err());
+        assert!(validate_or_preview_custom_sound("Z:\\nonexistent_sound_12345.wav", 0).is_err());
+
+        let mut out_full = Vec::new();
+        let mut out_half = Vec::new();
+        write_pcm_wav(&mut out_full, sr, ch, &pcm, 100);
+        write_pcm_wav(&mut out_half, sr, ch, &pcm, 50);
+        let max_sample = |buf: &[u8]| {
+            buf[44..]
+                .chunks_exact(2)
+                .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        };
+        assert!(max_sample(&out_full) > 0);
+        assert!((max_sample(&out_half) as i32 - (max_sample(&out_full) as i32 / 2)).abs() <= 2);
+
+        let _ = std::fs::remove_file(&file);
     }
 }

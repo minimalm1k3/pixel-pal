@@ -47,26 +47,29 @@ pub fn dispatch_cli(bus: &EventBus) {
 }
 
 pub fn spawn_activity_monitor(bus: EventBus) {
-    std::thread::spawn(move || {
-        let mut tracker = activity::ActivityTracker::new();
-        let mut last_activity: Option<activity::ActivityPayload> = None;
-        let mut tick = 0u32;
-        loop {
-            std::thread::sleep(Duration::from_millis(55));
-            tick = tick.wrapping_add(1);
-            tracker.poll_keyboard();
-            if let Some(ts) = tracker.take_typing_session() {
-                bus.send(AppEvent::TypingSession(ts));
-            }
-            if tick % 8 == 0 || (tick % 3 == 0 && activity::has_pending_media_refresh()) {
-                let payload = tracker.sample();
-                if last_activity.as_ref() != Some(&payload) {
-                    last_activity = Some(payload.clone());
-                    bus.send(AppEvent::ActivityChanged(payload));
+    let _ = std::thread::Builder::new()
+        .name("activity-mon".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut tracker = activity::ActivityTracker::new();
+            let mut last_activity: Option<activity::ActivityPayload> = None;
+            let mut tick = 0u32;
+            loop {
+                std::thread::sleep(Duration::from_millis(55));
+                tick = tick.wrapping_add(1);
+                tracker.poll_keyboard();
+                if let Some(ts) = tracker.take_typing_session() {
+                    bus.send(AppEvent::TypingSession(ts));
+                }
+                if tick % 8 == 0 || (tick % 3 == 0 && activity::has_pending_media_refresh()) {
+                    let payload = tracker.sample();
+                    if last_activity.as_ref() != Some(&payload) {
+                        last_activity = Some(payload.clone());
+                        bus.send(AppEvent::ActivityChanged(payload));
+                    }
                 }
             }
-        }
-    });
+        });
 }
 
 impl CompanionState {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Duration;
 use windows::core::w;
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, POINT};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
     ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
@@ -20,12 +20,14 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::System::Ole::CF_DIB;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
-    MOD_SHIFT, MOD_WIN,
+    GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+    MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    CallNextHookEx, GetCursorPos, GetSystemMetrics, PostMessageW, SetWindowsHookExW,
+    UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WH_KEYBOARD_LL, WM_HOTKEY, WM_KEYDOWN, WM_KEYUP,
+    WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 use crate::win_monitor::MonitorRect;
@@ -55,7 +57,16 @@ pub fn capture_virtual_screen() -> Result<ScreenCapture, String> {
             return Err("GetDC failed".into());
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_invalid() {
+            ReleaseDC(HWND::default(), screen_dc);
+            return Err("CreateCompatibleDC failed".into());
+        }
         let bitmap = CreateCompatibleBitmap(screen_dc, vw, vh);
+        if bitmap.is_invalid() {
+            let _ = DeleteDC(mem_dc);
+            ReleaseDC(HWND::default(), screen_dc);
+            return Err("CreateCompatibleBitmap failed".into());
+        }
         let old = SelectObject(mem_dc, bitmap);
         let blt = BitBlt(mem_dc, 0, 0, vw, vh, screen_dc, vx, vy, SRCCOPY | CAPTUREBLT);
 
@@ -179,6 +190,9 @@ pub fn copy_bgra_to_clipboard(
             }
             Ok(())
         })();
+        if res.is_ok() {
+            crate::watcher::mark_self_clipboard_change(GetClipboardSequenceNumber());
+        }
         let _ = CloseClipboard();
         if res.is_ok() {
             crate::watcher::mark_self_clipboard_change(GetClipboardSequenceNumber());
@@ -248,12 +262,160 @@ pub fn save_bgra_dialog(bgra: &[u8], w: u32, h: u32) -> Result<Option<String>, S
 
 include!("hotkeys.rs");
 
+const VK_SNAPSHOT_CODE: u32 = 0x2C;
+
+#[derive(Clone, Copy, Debug)]
+struct PrtScLlBinding {
+    id: i32,
+    mods: u32,
+    hwnd: isize,
+}
+
+thread_local! {
+    static PRTSC_LL_BINDINGS: std::cell::RefCell<Vec<PrtScLlBinding>> = const { std::cell::RefCell::new(Vec::new()) };
+    static PRTSC_LL_HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    static PRTSC_DOWN_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn is_prtsc_ll_fallback(id: i32) -> bool {
+    PRTSC_LL_BINDINGS.with(|v| v.borrow().iter().any(|b| b.id == id))
+}
+
+/// Returns `true` when the lightweight `VK_SNAPSHOT`-only `WH_KEYBOARD_LL` fallback hook is installed.
+pub fn is_prtsc_ll_active() -> bool {
+    PRTSC_LL_HOOK.with(|h| h.get() != 0)
+}
+
+/// Uninstalls the `VK_SNAPSHOT` fallback hook if active (safe to call on shutdown).
+pub fn unregister_prtsc_ll_hook() {
+    PRTSC_LL_BINDINGS.with(|v| v.borrow_mut().clear());
+    let _ = sync_prtsc_ll_hook();
+}
+
+fn current_ll_mods() -> u32 {
+    let mut m = 0u32;
+    unsafe {
+        if (GetAsyncKeyState(0x11) as u16 & 0x8000) != 0 {
+            m |= MOD_CONTROL.0;
+        }
+        if (GetAsyncKeyState(0x12) as u16 & 0x8000) != 0 {
+            m |= MOD_ALT.0;
+        }
+        if (GetAsyncKeyState(0x10) as u16 & 0x8000) != 0 {
+            m |= MOD_SHIFT.0;
+        }
+        if (GetAsyncKeyState(0x5B) as u16 & 0x8000) != 0
+            || (GetAsyncKeyState(0x5C) as u16 & 0x8000) != 0
+        {
+            m |= MOD_WIN.0;
+        }
+    }
+    m
+}
+
+unsafe extern "system" fn prtsc_ll_hook_proc(
+    code: i32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if code < 0 || lparam.0 == 0 {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+    let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+    // Strict VK_SNAPSHOT-only filter: never inspect or delay any other key!
+    if kb.vkCode != VK_SNAPSHOT_CODE {
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+
+    let cur_mods = current_ll_mods();
+    let matched = PRTSC_LL_BINDINGS.with(|v| {
+        v.borrow()
+            .iter()
+            .copied()
+            .find(|b| b.mods == cur_mods)
+    });
+    let Some(binding) = matched else {
+        return CallNextHookEx(None, code, wparam, lparam);
+    };
+
+    let msg = wparam.0 as u32;
+    let is_down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+    let is_up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
+    let hk_lparam = LPARAM((((VK_SNAPSHOT_CODE as usize) << 16) | (binding.mods as usize)) as isize);
+
+    if is_down {
+        let already = PRTSC_DOWN_SEEN.with(|c| c.replace(true));
+        if !already {
+            let _ = PostMessageW(
+                HWND(binding.hwnd as _),
+                WM_HOTKEY,
+                WPARAM(binding.id as usize),
+                hk_lparam,
+            );
+        }
+        return LRESULT(1);
+    }
+    if is_up {
+        let saw_down = PRTSC_DOWN_SEEN.with(|c| c.replace(false));
+        if !saw_down {
+            let _ = PostMessageW(
+                HWND(binding.hwnd as _),
+                WM_HOTKEY,
+                WPARAM(binding.id as usize),
+                hk_lparam,
+            );
+        }
+        return LRESULT(1);
+    }
+
+    CallNextHookEx(None, code, wparam, lparam)
+}
+
+fn sync_prtsc_ll_hook() -> bool {
+    let want_hook = PRTSC_LL_BINDINGS.with(|v| !v.borrow().is_empty());
+    let cur = PRTSC_LL_HOOK.with(|h| h.get());
+    if want_hook && cur == 0 {
+        match unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(prtsc_ll_hook_proc), None, 0) } {
+            Ok(hhook) if !hhook.0.is_null() => {
+                PRTSC_LL_HOOK.with(|h| h.set(hhook.0 as isize));
+                true
+            }
+            _ => false,
+        }
+    } else if !want_hook && cur != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(cur as _));
+        }
+        PRTSC_LL_HOOK.with(|h| h.set(0));
+        PRTSC_DOWN_SEEN.with(|c| c.set(false));
+        true
+    } else {
+        true
+    }
+}
+
+fn remove_prtsc_ll_binding(id: i32) -> bool {
+    let removed = PRTSC_LL_BINDINGS.with(|v| {
+        let mut list = v.borrow_mut();
+        let before = list.len();
+        list.retain(|b| b.id != id);
+        list.len() != before
+    });
+    if removed {
+        let _ = sync_prtsc_ll_hook();
+    }
+    removed
+}
+
 pub fn bind_shortcut(hwnd: HWND, id: i32, combo: &str) -> bool {
     BINDINGS.with_borrow_mut(|keys| {
         let old = keys.get(&id).cloned();
+        let old_was_ll = is_prtsc_ll_fallback(id);
         if combo.is_empty() {
             if old.is_some() {
-                if unsafe { UnregisterHotKey(hwnd, id) }.is_err() {
+                if old_was_ll {
+                    remove_prtsc_ll_binding(id);
+                } else if unsafe { UnregisterHotKey(hwnd, id) }.is_err() {
                     return false;
                 }
                 keys.remove(&id);
@@ -264,32 +426,85 @@ pub fn bind_shortcut(hwnd: HWND, id: i32, combo: &str) -> bool {
             return false;
         };
         if old.as_deref().and_then(parse_hotkey) == Some((mods, vk)) {
+            // If currently on LL fallback, try upgrading to native RegisterHotKey (and unhook if free).
+            if old_was_ll && unsafe { RegisterHotKey(hwnd, id, mods, vk) }.is_ok() {
+                remove_prtsc_ll_binding(id);
+            }
             return true;
         }
-        if keys.values().any(|key| parse_hotkey(key) == Some((mods, vk))) {
+        if keys
+            .iter()
+            .any(|(&other_id, key)| other_id != id && parse_hotkey(key) == Some((mods, vk)))
+        {
             return false;
         }
         // Reserve the candidate first. Never drop a working binding on conflict.
         let probe = 1099;
-        unsafe {
-            if RegisterHotKey(hwnd, probe, mods, vk).is_err() {
-                return false;
+        let native_ok = unsafe {
+            if RegisterHotKey(hwnd, probe, mods, vk).is_ok() {
+                let _ = UnregisterHotKey(hwnd, probe);
+                true
+            } else {
+                false
             }
-            let _ = UnregisterHotKey(hwnd, probe);
-            if old.is_some() && UnregisterHotKey(hwnd, id).is_err() {
-                return false;
+        };
+
+        if native_ok {
+            unsafe {
+                if old.is_some() {
+                    if old_was_ll {
+                        remove_prtsc_ll_binding(id);
+                    } else if UnregisterHotKey(hwnd, id).is_err() {
+                        return false;
+                    }
+                }
+                if RegisterHotKey(hwnd, id, mods, vk).is_err() {
+                    if let Some((m, k)) = old.as_deref().and_then(parse_hotkey) {
+                        if RegisterHotKey(hwnd, id, m, k).is_err() {
+                            keys.remove(&id);
+                        }
+                    }
+                    return false;
+                }
             }
-            if RegisterHotKey(hwnd, id, mods, vk).is_err() {
-                if let Some((m, k)) = old.as_deref().and_then(parse_hotkey) {
+            keys.insert(id, combo.to_owned());
+            return true;
+        }
+
+        // Fallback ONLY for VK_SNAPSHOT (PrintScreen) when Windows 11 explorer.exe holds it
+        // after toggling PrintScreenKeyForSnippingEnabled=0 without reboot.
+        if vk == VK_SNAPSHOT_CODE {
+            let mod_mask = (mods & !MOD_NOREPEAT).0;
+            if old.is_some() && !old_was_ll {
+                if unsafe { UnregisterHotKey(hwnd, id) }.is_err() {
+                    return false;
+                }
+            } else if old_was_ll {
+                remove_prtsc_ll_binding(id);
+            }
+            PRTSC_LL_BINDINGS.with(|v| {
+                let mut list = v.borrow_mut();
+                list.retain(|b| b.id != id);
+                list.push(PrtScLlBinding {
+                    id,
+                    mods: mod_mask,
+                    hwnd: hwnd.0 as isize,
+                });
+            });
+            if sync_prtsc_ll_hook() {
+                keys.insert(id, combo.to_owned());
+                return true;
+            }
+            remove_prtsc_ll_binding(id);
+            if let Some((m, k)) = old.as_deref().and_then(parse_hotkey) {
+                unsafe {
                     if RegisterHotKey(hwnd, id, m, k).is_err() {
                         keys.remove(&id);
                     }
                 }
-                return false;
             }
         }
-        keys.insert(id, combo.to_owned());
-        true
+        false
     })
 }
 
@@ -365,4 +580,36 @@ fn shortcut_conflicts_preserve_other_actions_and_allow_rebinding() {
     }
     assert!(bind_shortcut(hwnd, REMINDER, ""));
     assert!(bind_shortcut(hwnd, FINDER, ""));
+}
+
+#[test]
+fn prtsc_ll_fallback_installs_and_unhooks_cleanly_when_native_is_busy() {
+    let hwnd = HWND::default();
+    let (mods, vk) = parse_hotkey("Ctrl+Alt+PrintScreen").unwrap();
+    // Simulate explorer.exe or another app holding Ctrl+Alt+PrintScreen natively.
+    let held_by_us = unsafe { RegisterHotKey(hwnd, 1101, mods, vk) }.is_ok();
+    assert!(
+        bind_shortcut(hwnd, HOTKEY_ID_REGION, "Ctrl+Alt+PrintScreen"),
+        "PrintScreen shortcut should bind via VK_SNAPSHOT LL fallback when native is busy"
+    );
+    assert!(registered(HOTKEY_ID_REGION));
+    if held_by_us {
+        assert!(is_prtsc_ll_active(), "expected WH_KEYBOARD_LL fallback to be installed");
+        unsafe {
+            let _ = UnregisterHotKey(hwnd, 1101);
+        }
+        // Once released, retry_missing should upgrade to native RegisterHotKey and unhook LL!
+        let mut s = crate::storage::AppSettings::default();
+        s.screenshot_hotkey = "Ctrl+Alt+PrintScreen".into();
+        s.screenshot_full_hotkey.clear();
+        s.finder.hotkey.clear();
+        s.reminder_hotkey.clear();
+        for id in crate::clip_slots::MENU..=crate::clip_slots::LAST {
+            s.clip_slots.get_mut(id).clear();
+        }
+        retry_missing(hwnd, &s);
+        assert!(!is_prtsc_ll_active(), "LL hook should unhook once native RegisterHotKey succeeds");
+    }
+    assert!(bind_shortcut(hwnd, HOTKEY_ID_REGION, ""));
+    assert!(!is_prtsc_ll_active());
 }

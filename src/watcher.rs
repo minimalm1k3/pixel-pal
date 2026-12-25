@@ -16,8 +16,10 @@ use windows::Win32::Media::Audio::{
 use windows::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
 #[cfg(windows)]
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
+#[cfg(windows)]
+use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 #[cfg(windows)]
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
@@ -56,7 +58,17 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
     let byte_len = wide.len() * std::mem::size_of::<u16>();
 
     unsafe {
-        OpenClipboard(None).map_err(|e| format!("OpenClipboard failed: {e}"))?;
+        let mut opened = false;
+        for _ in 0..5 {
+            if OpenClipboard(None).is_ok() {
+                opened = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !opened {
+            return Err("OpenClipboard failed: clipboard busy".to_string());
+        }
         let res = (|| -> Result<(), String> {
             EmptyClipboard().map_err(|e| format!("EmptyClipboard failed: {e}"))?;
             let hmem = GlobalAlloc(GMEM_MOVEABLE, byte_len)
@@ -74,6 +86,11 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
             }
             Ok(())
         })();
+        // Record our sequence number BEFORE releasing the clipboard lock so the watcher
+        // thread cannot observe the new sequence number ahead of SELF_CLIP_SEQ.
+        if res.is_ok() {
+            SELF_CLIP_SEQ.store(GetClipboardSequenceNumber(), Ordering::Relaxed);
+        }
         let _ = CloseClipboard();
         if res.is_ok() {
             SELF_CLIP_SEQ.store(GetClipboardSequenceNumber(), Ordering::Relaxed);
@@ -137,6 +154,19 @@ const WATCHED_PROCESSES: &[(&str, &str)] = &[
 ];
 
 fn downloads_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    unsafe {
+        if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) {
+            let s = pwstr.to_string().ok();
+            CoTaskMemFree(Some(pwstr.0 as *const _));
+            if let Some(path_str) = s {
+                let p = PathBuf::from(path_str);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
     if let Ok(profile) = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
         let p = PathBuf::from(profile).join("Downloads");
         if p.is_dir() {
@@ -1060,14 +1090,19 @@ fn query_hid_device_count() -> u32 {
 }
 
 #[cfg(windows)]
-fn query_audio_endpoint_count() -> Option<u32> {
+fn query_audio_endpoint_count(enumerator: &mut Option<IMMDeviceEnumerator>) -> Option<u32> {
     unsafe {
-        let enumerator: IMMDeviceEnumerator =
-            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok()?;
-        let collection = enumerator
-            .EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE)
-            .ok()?;
-        collection.GetCount().ok()
+        if enumerator.is_none() {
+            *enumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).ok();
+        }
+        let en = enumerator.as_ref()?;
+        match en.EnumAudioEndpoints(eAll, DEVICE_STATE_ACTIVE) {
+            Ok(collection) => collection.GetCount().ok(),
+            Err(_) => {
+                *enumerator = None;
+                None
+            }
+        }
     }
 }
 
@@ -1153,7 +1188,10 @@ impl BatteryMonitor {
 }
 
 pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
-    std::thread::spawn(move || {
+    let _ = std::thread::Builder::new()
+        .name("watcher".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
         #[cfg(windows)]
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1170,8 +1208,11 @@ pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
         let mut battery_mon = BatteryMonitor::new();
         let mut last_drives = query_removable_drives();
         let mut last_hid_count = query_hid_device_count();
-        let mut last_audio_count = query_audio_endpoint_count();
-        let mut last_device_event_at = Instant::now() - Duration::from_secs(10);
+        let mut audio_enum: Option<IMMDeviceEnumerator> = None;
+        let mut last_audio_count = query_audio_endpoint_count(&mut audio_enum);
+        let mut last_device_event_at = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
         let mut tick: u32 = 0;
 
         loop {
@@ -1221,7 +1262,7 @@ pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
 
             let cur_drives = query_removable_drives();
             let cur_hid = query_hid_device_count();
-            let cur_audio = query_audio_endpoint_count();
+            let cur_audio = query_audio_endpoint_count(&mut audio_enum);
             let now_dev = Instant::now();
             let mut dev_ev: Option<SystemEventPayload> = None;
 

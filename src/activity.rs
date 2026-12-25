@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 #[cfg(windows)]
@@ -133,6 +134,9 @@ pub fn primary_mouse_seq() -> u64 {
 pub struct ActivityTracker {
     #[cfg(windows)]
     prev_keys: [bool; TYPING_VKS.len()],
+    #[cfg(windows)]
+    media_mgr: Option<GlobalSystemMediaTransportControlsSessionManager>,
+    seen_playing_sessions: HashSet<String>,
     typing: typing::Meter,
     last_recycle_items: Option<i64>,
     cleaning_until: Option<Instant>,
@@ -160,17 +164,23 @@ impl ActivityTracker {
             }
         }
         let initial_items = query_recycle_bin_count();
+        let past = Instant::now()
+            .checked_sub(Duration::from_secs(10))
+            .unwrap_or_else(Instant::now);
         Self {
             #[cfg(windows)]
             prev_keys,
+            #[cfg(windows)]
+            media_mgr: None,
+            seen_playing_sessions: HashSet::new(),
             typing: typing::Meter::default(),
             last_recycle_items: initial_items,
             cleaning_until: None,
             cached_media: MediaInfo::default(),
-            last_media_poll: Instant::now() - Duration::from_secs(10),
-            last_recycle_poll: Instant::now() - Duration::from_secs(10),
+            last_media_poll: past,
+            last_recycle_poll: past,
             cached_mic_in_call: false,
-            last_mic_poll: Instant::now() - Duration::from_secs(10),
+            last_mic_poll: past,
         }
     }
 
@@ -241,7 +251,17 @@ impl ActivityTracker {
             || now.duration_since(self.last_media_poll) >= Duration::from_millis(1500)
         {
             self.last_media_poll = now;
-            self.cached_media = query_playing_media();
+            #[cfg(windows)]
+            {
+                self.cached_media = query_playing_media_cached(
+                    &mut self.media_mgr,
+                    &mut self.seen_playing_sessions,
+                );
+            }
+            #[cfg(not(windows))]
+            {
+                self.cached_media = query_playing_media();
+            }
         }
 
         // 3. Active call / microphone check (~every 2.0s)
@@ -380,6 +400,7 @@ fn read_reg_qword(hkey: HKEY, name: &str) -> Option<u64> {
             Some(&mut len),
         )
         .is_ok()
+            && kind == REG_QWORD
             && len == 8
         {
             Some(u64::from_le_bytes(buf))
@@ -513,39 +534,80 @@ fn query_recycle_bin_count() -> Option<i64> {
     }
 }
 
+/// Returns `true` when an SMTC title looks like a raw browser URL (e.g. a paused GitHub tab).
+fn is_raw_url_title(title: &str) -> bool {
+    let t = title.trim().to_ascii_lowercase();
+    t.starts_with("http://") || t.starts_with("https://")
+}
+
+/// Decides whether a paused SMTC session should be ignored so stale paused browser tabs
+/// (raw URLs or sessions never seen `Playing` during this run) never pop up the Mini-Player.
+fn should_ignore_paused_media(title: &str, seen_playing: bool) -> bool {
+    is_raw_url_title(title) || !seen_playing
+}
+
+fn media_session_key(source_app: &str, title: &str) -> String {
+    format!("{}|{}", source_app.trim().to_ascii_lowercase(), title.trim())
+}
+
 #[cfg(windows)]
-fn query_playing_media() -> MediaInfo {
-    let Ok(op) = GlobalSystemMediaTransportControlsSessionManager::RequestAsync() else {
-        return MediaInfo::default();
-    };
-    let Ok(manager) = op.get() else {
+fn query_playing_media_cached(
+    mgr_slot: &mut Option<GlobalSystemMediaTransportControlsSessionManager>,
+    seen_playing: &mut HashSet<String>,
+) -> MediaInfo {
+    if mgr_slot.is_none() {
+        *mgr_slot = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+            .ok()
+            .and_then(|op| op.get().ok());
+    }
+    let Some(manager) = mgr_slot.as_ref() else {
         return MediaInfo::default();
     };
 
     let mut fallback_paused: Option<MediaInfo> = None;
 
-    // Prefer the current session; fall back to scanning all sessions for any Playing session
-    if let Ok(session) = manager.GetCurrentSession() {
-        if let Some(info) = inspect_media_session(&session) {
-            if info.playing {
-                return info;
+    let mut consider = |info: MediaInfo| -> Option<MediaInfo> {
+        let key = media_session_key(&info.source_app, &info.title);
+        if info.playing {
+            if seen_playing.len() >= 64 {
+                seen_playing.clear();
             }
-            if !info.title.is_empty() {
-                fallback_paused = Some(info);
+            seen_playing.insert(key);
+            return Some(info);
+        }
+        if fallback_paused.is_none()
+            && !info.title.is_empty()
+            && !should_ignore_paused_media(&info.title, seen_playing.contains(&key))
+        {
+            fallback_paused = Some(info);
+        }
+        None
+    };
+
+    // Prefer the current session; fall back to scanning all sessions for any Playing session
+    let cur_res = manager.GetCurrentSession();
+    let sessions_res = manager.GetSessions();
+    if cur_res.is_err() && sessions_res.is_err() {
+        // Manager handle went stale (e.g. Shell restart) — re-request on next poll.
+        *mgr_slot = None;
+        return MediaInfo::default();
+    }
+
+    if let Ok(session) = cur_res {
+        if let Some(info) = inspect_media_session(&session) {
+            if let Some(playing) = consider(info) {
+                return playing;
             }
         }
     }
 
-    if let Ok(sessions) = manager.GetSessions() {
+    if let Ok(sessions) = sessions_res {
         let count = sessions.Size().unwrap_or(0);
         for i in 0..count {
             if let Ok(session) = sessions.GetAt(i) {
                 if let Some(info) = inspect_media_session(&session) {
-                    if info.playing {
-                        return info;
-                    }
-                    if fallback_paused.is_none() && !info.title.is_empty() {
-                        fallback_paused = Some(info);
+                    if let Some(playing) = consider(info) {
+                        return playing;
                     }
                 }
             }
@@ -701,10 +763,7 @@ fn select_control_session(
 }
 
 #[cfg(windows)]
-pub fn control_media(action: &str) -> Result<(), String> {
-    let parsed = parse_media_action(action)
-        .ok_or_else(|| format!("Unknown media action: {action}"))?;
-
+fn execute_media_action_blocking(parsed: MediaAction) -> Result<(), String> {
     let op = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
         .map_err(|e| e.to_string())?;
     let manager = op.get().map_err(|e| e.to_string())?;
@@ -757,6 +816,35 @@ pub fn control_media(action: &str) -> Result<(), String> {
 
     request_media_refresh();
     Ok(())
+}
+
+/// Dispatches SMTC media control onto a short-lived worker thread with a brief timeout so
+/// WinRT `.get()` never blocks the STA UI thread if a browser media endpoint hangs.
+#[cfg(windows)]
+pub fn control_media(action: &str) -> Result<(), String> {
+    let parsed = parse_media_action(action)
+        .ok_or_else(|| format!("Unknown media action: {action}"))?;
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("media-ctrl".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let res = execute_media_action_blocking(parsed);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("Failed to spawn media control worker: {e}"))?;
+
+    match rx.recv_timeout(Duration::from_millis(120)) {
+        Ok(res) => res,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            request_media_refresh();
+            Ok(())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            Err("Media control worker terminated".to_string())
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -1105,6 +1193,23 @@ mod tests {
         assert_eq!(parse_media_action("play"), Some(MediaAction::Play));
         assert_eq!(parse_media_action("pause"), Some(MediaAction::Pause));
         assert_eq!(parse_media_action("unknown"), None);
+    }
+
+    #[test]
+    fn ignores_stale_paused_browser_url_sessions() {
+        assert!(is_raw_url_title("https://github.com/xikhar/paper"));
+        assert!(is_raw_url_title("HTTP://localhost:3000/page"));
+        assert!(!is_raw_url_title("Daft Punk - Harder Better Faster Stronger"));
+
+        // Paused raw URL is ALWAYS ignored, even if previously seen
+        assert!(should_ignore_paused_media("https://github.com/xikhar/paper", false));
+        assert!(should_ignore_paused_media("https://github.com/xikhar/paper", true));
+
+        // Paused normal track never seen Playing in this session is ignored
+        assert!(should_ignore_paused_media("Track Name", false));
+
+        // Paused normal track that WAS seen Playing stays available for Play/Resume
+        assert!(!should_ignore_paused_media("Track Name", true));
     }
 }
 

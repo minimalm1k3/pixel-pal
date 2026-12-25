@@ -138,6 +138,24 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub replace_windows_toasts: bool,
+    #[serde(default)]
+    pub custom_notification_sound: String,
+    #[serde(default = "default_true")]
+    pub mute_system_notification_sound: bool,
+    #[serde(default)]
+    pub disable_system_prtsc: bool,
+    #[serde(default)]
+    pub ios_pwa_enabled: bool,
+    #[serde(default)]
+    pub smoke_timer_enabled: bool,
+    #[serde(default)]
+    pub smoke_prompt_answered: bool,
+    #[serde(default = "default_smoke_daily_limit")]
+    pub smoke_daily_limit: u32,
+    #[serde(default = "default_smoke_wake_hour")]
+    pub smoke_wake_hour: u8,
+    #[serde(default = "default_smoke_sleep_hour")]
+    pub smoke_sleep_hour: u8,
     #[serde(default = "default_bubble_font_size")]
     pub bubble_font_size: u32,
     #[serde(default)]
@@ -289,6 +307,15 @@ fn default_remote_display_sound() -> String {
 fn default_remote_display_port() -> u16 {
     47831
 }
+fn default_smoke_daily_limit() -> u32 {
+    10
+}
+fn default_smoke_wake_hour() -> u8 {
+    9
+}
+fn default_smoke_sleep_hour() -> u8 {
+    23
+}
 
 impl Default for AppSettings {
     fn default() -> Self {
@@ -297,6 +324,15 @@ impl Default for AppSettings {
             theme: default_theme(),
             auto_check_updates: true,
             replace_windows_toasts: false,
+            custom_notification_sound: String::new(),
+            mute_system_notification_sound: true,
+            disable_system_prtsc: false,
+            ios_pwa_enabled: false,
+            smoke_timer_enabled: false,
+            smoke_prompt_answered: false,
+            smoke_daily_limit: default_smoke_daily_limit(),
+            smoke_wake_hour: default_smoke_wake_hour(),
+            smoke_sleep_hour: default_smoke_sleep_hour(),
             bubble_font_size: default_bubble_font_size(),
             hub_width: None,
             hub_height: None,
@@ -370,7 +406,17 @@ impl AppSettings {
         self.radial_hover_delay_ms = self.radial_hover_delay_ms.min(1500);
         self.break_interval_min = self.break_interval_min.clamp(1, 240);
         self.idle_reset_min = self.idle_reset_min.clamp(1, 30);
+        self.away_grace_sec = self.away_grace_sec.clamp(5, 300);
+        self.min_break_min = self.min_break_min.clamp(1, 30);
         self.escalate_after_min = self.escalate_after_min.clamp(1, 60);
+        self.notification_duration_sec = self.notification_duration_sec.clamp(2, 30);
+        self.notification_group_sec = self.notification_group_sec.clamp(1, 30);
+        self.motion_level = self.motion_level.min(3);
+        self.finder.seconds = self.finder.seconds.clamp(0.6, 4.0);
+        self.finder.sensitivity = self.finder.sensitivity.min(2);
+        self.smoke_daily_limit = self.smoke_daily_limit.clamp(1, 60);
+        self.smoke_wake_hour = self.smoke_wake_hour.min(23);
+        self.smoke_sleep_hour = self.smoke_sleep_hour.min(23);
         self.bubble_font_size = self.bubble_font_size.clamp(10, 22);
         self.hub_width = self.hub_width.map(|w| w.clamp(200, 680));
         self.hub_height = self.hub_height.map(|h| h.clamp(120, 480));
@@ -639,7 +685,16 @@ pub fn load_daily_stats_raw() -> Option<String> {
 
 pub fn save_daily_stats_raw(json: &str) -> Result<(), String> {
     let dir = data_dir()?;
-    fs::write(dir.join("daily_stats.json"), json).map_err(|e| e.to_string())?;
+    let path = dir.join("daily_stats.json");
+    let tmp = dir.join("daily_stats.json.tmp");
+    if fs::write(&tmp, json).is_ok() {
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+            fs::write(&path, json).map_err(|e| e.to_string())?;
+        }
+    } else {
+        fs::write(&path, json).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
@@ -670,9 +725,13 @@ pub fn read_local<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
 pub fn write_local<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
     let file = data_dir()?.join(name);
     let temp = file.with_extension("tmp");
-    fs::write(&temp, serde_json::to_vec(value).map_err(|e| e.to_string())?)
-        .and_then(|_| fs::rename(temp, file))
-        .map_err(|e| e.to_string())
+    let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+    fs::write(&temp, &bytes).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&temp, &file) {
+        let _ = fs::remove_file(&temp);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 #[test]
@@ -707,4 +766,45 @@ fn multi_disk_settings_deduplicate_and_sync_primary() {
     s.clamp_fields();
     assert_eq!(s.sys_monitor_disks, vec!["D:", "C:", "K:"]);
     assert_eq!(s.sys_monitor_disk, "D:");
+}
+
+#[test]
+fn new_r1_settings_defaults_and_clamping() {
+    let old_json = r#"{"activeSkinId":"clawd","language":"en"}"#;
+    let mut s: AppSettings = serde_json::from_str(old_json).unwrap();
+    assert!(!s.ios_pwa_enabled);
+    assert_eq!(s.custom_notification_sound, "");
+    assert!(s.mute_system_notification_sound);
+    assert!(!s.disable_system_prtsc);
+    assert!(!s.smoke_timer_enabled);
+    assert!(!s.smoke_prompt_answered);
+    assert_eq!(s.smoke_daily_limit, 10);
+    assert_eq!(s.smoke_wake_hour, 9);
+    assert_eq!(s.smoke_sleep_hour, 23);
+
+    s.smoke_daily_limit = 999;
+    s.smoke_wake_hour = 99;
+    s.smoke_sleep_hour = 42;
+    s.away_grace_sec = 0;
+    s.min_break_min = 100;
+    s.notification_duration_sec = 1;
+    s.notification_group_sec = 99;
+    s.motion_level = 9;
+    s.finder.seconds = 99.0;
+    s.finder.sensitivity = 9;
+    s.clamp_fields();
+
+    assert_eq!(s.smoke_daily_limit, 60);
+    assert_eq!(s.smoke_wake_hour, 23);
+    assert_eq!(s.smoke_sleep_hour, 23);
+    assert_eq!(s.away_grace_sec, 5);
+    assert_eq!(s.min_break_min, 30);
+    assert_eq!(s.notification_duration_sec, 2);
+    assert_eq!(s.notification_group_sec, 30);
+    assert_eq!(s.motion_level, 3);
+    assert!((s.finder.seconds - 4.0).abs() < 1e-6);
+    assert_eq!(s.finder.sensitivity, 2);
+
+    save_daily_stats_raw(r#"{"ok":true}"#).unwrap();
+    assert_eq!(load_daily_stats_raw().as_deref(), Some(r#"{"ok":true}"#));
 }

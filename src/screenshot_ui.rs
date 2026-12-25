@@ -30,16 +30,16 @@ use windows::Win32::UI::Controls::Dialogs::{ChooseColorW, CC_FULLOPEN, CC_RGBINI
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_SHIFT,
+    GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_CONTROL, VK_MENU, VK_SHIFT,
 };
 #[cfg(windows)]
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassW, SetCursor,
     SetForegroundWindow, ShowWindow, CS_DBLCLKS, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CHAR, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN, WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CANCELMODE,
+    WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
+    WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::d2d::{ColorF, D2dContext, LayeredSurface, TextAlign};
@@ -248,8 +248,12 @@ impl GdiBuffer {
     }
 
     fn copy_bytes(&self) -> Vec<u8> {
+        self.as_slice().to_vec()
+    }
+
+    fn as_slice(&self) -> &[u8] {
         let len = (self.width as usize) * (self.height as usize) * 4;
-        unsafe { std::slice::from_raw_parts(self.bits, len).to_vec() }
+        unsafe { std::slice::from_raw_parts(self.bits, len) }
     }
 }
 
@@ -478,15 +482,22 @@ pub fn open_editor(
 
 #[cfg(windows)]
 pub fn close_editor() {
-    let hwnd_opt = SHOT_STATE.with(|cell| cell.borrow().as_ref().map(|s| s.hwnd));
+    let hwnd_opt = SHOT_STATE.with(|cell| {
+        cell.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.hwnd))
+    });
     if let Some(hwnd) = hwnd_opt {
         unsafe {
             let _ = DestroyWindow(hwnd);
         }
     }
     SHOT_STATE.with(|cell| {
-        *cell.borrow_mut() = None;
+        if let Ok(mut g) = cell.try_borrow_mut() {
+            *g = None;
+        }
     });
+    crate::win_monitor::trim_process_memory();
 }
 
 fn monitor_at_pt(capture: &ScreenCapture, px: i32, py: i32) -> MonitorRect {
@@ -512,6 +523,16 @@ fn shift_down() -> bool {
 #[cfg(windows)]
 fn ctrl_down() -> bool {
     unsafe { (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(windows)]
+fn alt_down() -> bool {
+    unsafe { (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+fn alt_down() -> bool {
+    false
 }
 
 fn snap_angle(x0: f32, y0: f32, x1: f32, y1: f32) -> (f32, f32) {
@@ -548,7 +569,9 @@ fn place_box(left: f32, top: f32, w: f32, h: f32, mon: MonitorRect, pad: f32) ->
 
 fn draw_annotation_on(
     d2d: &D2dContext,
-    capture: &ScreenCapture,
+    src_bgra: &[u8],
+    src_w: i32,
+    src_h: i32,
     surf: &mut LayeredSurface,
     annot: &Annotation,
     ox: f32,
@@ -607,10 +630,10 @@ fn draw_annotation_on(
             }
         }
         Annotation::Pixelate { x0, y0, x1, y1, block } => {
-            let bx0 = (x0.min(*x1).round() as i32).clamp(0, capture.width);
-            let by0 = (y0.min(*y1).round() as i32).clamp(0, capture.height);
-            let bx1 = (x0.max(*x1).round() as i32).clamp(0, capture.width);
-            let by1 = (y0.max(*y1).round() as i32).clamp(0, capture.height);
+            let bx0 = (x0.min(*x1).round() as i32).clamp(0, src_w);
+            let by0 = (y0.min(*y1).round() as i32).clamp(0, src_h);
+            let bx1 = (x0.max(*x1).round() as i32).clamp(0, src_w);
+            let by1 = (y0.max(*y1).round() as i32).clamp(0, src_h);
             let step = (*block).max(3);
             let mut y = by0;
             while y < by1 {
@@ -625,14 +648,16 @@ fn draw_annotation_on(
                     let stride_step = (step / 4).max(1);
                     let mut py = y;
                     while py < y + ch {
-                        let row_base = py as usize * capture.width as usize;
+                        let row_base = py as usize * src_w as usize;
                         let mut px = x;
                         while px < x + cw {
                             let idx = (row_base + px as usize) * 4;
-                            sb += capture.bgra[idx] as u64;
-                            sg += capture.bgra[idx + 1] as u64;
-                            sr += capture.bgra[idx + 2] as u64;
-                            cnt += 1;
+                            if idx + 2 < src_bgra.len() {
+                                sb += src_bgra[idx] as u64;
+                                sg += src_bgra[idx + 1] as u64;
+                                sr += src_bgra[idx + 2] as u64;
+                                cnt += 1;
+                            }
                             px += stride_step;
                         }
                         py += stride_step;
@@ -1224,24 +1249,28 @@ impl ShotState {
         #[cfg(windows)] main_hwnd: HWND,
         bus: EventBus,
         lang: Lang,
-        capture: ScreenCapture,
+        #[allow(unused_mut)] mut capture: ScreenCapture,
         dpi_scale: f32,
         initial_sel: Option<[i32; 4]>,
         init_ptr: (i32, i32),
     ) -> Result<Self, String> {
         let d2d = D2dContext::new()?;
         #[cfg(windows)]
-        let (orig_buf,dim_buf,back_buf,gdi_style) = {
-        let mut orig_buf = GdiBuffer::new(capture.width, capture.height)?;
-        orig_buf.copy_from_bgra(&capture.bgra);
-        let mut dim_buf = GdiBuffer::new(capture.width, capture.height)?;
-        dim_buf.copy_dimmed_from_bgra(&capture.bgra);
-        let back_buf = GdiBuffer::new(capture.width, capture.height)?;
-        unsafe {
-            let _ = BitBlt(back_buf.dc, 0, 0, capture.width, capture.height, dim_buf.dc, 0, 0, SRCCOPY);
-        }
-        let gdi_style = GdiStyleCache::new(dpi_scale);
-        (orig_buf,dim_buf,back_buf,gdi_style)
+        let (orig_buf, dim_buf, back_buf, gdi_style) = {
+            let mut orig_buf = GdiBuffer::new(capture.width, capture.height)?;
+            orig_buf.copy_from_bgra(&capture.bgra);
+            let mut dim_buf = GdiBuffer::new(capture.width, capture.height)?;
+            dim_buf.copy_dimmed_from_bgra(&capture.bgra);
+            // Free the raw 4K/5K Vec<u8> immediately (-32 MB+ while editor is open);
+            // pixelate and export paths read directly from `orig_buf` instead.
+            capture.bgra = Vec::new();
+            capture.bgra.shrink_to_fit();
+            let back_buf = GdiBuffer::new(capture.width, capture.height)?;
+            unsafe {
+                let _ = BitBlt(back_buf.dc, 0, 0, capture.width, capture.height, dim_buf.dc, 0, 0, SRCCOPY);
+            }
+            let gdi_style = GdiStyleCache::new(dpi_scale);
+            (orig_buf, dim_buf, back_buf, gdi_style)
         };
 
         let rgb = LAST_COLOR_RGB.load(Ordering::Relaxed);
@@ -1443,14 +1472,20 @@ impl ShotState {
             self.annot_surf = LayeredSurface::new(&self.d2d, sw, sh).ok();
         }
         let Some(ref mut surf) = self.annot_surf else { return; };
+        #[cfg(windows)]
+        let src_bgra = self.orig_buf.as_slice();
+        #[cfg(not(windows))]
+        let src_bgra = self.capture.bgra.as_slice();
+        let src_w = self.capture.width;
+        let src_h = self.capture.height;
         surf.begin_draw();
         let ox = sx0 as f32;
         let oy = sy0 as f32;
         for a in &self.annotations {
-            draw_annotation_on(&self.d2d, &self.capture, surf, a, ox, oy);
+            draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, surf, a, ox, oy);
         }
         if let Some(ref a) = self.active_annot {
-            draw_annotation_on(&self.d2d, &self.capture, surf, a, ox, oy);
+            draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, surf, a, ox, oy);
         }
         if let Some(ref te) = self.typing_text {
             let preview = Annotation::Text {
@@ -1460,7 +1495,7 @@ impl ShotState {
                 color: te.color,
                 size: te.size,
             };
-            draw_annotation_on(&self.d2d, &self.capture, surf, &preview, ox, oy);
+            draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, surf, &preview, ox, oy);
             let d = self.dpi_scale;
             if let Ok(fmt) = self.d2d.make_text_format("Segoe UI", te.size, true, false, TextAlign::Left, false, false) {
                 let lines: Vec<&str> = te.text.split('\n').collect();
@@ -1926,12 +1961,19 @@ impl ShotState {
         let cw = (x1 - x0).max(1);
         let ch = (y1 - y0).max(1);
 
+        #[cfg(windows)]
+        let src_bgra = self.orig_buf.as_slice();
+        #[cfg(not(windows))]
+        let src_bgra = self.capture.bgra.as_slice();
+        let src_w = self.capture.width;
+        let src_h = self.capture.height;
+
         let mut crop = vec![0u8; (cw as usize) * (ch as usize) * 4];
         for row in 0..ch {
-            let src_off = ((y0 + row) as usize * self.capture.width as usize + x0 as usize) * 4;
+            let src_off = ((y0 + row) as usize * src_w as usize + x0 as usize) * 4;
             let dst_off = (row as usize * cw as usize) * 4;
             let len = (cw as usize) * 4;
-            crop[dst_off..dst_off + len].copy_from_slice(&self.capture.bgra[src_off..src_off + len]);
+            crop[dst_off..dst_off + len].copy_from_slice(&src_bgra[src_off..src_off + len]);
         }
 
         if self.annotations.is_empty() {
@@ -1943,7 +1985,7 @@ impl ShotState {
         export_surf.draw_pbgra_nearest(cw as u32, ch as u32, &crop, 0.0, 0.0, cw as f32, ch as f32, 1.0);
         let annots = self.annotations.clone();
         for a in &annots {
-            draw_annotation_on(&self.d2d, &self.capture, &mut export_surf, a, x0 as f32, y0 as f32);
+            draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, &mut export_surf, a, x0 as f32, y0 as f32);
         }
         export_surf.end_draw_to_dib()?;
         Ok((export_surf.copy_bgra_bytes(), cw as u32, ch as u32))
@@ -2090,7 +2132,10 @@ unsafe extern "system" fn shot_wnd_proc(
         WM_ERASEBKGND => return LRESULT(1),
         WM_SETCURSOR => {
             let cur_id = SHOT_STATE.with(|cell| {
-                cell.borrow().as_ref().map(|st| st.desired_cursor()).unwrap_or(IDC_CROSS)
+                cell.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.desired_cursor()))
+                    .unwrap_or(IDC_CROSS)
             });
             if let Ok(hcur) = LoadCursorW(None, cur_id) {
                 SetCursor(hcur);
@@ -2101,20 +2146,32 @@ unsafe extern "system" fn shot_wnd_proc(
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    st.composite_pending();
-                    let rx = ps.rcPaint.left;
-                    let ry = ps.rcPaint.top;
-                    let rw = ps.rcPaint.right - ps.rcPaint.left;
-                    let rh = ps.rcPaint.bottom - ps.rcPaint.top;
-                    if rw > 0 && rh > 0 {
-                        let _ = BitBlt(hdc, rx, ry, rw, rh, st.back_buf.dc, rx, ry, SRCCOPY);
-                    } else {
-                        let _ = BitBlt(hdc, 0, 0, st.capture.width, st.capture.height, st.back_buf.dc, 0, 0, SRCCOPY);
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.composite_pending();
+                        let rx = ps.rcPaint.left;
+                        let ry = ps.rcPaint.top;
+                        let rw = ps.rcPaint.right - ps.rcPaint.left;
+                        let rh = ps.rcPaint.bottom - ps.rcPaint.top;
+                        if rw > 0 && rh > 0 {
+                            let _ = BitBlt(hdc, rx, ry, rw, rh, st.back_buf.dc, rx, ry, SRCCOPY);
+                        } else {
+                            let _ = BitBlt(hdc, 0, 0, st.capture.width, st.capture.height, st.back_buf.dc, 0, 0, SRCCOPY);
+                        }
                     }
                 }
             });
             let _ = EndPaint(hwnd, &ps);
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED | WM_CANCELMODE => {
+            SHOT_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.drag_mode = DragMode::None;
+                    }
+                }
+            });
             return LRESULT(0);
         }
         WM_LBUTTONDBLCLK | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_MOUSEWHEEL | WM_CHAR | WM_KEYDOWN => {
@@ -2134,8 +2191,11 @@ unsafe extern "system" fn shot_wnd_proc(
         }
         WM_DESTROY => {
             SHOT_STATE.with(|cell| {
-                *cell.borrow_mut() = None;
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    *guard = None;
+                }
             });
+            crate::win_monitor::trim_process_memory();
             return LRESULT(0);
         }
         _ => {}
@@ -2191,6 +2251,10 @@ mod tests {
             (500, 340),
         )
         .expect("ShotState::new");
+        assert!(
+            st.capture.bgra.is_empty(),
+            "capture.bgra must be freed immediately after copying into orig_buf/dim_buf"
+        );
         st.composite_pending();
         assert!(!st.ui_hits.is_empty(), "toolbar hits must be populated");
 
@@ -2804,7 +2868,7 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                 flush_paint(hwnd, should_flush);
                 return;
             }
-            if !ctrl {
+            if !ctrl && !alt_down() {
                 let mapped = match vk {
                     0x42 => Some(ShotTool::Brush),
                     0x4C => Some(ShotTool::Line),

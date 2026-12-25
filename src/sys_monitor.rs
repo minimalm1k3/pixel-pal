@@ -3,10 +3,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use windows::core::PCWSTR;
+use windows::core::{Interface, PCWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, FILETIME};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    CreateDXGIFactory1, IDXGIAdapter3, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE,
+    DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
 };
 use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIfTable2, MIB_IF_TABLE2};
 use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
@@ -238,10 +239,23 @@ fn sample_net_totals() -> Option<(u64, u64)> {
     }
 }
 
-#[derive(Clone, Debug)]
 struct PrimaryGpuInfo {
     total_vram_bytes: u64,
     luid_token: String,
+    adapter3: Option<IDXGIAdapter3>,
+}
+
+impl PrimaryGpuInfo {
+    fn query_vram_used_bytes(&self) -> Option<u64> {
+        let adapter = self.adapter3.as_ref()?;
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        unsafe {
+            adapter
+                .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+                .ok()?;
+        }
+        Some(info.CurrentUsage)
+    }
 }
 
 fn detect_primary_gpu() -> Option<PrimaryGpuInfo> {
@@ -264,9 +278,11 @@ fn detect_primary_gpu() -> Option<PrimaryGpuInfo> {
                     let luid = desc.AdapterLuid;
                     let luid_token =
                         format!("luid_0x{:08x}_0x{:08x}", luid.HighPart as u32, luid.LowPart);
+                    let adapter3 = adapter.cast::<IDXGIAdapter3>().ok();
                     best = Some(PrimaryGpuInfo {
                         total_vram_bytes: vram,
                         luid_token,
+                        adapter3,
                     });
                 }
             }
@@ -277,14 +293,22 @@ fn detect_primary_gpu() -> Option<PrimaryGpuInfo> {
 
 struct PdhSession {
     query: isize,
+    has_disk_io: bool,
+    has_gpu: bool,
     disk_read: Option<isize>,
     disk_write: Option<isize>,
     gpu_engine: Option<isize>,
-    gpu_vram: Option<isize>,
+    /// Reused scratch buffer for `PdhGetFormattedCounterArrayW` (zero per-second heap churn).
+    array_scratch: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
+    /// Reused map for per-engine GPU utilization aggregation.
+    gpu_engine_totals: HashMap<String, f64>,
 }
 
 impl PdhSession {
-    fn open() -> Option<Self> {
+    fn open(want_disk_io: bool, want_gpu: bool) -> Option<Self> {
+        if !want_disk_io && !want_gpu {
+            return None;
+        }
         unsafe {
             let mut query: isize = 0;
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 || query == 0 {
@@ -301,17 +325,31 @@ impl PdhSession {
                     None
                 }
             };
-            let disk_read = add(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec");
-            let disk_write = add(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec");
-            let gpu_engine = add(r"\GPU Engine(*)\Utilization Percentage");
-            let gpu_vram = add(r"\GPU Adapter Memory(*)\Dedicated Usage");
+            let disk_read = if want_disk_io {
+                add(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec")
+            } else {
+                None
+            };
+            let disk_write = if want_disk_io {
+                add(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")
+            } else {
+                None
+            };
+            let gpu_engine = if want_gpu {
+                add(r"\GPU Engine(*)\Utilization Percentage")
+            } else {
+                None
+            };
             let _ = PdhCollectQueryData(query);
             Some(Self {
                 query,
+                has_disk_io: want_disk_io,
+                has_gpu: want_gpu,
                 disk_read,
                 disk_write,
                 gpu_engine,
-                gpu_vram,
+                array_scratch: Vec::new(),
+                gpu_engine_totals: HashMap::with_capacity(16),
             })
         }
     }
@@ -334,10 +372,14 @@ impl PdhSession {
         None
     }
 
-    fn read_array_f64(counter: Option<isize>) -> Vec<(String, f64)> {
-        let Some(c) = counter else {
-            return Vec::new();
-        };
+    fn sample_disk_io(&self) -> (f32, f32) {
+        let r = Self::read_scalar_f64(self.disk_read).unwrap_or(0.0) / BYTES_PER_MB;
+        let w = Self::read_scalar_f64(self.disk_write).unwrap_or(0.0) / BYTES_PER_MB;
+        (r.max(0.0) as f32, w.max(0.0) as f32)
+    }
+
+    fn sample_gpu_pct(&mut self, primary_luid: Option<&str>) -> Option<f32> {
+        let c = self.gpu_engine?;
         unsafe {
             let mut buf_size: u32 = 0;
             let mut item_count: u32 = 0;
@@ -349,36 +391,56 @@ impl PdhSession {
                 None,
             );
             if status != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
-                return Vec::new();
+                return None;
             }
             let elem_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>().max(1);
-            let mut cap = (buf_size as usize + elem_size - 1) / elem_size + 16;
-            let mut buf: Vec<PDH_FMT_COUNTERVALUE_ITEM_W> = vec![std::mem::zeroed(); cap];
-            buf_size = (buf.len() * elem_size) as u32;
+            let mut needed = (buf_size as usize + elem_size - 1) / elem_size + 16;
+            if self.array_scratch.len() < needed {
+                self.array_scratch.resize(needed, std::mem::zeroed());
+            }
+            buf_size = (self.array_scratch.len() * elem_size) as u32;
             let mut status2 = PdhGetFormattedCounterArrayW(
                 c,
                 PDH_FMT_DOUBLE,
                 &mut buf_size,
                 &mut item_count,
-                Some(buf.as_mut_ptr()),
+                Some(self.array_scratch.as_mut_ptr()),
             );
             if status2 == PDH_MORE_DATA && buf_size > 0 {
-                cap = (buf_size as usize + elem_size - 1) / elem_size + 16;
-                buf = vec![std::mem::zeroed(); cap];
-                buf_size = (buf.len() * elem_size) as u32;
+                needed = (buf_size as usize + elem_size - 1) / elem_size + 16;
+                self.array_scratch.resize(needed, std::mem::zeroed());
+                buf_size = (self.array_scratch.len() * elem_size) as u32;
                 status2 = PdhGetFormattedCounterArrayW(
                     c,
                     PDH_FMT_DOUBLE,
                     &mut buf_size,
                     &mut item_count,
-                    Some(buf.as_mut_ptr()),
+                    Some(self.array_scratch.as_mut_ptr()),
                 );
             }
-            if status2 != 0 {
-                return Vec::new();
+            if status2 != 0 || item_count == 0 {
+                return None;
             }
-            let mut out = Vec::with_capacity(item_count as usize);
-            for item in buf.iter().take(item_count as usize) {
+
+            let items = &self.array_scratch[..item_count as usize];
+            let has_primary = primary_luid
+                .map(|tok| {
+                    items.iter().any(|item| {
+                        item.FmtValue.CStatus == 0
+                            && !item.szName.is_null()
+                            && item
+                                .szName
+                                .to_string()
+                                .unwrap_or_default()
+                                .to_lowercase()
+                                .contains(tok)
+                    })
+                })
+                .unwrap_or(false);
+
+            self.gpu_engine_totals.clear();
+            let mut any_valid = false;
+            for item in items {
                 if item.FmtValue.CStatus != 0 {
                     continue;
                 }
@@ -391,65 +453,32 @@ impl PdhSession {
                 } else {
                     item.szName.to_string().unwrap_or_default().to_lowercase()
                 };
-                out.push((name, val));
-            }
-            out
-        }
-    }
-
-    fn sample_disk_io(&self) -> (f32, f32) {
-        let r = Self::read_scalar_f64(self.disk_read).unwrap_or(0.0) / BYTES_PER_MB;
-        let w = Self::read_scalar_f64(self.disk_write).unwrap_or(0.0) / BYTES_PER_MB;
-        (r.max(0.0) as f32, w.max(0.0) as f32)
-    }
-
-    fn sample_gpu_pct(&self, primary_luid: Option<&str>) -> Option<f32> {
-        let items = Self::read_array_f64(self.gpu_engine);
-        if items.is_empty() {
-            return None;
-        }
-        let has_primary = primary_luid
-            .map(|tok| items.iter().any(|(name, _)| name.contains(tok)))
-            .unwrap_or(false);
-
-        let mut by_engine: HashMap<String, f64> = HashMap::new();
-        for (name, val) in &items {
-            if has_primary {
-                if let Some(tok) = primary_luid {
-                    if !name.contains(tok) {
-                        continue;
+                if has_primary {
+                    if let Some(tok) = primary_luid {
+                        if !name.contains(tok) {
+                            continue;
+                        }
                     }
                 }
+                any_valid = true;
+                let eng = name.split("engtype_").nth(1).unwrap_or("other");
+                if let Some(total) = self.gpu_engine_totals.get_mut(eng) {
+                    *total += val;
+                } else {
+                    self.gpu_engine_totals.insert(eng.to_string(), val);
+                }
             }
-            let eng = name
-                .split("engtype_")
-                .nth(1)
-                .unwrap_or("other")
-                .to_string();
-            *by_engine.entry(eng).or_insert(0.0) += *val;
-        }
-        let max_pct = by_engine
-            .values()
-            .copied()
-            .fold(0.0f64, f64::max)
-            .clamp(0.0, 100.0);
-        Some(max_pct as f32)
-    }
-
-    fn sample_vram_used_bytes(&self, primary_luid: Option<&str>) -> Option<u64> {
-        let items = Self::read_array_f64(self.gpu_vram);
-        if items.is_empty() {
-            return None;
-        }
-        if let Some(tok) = primary_luid {
-            if let Some((_, val)) = items.iter().find(|(name, _)| name.contains(tok)) {
-                return Some((*val).max(0.0) as u64);
+            if !any_valid {
+                return None;
             }
+            let max_pct = self
+                .gpu_engine_totals
+                .values()
+                .copied()
+                .fold(0.0f64, f64::max)
+                .clamp(0.0, 100.0);
+            Some(max_pct as f32)
         }
-        items
-            .iter()
-            .map(|(_, v)| (*v).max(0.0) as u64)
-            .max()
     }
 }
 
@@ -471,16 +500,43 @@ struct SamplerState {
 }
 
 impl SamplerState {
-    fn new() -> Self {
+    fn new(want_disk_io: bool, want_gpu: bool) -> Self {
         Self {
-            pdh: PdhSession::open(),
+            pdh: PdhSession::open(want_disk_io, want_gpu),
             primary_gpu: detect_primary_gpu(),
             prev_cpu: sample_cpu_times(),
             prev_net: sample_net_totals().map(|(i, o)| (i, o, Instant::now())),
         }
     }
 
+    fn sync_pdh(&mut self, want_disk_io: bool, want_gpu: bool) {
+        let matches = match &self.pdh {
+            Some(p) => p.has_disk_io == want_disk_io && p.has_gpu == want_gpu,
+            None => !want_disk_io && !want_gpu,
+        };
+        if !matches {
+            let had_gpu = self.pdh.as_ref().is_some_and(|p| p.has_gpu);
+            self.pdh = PdhSession::open(want_disk_io, want_gpu);
+            if had_gpu && !want_gpu {
+                crate::win_monitor::trim_process_memory();
+            }
+        }
+    }
+
+    #[cfg(test)]
     fn sample(&mut self, disk_letters: &[String]) -> SysMetricsPayload {
+        self.sample_with_flags(disk_letters, true, true, true)
+    }
+
+    fn sample_with_flags(
+        &mut self,
+        disk_letters: &[String],
+        want_gpu: bool,
+        want_vram: bool,
+        want_disk_io: bool,
+    ) -> SysMetricsPayload {
+        self.sync_pdh(want_disk_io, want_gpu);
+
         // CPU %
         let mut cpu_pct = 0.0f32;
         if let Some(cur) = sample_cpu_times() {
@@ -500,24 +556,41 @@ impl SamplerState {
         // RAM
         let (ram_pct, ram_used_gb, ram_total_gb) = sample_ram();
 
-        // PDH counters (GPU %, VRAM used, Disk R/W)
+        // PDH counters (lazy: ONLY GPU engine / Disk IO if requested; auto-reopen on sleep/resume failure)
         let primary_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
-        let (gpu_pct, vram_used_bytes, disk_read_mbs, disk_write_mbs) =
-            if let Some(pdh) = &self.pdh {
-                if pdh.collect() {
-                    let (r, w) = pdh.sample_disk_io();
-                    (
-                        pdh.sample_gpu_pct(primary_luid),
-                        pdh.sample_vram_used_bytes(primary_luid),
-                        r,
-                        w,
-                    )
+        let mut pdh_failed = false;
+        let (gpu_pct, disk_read_mbs, disk_write_mbs) = if let Some(pdh) = self.pdh.as_mut() {
+            if pdh.collect() {
+                let (r, w) = if want_disk_io {
+                    pdh.sample_disk_io()
                 } else {
-                    (None, None, 0.0, 0.0)
-                }
+                    (0.0, 0.0)
+                };
+                let g = if want_gpu {
+                    pdh.sample_gpu_pct(primary_luid)
+                } else {
+                    None
+                };
+                (g, r, w)
             } else {
-                (None, None, 0.0, 0.0)
-            };
+                pdh_failed = true;
+                (None, 0.0, 0.0)
+            }
+        } else {
+            (None, 0.0, 0.0)
+        };
+        if pdh_failed {
+            self.pdh = PdhSession::open(want_disk_io, want_gpu);
+        }
+
+        // VRAM via zero-PDH DXGI IDXGIAdapter3::QueryVideoMemoryInfo
+        let vram_used_bytes = if want_vram {
+            self.primary_gpu
+                .as_ref()
+                .and_then(|g| g.query_vram_used_bytes())
+        } else {
+            None
+        };
 
         let (vram_pct, vram_used_gb, vram_total_gb) =
             match (vram_used_bytes, self.primary_gpu.as_ref()) {
@@ -616,62 +689,79 @@ pub fn spawn_sys_metrics_monitor(
     preview_active: Arc<AtomicBool>,
     force_emit: Arc<AtomicBool>,
 ) {
-    std::thread::spawn(move || {
-        let mut sampler: Option<SamplerState> = None;
-        let mut next_emit = Instant::now();
-        let mut last_disks: Vec<String> = Vec::new();
+    let _ = std::thread::Builder::new()
+        .name("sys-metrics".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let mut sampler: Option<SamplerState> = None;
+            let mut next_emit = Instant::now();
+            let mut last_disks: Vec<String> = Vec::new();
 
-        loop {
-            let (enabled, interval_sec, disk_letters) = {
-                let s = settings.lock().unwrap();
-                (
-                    s.sys_monitor_enabled,
-                    s.sys_monitor_interval_sec.clamp(1, 5),
-                    s.effective_sys_monitor_disks(),
-                )
-            };
-            let active = enabled || preview_active.load(Ordering::Relaxed);
+            loop {
+                let (enabled, interval_sec, disk_letters, want_gpu, want_vram, want_disk_io) = {
+                    let s = settings.lock().unwrap();
+                    let m = &s.sys_monitor_metrics;
+                    (
+                        s.sys_monitor_enabled,
+                        s.sys_monitor_interval_sec.clamp(1, 5),
+                        s.effective_sys_monitor_disks(),
+                        m.gpu,
+                        m.vram,
+                        m.disk_io,
+                    )
+                };
+                let preview = preview_active.load(Ordering::Relaxed);
+                let forced_flag = force_emit.load(Ordering::Relaxed);
+                let active = enabled || preview || forced_flag;
 
-            if !active {
-                if sampler.is_some() {
-                    sampler = None;
+                if !active {
+                    if sampler.is_some() {
+                        sampler = None;
+                        crate::win_monitor::trim_process_memory();
+                    }
+                    force_emit.store(false, Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(600));
+                    continue;
                 }
-                force_emit.store(false, Ordering::Relaxed);
-                std::thread::sleep(Duration::from_millis(250));
-                continue;
-            }
 
-            if sampler.is_none() {
-                // Initialize baseline counters, wait briefly so first delta is real
-                force_emit.store(false, Ordering::Relaxed);
-                sampler = Some(SamplerState::new());
-                std::thread::sleep(Duration::from_millis(300));
-                if let Some(st) = sampler.as_mut() {
-                    let payload = st.sample(&disk_letters);
-                    bus.send(AppEvent::SysMetrics(payload));
-                }
-                last_disks = disk_letters;
-                next_emit = Instant::now() + Duration::from_secs(interval_sec as u64);
-                continue;
-            }
+                // In preview mode, sample all metrics shown in the settings preview.
+                let eff_gpu = want_gpu || preview;
+                let eff_vram = want_vram || preview;
+                let eff_disk_io = want_disk_io || preview;
 
-            let now = Instant::now();
-            let forced = force_emit.swap(false, Ordering::Relaxed);
-            if now >= next_emit || disk_letters != last_disks || forced {
-                if let Some(st) = sampler.as_mut() {
-                    let payload = st.sample(&disk_letters);
-                    bus.send(AppEvent::SysMetrics(payload));
+                if sampler.is_none() {
+                    // Initialize baseline counters, wait briefly so first delta is real
+                    force_emit.store(false, Ordering::Relaxed);
+                    sampler = Some(SamplerState::new(eff_disk_io, eff_gpu));
+                    std::thread::sleep(Duration::from_millis(300));
+                    if let Some(st) = sampler.as_mut() {
+                        let payload =
+                            st.sample_with_flags(&disk_letters, eff_gpu, eff_vram, eff_disk_io);
+                        bus.send(AppEvent::SysMetrics(payload));
+                    }
+                    last_disks = disk_letters;
+                    next_emit = Instant::now() + Duration::from_secs(interval_sec as u64);
+                    continue;
                 }
-                last_disks = disk_letters;
-                next_emit = Instant::now() + Duration::from_secs(interval_sec as u64);
-            } else {
-                // Sleep in short slices so toggling off or changing interval responds fast
-                let remaining = next_emit.saturating_duration_since(now);
-                let step = remaining.min(Duration::from_millis(200));
-                std::thread::sleep(step);
+
+                let now = Instant::now();
+                let forced = force_emit.swap(false, Ordering::Relaxed);
+                if now >= next_emit || disk_letters != last_disks || forced {
+                    if let Some(st) = sampler.as_mut() {
+                        let payload =
+                            st.sample_with_flags(&disk_letters, eff_gpu, eff_vram, eff_disk_io);
+                        bus.send(AppEvent::SysMetrics(payload));
+                    }
+                    last_disks = disk_letters;
+                    next_emit = Instant::now() + Duration::from_secs(interval_sec as u64);
+                } else {
+                    // Sleep in short slices so toggling off or changing interval responds fast
+                    let remaining = next_emit.saturating_duration_since(now);
+                    let step = remaining.min(Duration::from_millis(250));
+                    std::thread::sleep(step);
+                }
             }
-        }
-    });
+        });
 }
 
 #[cfg(test)]
@@ -683,7 +773,7 @@ mod tests {
         let drives = list_local_drives();
         assert!(!drives.is_empty(), "expected at least one local drive");
 
-        let mut sampler = SamplerState::new();
+        let mut sampler = SamplerState::new(true, true);
         std::thread::sleep(Duration::from_millis(350));
         let m = sampler.sample(&drives);
 
