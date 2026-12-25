@@ -524,9 +524,11 @@ pub fn set_active_skin(id: &str) {
             if let Ok(mut guard) = c.try_borrow_mut() {
                 if let Some(win) = guard.as_mut() {
                     win.settings.active_skin_id = id.to_string();
-                    if win.skins_loaded || win.studio_compiled.is_some() {
+                    if win.tab == SettingsTab::Studio {
                         win.studio_compiled =
                             Some(CompiledSkin::compile(crate::skins::load_single_skin(id)));
+                    } else {
+                        win.studio_compiled = None;
                     }
                     win.wardrobe_compiled = None;
                     win.acc_thumbs.clear();
@@ -792,14 +794,13 @@ pub fn open_or_focus(
         } else {
             Vec::new()
         };
-        let active_skin = skins
-            .iter()
-            .find(|s| s.id == settings.active_skin_id)
-            .or_else(|| skins.first())
-            .cloned();
-        let studio_compiled = active_skin
-            .as_ref()
-            .map(|r| CompiledSkin::compile(r.skin.clone()));
+        let studio_compiled = if start_tab == SettingsTab::Studio {
+            Some(CompiledSkin::compile(crate::skins::load_single_skin(
+                &settings.active_skin_id,
+            )))
+        } else {
+            None
+        };
 
         let ignored_apps_text = settings.ignored_apps.join(", ");
         let remote_qr_ios = settings.ios_pwa_enabled && !settings.remote_display_enabled;
@@ -917,14 +918,6 @@ fn install_fonts(ctx: &Context, minimal_popup: bool) {
             "/System/Library/Fonts/Supplemental/Courier New.ttf",
         ]
     };
-    let hub_paths: &[&str] = if cfg!(windows) {
-        &[r"C:\Windows\Fonts\consolab.ttf"]
-    } else {
-        &[
-            "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
-            "/System/Library/Fonts/SFNSMono.ttf",
-        ]
-    };
     let ui_paths: &[&str] = if cfg!(windows) {
         &[r"C:\Windows\Fonts\segoeui.ttf"]
     } else {
@@ -970,17 +963,11 @@ fn install_fonts(ctx: &Context, minimal_popup: bool) {
                     .push("segoeui".to_owned());
             }
         }
-        let mut hub_fams = fonts
+        let hub_fams = fonts
             .families
             .get(&FontFamily::Monospace)
             .cloned()
             .unwrap_or_default();
-        if let Some(bytes) = read_first_font(hub_paths) {
-            fonts
-                .font_data
-                .insert("hub".into(), Arc::new(FontData::from_owned(bytes)));
-            hub_fams.insert(0, "hub".into());
-        }
         fonts
             .families
             .insert(FontFamily::Name("hub".into()), hub_fams);
@@ -994,30 +981,6 @@ fn install_fonts(ctx: &Context, minimal_popup: bool) {
                 .entry(FontFamily::Proportional)
                 .or_default()
                 .push("segoeui".to_owned());
-        }
-        let sym_paths: &[&str] = if cfg!(windows) {
-            &[r"C:\Windows\Fonts\seguisym.ttf"]
-        } else {
-            &[
-                "/System/Library/Fonts/Apple Symbols.ttf",
-                "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
-                "/Library/Fonts/Arial Unicode.ttf",
-            ]
-        };
-        if let Some(bytes) = read_first_font(sym_paths) {
-            fonts
-                .font_data
-                .insert("seguisym".to_owned(), Arc::new(FontData::from_owned(bytes)));
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .push("seguisym".to_owned());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push("seguisym".to_owned());
         }
         if let Some(bytes) = read_first_font(mono_paths) {
             fonts
@@ -1036,17 +999,11 @@ fn install_fonts(ctx: &Context, minimal_popup: bool) {
                     .insert(0, "consola".to_owned());
             }
         }
-        let mut families = fonts
+        let families = fonts
             .families
             .get(&FontFamily::Monospace)
             .cloned()
             .unwrap_or_default();
-        if let Some(bytes) = read_first_font(hub_paths) {
-            fonts
-                .font_data
-                .insert("hub".into(), Arc::new(FontData::from_owned(bytes)));
-            families.insert(0, "hub".into());
-        }
         fonts
             .families
             .insert(FontFamily::Name("hub".into()), families);
@@ -2062,7 +2019,13 @@ impl SettingsWindow {
         if let Some(h) = self.skin_thumbs.get(&rec.id) {
             return h.clone();
         }
-        let compiled = CompiledSkin::compile(rec.skin.clone());
+        let skin = crate::skins::parse_skin_for_preview(
+            rec.raw_json.as_ref(),
+            (!rec.builtin).then_some(rec.id.as_str()),
+        )
+        .map(Arc::new)
+        .unwrap_or_else(|| crate::skins::load_single_skin(&rec.id));
+        let compiled = CompiledSkin::compile(skin);
         let mut stage = PixelStage::new();
         let st = RenderState::default();
         render_skin(&mut stage, &compiled, &st);
@@ -2081,14 +2044,21 @@ impl SettingsWindow {
         }
         self.skins = load_all_skins();
         self.skins_loaded = true;
-        if self.studio_compiled.is_none() {
-            self.studio_compiled = self
-                .skins
-                .iter()
-                .find(|s| s.id == self.settings.active_skin_id)
-                .or_else(|| self.skins.first())
-                .map(|r| CompiledSkin::compile(r.skin.clone()));
+    }
+
+    fn ensure_studio_compiled(&mut self) {
+        if self.studio_compiled.is_some() {
+            return;
         }
+        if !self.studio_json.trim().is_empty() {
+            let res = validate_skin_json(&self.studio_json);
+            if let Some(skin) = res.skin {
+                self.studio_compiled = Some(CompiledSkin::compile(Arc::new(skin)));
+                return;
+            }
+        }
+        let skin = crate::skins::load_single_skin(&self.settings.active_skin_id);
+        self.studio_compiled = Some(CompiledSkin::compile(skin));
     }
 
     fn ensure_wardrobe_compiled(&mut self) {
@@ -2104,7 +2074,13 @@ impl SettingsWindow {
                 .iter()
                 .find(|s| s.id == active_id)
                 .or_else(|| self.skins.first())
-                .map(|r| r.skin.clone())
+                .and_then(|r| {
+                    crate::skins::parse_skin_for_preview(
+                        r.raw_json.as_ref(),
+                        (!r.builtin).then_some(r.id.as_str()),
+                    )
+                    .map(Arc::new)
+                })
                 .unwrap_or_else(|| crate::skins::load_single_skin(&active_id));
             self.wardrobe_compiled = Some((active_id, CompiledSkin::compile(skin)));
         }
@@ -2313,9 +2289,15 @@ impl SettingsWindow {
             self.ensure_skins_loaded();
         }
         if self.tab == SettingsTab::Studio {
+            self.ensure_studio_compiled();
             self.update_studio_preview();
-        } else if self.tab == SettingsTab::Wardrobe {
-            self.update_wardrobe_preview();
+        } else {
+            if self.studio_compiled.is_some() {
+                self.studio_compiled = None;
+            }
+            if self.tab == SettingsTab::Wardrobe {
+                self.update_wardrobe_preview();
+            }
         }
 
         let dark = self.tab == SettingsTab::Quick || self.is_dark();
@@ -2360,6 +2342,7 @@ impl SettingsWindow {
 
         let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(logical_w, logical_h))),
+            max_texture_side: Some(1024),
             time: Some(self.start_time.elapsed().as_secs_f64()),
             events: std::mem::take(&mut self.pending_events),
             modifiers: current_modifiers(),
@@ -2882,7 +2865,7 @@ impl SettingsWindow {
 
         if let Some(rec) = clicked_skin {
             self.settings.active_skin_id = rec.id.clone();
-            self.studio_compiled = Some(CompiledSkin::compile(rec.skin));
+            self.studio_compiled = None;
             self.wardrobe_compiled = None;
             self.acc_thumbs.clear();
             self.commit_settings();
@@ -2891,7 +2874,7 @@ impl SettingsWindow {
             self.pending_dialog = Some(PendingFileDialog::ExportSkinJson {
                 name: rec.name,
                 id: rec.id,
-                raw: rec.raw_json,
+                raw: rec.raw_json.into_owned(),
             });
         }
         if let Some(d) = ask_delete {
@@ -3055,18 +3038,35 @@ impl SettingsWindow {
                                     .inner_margin(Margin::symmetric(12, 8))
                                     .show(ui, |ui| {
                                         ui.set_width((editor_w - 24.0).max(120.0));
-                                        ui.add(
-                                            egui::Label::new(
-                                                RichText::new(i18n::tr(
-                                                    lang,
-                                                    "✓ Скин валиден и готов к сохранению.",
-                                                    "✓ Skin JSON is valid and ready to save.",
-                                                ))
-                                                .color(pal.success)
-                                                .size(12.0),
-                                            )
-                                            .wrap(),
-                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 6.0;
+                                            let (chk_r, _) = ui.allocate_exact_size(
+                                                Vec2::new(12.0, 12.0),
+                                                Sense::hover(),
+                                            );
+                                            let c = chk_r.center();
+                                            let st = Stroke::new(1.8_f32, pal.success);
+                                            ui.painter().line_segment(
+                                                [Pos2::new(c.x - 4.0, c.y + 0.2), Pos2::new(c.x - 1.2, c.y + 3.0)],
+                                                st,
+                                            );
+                                            ui.painter().line_segment(
+                                                [Pos2::new(c.x - 1.2, c.y + 3.0), Pos2::new(c.x + 4.2, c.y - 2.8)],
+                                                st,
+                                            );
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(i18n::tr(
+                                                        lang,
+                                                        "Скин валиден и готов к сохранению.",
+                                                        "Skin JSON is valid and ready to save.",
+                                                    ))
+                                                    .color(pal.success)
+                                                    .size(12.0),
+                                                )
+                                                .wrap(),
+                                            );
+                                        });
                                     });
                             }
                         },
@@ -4384,7 +4384,7 @@ impl SettingsWindow {
                 ui.painter().rect_filled(sep_r, 0.0, pal.border);
                 ui.add_space(10.0);
 
-                let btn_label = if cfg!(target_os = "macos") { i18n::mac_text(lang,"keyboard") } else { i18n::tr(lang, "Настройки Windows ↗", "Windows Settings ↗") };
+                let btn_label = if cfg!(target_os = "macos") { i18n::mac_text(lang,"keyboard") } else { i18n::tr(lang, "Настройки Windows →", "Windows Settings →") };
                 let btn_galley = ui.painter().layout_no_wrap(
                     btn_label.to_string(),
                     egui::FontId::proportional(13.5),
@@ -5785,7 +5785,7 @@ impl SettingsWindow {
                                                         .map(|i| i.name(lang.as_str()))
                                                         .unwrap_or(preview_tier.reward);
                                                     let prize_lbl = if maxed {
-                                                        format!("★ {prize_name}")
+                                                        format!("• {prize_name}")
                                                     } else if lang == Lang::En {
                                                         format!("Next: {prize_name}")
                                                     } else {
@@ -5840,16 +5840,33 @@ impl SettingsWindow {
                                                     .color(pal.ink_secondary),
                                             );
                                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                                let rem_txt = def
-                                                    .format_remaining(&self.achievements.stats, lvl, lang.as_str())
-                                                    .unwrap_or_else(|| {
-                                                        i18n::tr(lang, "Максимум ✓", "Maxed ✓").to_string()
-                                                    });
-                                                ui.label(
-                                                    RichText::new(rem_txt)
-                                                        .size(11.0)
-                                                        .color(if maxed { pal.success } else { pal.ink_muted }),
-                                                );
+                                                if let Some(rem_txt) = def.format_remaining(&self.achievements.stats, lvl, lang.as_str()) {
+                                                    ui.label(
+                                                        RichText::new(rem_txt)
+                                                            .size(11.0)
+                                                            .color(pal.ink_muted),
+                                                    );
+                                                } else {
+                                                    let (chk_r, _) = ui.allocate_exact_size(
+                                                        Vec2::new(10.0, 10.0),
+                                                        Sense::hover(),
+                                                    );
+                                                    let c = chk_r.center();
+                                                    let st = Stroke::new(1.6_f32, pal.success);
+                                                    ui.painter().line_segment(
+                                                        [Pos2::new(c.x - 3.2, c.y + 0.2), Pos2::new(c.x - 1.0, c.y + 2.5)],
+                                                        st,
+                                                    );
+                                                    ui.painter().line_segment(
+                                                        [Pos2::new(c.x - 1.0, c.y + 2.5), Pos2::new(c.x + 3.4, c.y - 2.3)],
+                                                        st,
+                                                    );
+                                                    ui.label(
+                                                        RichText::new(i18n::tr(lang, "Максимум", "Maxed"))
+                                                            .size(11.0)
+                                                            .color(pal.success),
+                                                    );
+                                                }
                                             });
                                         });
 
@@ -7859,7 +7876,11 @@ unsafe fn panel_proc(
                         if nw > 0 && nh > 0 {
                             win.width = nw;
                             win.height = nh;
-                            win.fb.resize(nw * nh, [39, 30, 21, 255]);
+                            let needed = nw * nh;
+                            win.fb.resize(needed, [39, 30, 21, 255]);
+                            if win.fb.capacity() > needed.saturating_mul(2) {
+                                win.fb.shrink_to_fit();
+                            }
                             win.dirty = true;
                             let _ = InvalidateRect(hwnd, None, false);
                         }
@@ -8520,7 +8541,7 @@ mod tests {
             "Clawd".to_string(),
         );
         let skins = load_all_skins();
-        let studio_compiled = skins.first().map(|r| CompiledSkin::compile(r.skin.clone()));
+        let studio_compiled: Option<CompiledSkin> = None;
         let mut achievements = AchievementsData::default();
         if let Some(first) = BRANCHES.first() {
             achievements.levels.insert(first.id.to_string(), 1);
@@ -9041,7 +9062,7 @@ mod tests {
             "Clawd".to_string(),
         );
         let skins = load_all_skins();
-        let studio_compiled = skins.first().map(|r| CompiledSkin::compile(r.skin.clone()));
+        let studio_compiled: Option<CompiledSkin> = None;
 
         let mut win = SettingsWindow {
             popup: Default::default(),
@@ -9334,7 +9355,7 @@ mod tests {
         }
 
         let sample_json = include_str!("../skins/clawd.json").to_string();
-        let studio_compiled = skins.first().map(|r| CompiledSkin::compile(r.skin.clone()));
+        let studio_compiled: Option<CompiledSkin> = None;
         let mut win = SettingsWindow {
             popup: Default::default(),
             search: navigation::Search::new(),
@@ -9404,7 +9425,8 @@ mod tests {
             dirty: true,
         };
 
-        // 1. Syncing studio_skin_name from JSON and editing it updates JSON
+        // 1. Starts with studio_compiled = None; editing studio_skin_name updates JSON & compiles preview.
+        assert!(win.studio_compiled.is_none());
         win.sync_studio_name_from_json();
         assert!(!win.studio_skin_name.is_empty());
         win.studio_skin_name = "Кибер Кот".to_string();
@@ -9413,7 +9435,7 @@ mod tests {
         assert_eq!(parsed.get("name").and_then(|v| v.as_str()), Some("Кибер Кот"));
 
         // 2. Render Skins, Studio, Wardrobe, Achievements (expanded), and Breaks (disabled & enabled Smoke Timer)
-        // at both narrow 680px and default 940px widths
+        // at both narrow 680px and default 940px widths; also verify studio_compiled is lazy & dropped off Studio tab.
         for (w, h) in [(680usize, 720usize), (940usize, 740usize)] {
             win.width = w;
             win.height = h;
@@ -9428,6 +9450,14 @@ mod tests {
                 win.tab = tab;
                 win.render_frame();
                 win.render_frame();
+                if tab == SettingsTab::Studio {
+                    assert!(win.studio_compiled.is_some(), "Studio tab must lazily compile preview");
+                } else {
+                    assert!(
+                        win.studio_compiled.is_none(),
+                        "Non-Studio tab {tab:?} must drop studio_compiled to save RAM"
+                    );
+                }
                 assert!(
                     win.fb.iter().any(|px| px != &win.fb[0]),
                     "Tab {tab:?} rendered blank at {w}x{h}"

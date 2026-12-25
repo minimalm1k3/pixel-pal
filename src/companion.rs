@@ -4832,6 +4832,8 @@ impl CompanionState {
                                 if copied {
                                     crate::watcher::mark_current_clipboard_as_self();
                                 }
+                                drop(bgra);
+                                crate::win_monitor::trim_process_memory();
                                 copied
                             } else {
                                 false

@@ -2,8 +2,9 @@
 //!
 //! Strict memory invariants:
 //! - At most `MAX_TEXT_IN_RAM` (2) newest Text entries stay in RAM; older texts spill to `<spool_dir>/txt_<id>.utf8`.
-//! - At most `MAX_IMAGE_IN_RAM` (1) newest Image entry stays in RAM as top-down BGRA32;
-//!   older images spill to `<spool_dir>/img_<id>.png` (streamed row-by-row with fast PNG compression).
+//! - At most `MAX_IMAGE_IN_RAM` (1) newest Image entry stays in RAM as fast-compressed PNG bytes
+//!   (`<= MAX_RAM_IMAGE_PNG_BYTES`, typically 0.4–1.5 MB instead of 16.6–33.2 MB raw BGRA);
+//!   oversized or older images spill straight to `<spool_dir>/img_<id>.png` without re-encoding.
 //! - Total history is capped at `MAX_ENTRIES` (40).
 //! - Spool files live in a temporary local directory tagged with `boot.meta` (OS boot epoch seconds)
 //!   and are automatically wiped on the first launch after an OS reboot.
@@ -19,6 +20,7 @@ pub const MAX_ENTRIES: usize = 40;
 pub const MAX_SPOOL_BYTES: u64 = 128 * 1024 * 1024; // 128 MB disk spool cap
 pub const MAX_TEXT_IN_RAM: usize = 2;
 pub const MAX_IMAGE_IN_RAM: usize = 1;
+pub const MAX_RAM_IMAGE_PNG_BYTES: usize = 3 * 1024 * 1024; // 3 MB cap for the 1 in-RAM PNG image
 pub const THUMB_MAX_W: u32 = 52;
 pub const THUMB_MAX_H: u32 = 36;
 
@@ -35,8 +37,8 @@ pub enum TextStorage {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ImageStorage {
-    /// Top-down 32-bit BGRA pixels (4 bytes per pixel).
-    InRam(Vec<u8>),
+    /// Fast-compressed PNG bytes held in RAM (`<= MAX_RAM_IMAGE_PNG_BYTES`).
+    InRamPng(Vec<u8>),
     /// Fast-compressed PNG file on disk (`img_<id>.png`).
     OnDisk(PathBuf),
 }
@@ -124,6 +126,7 @@ pub struct ClipSpool {
     boot_epoch_sec: i64,
     max_entries: usize,
     max_spool_bytes: u64,
+    max_ram_image_png_bytes: usize,
     next_id: u64,
     entries: VecDeque<ClipEntry>,
     cleanup_dir_on_drop: bool,
@@ -273,6 +276,7 @@ impl ClipSpool {
                 boot_epoch_sec,
                 max_entries,
                 max_spool_bytes,
+                max_ram_image_png_bytes: MAX_RAM_IMAGE_PNG_BYTES,
                 next_id: 1,
                 entries: VecDeque::new(),
                 cleanup_dir_on_drop: false,
@@ -285,6 +289,7 @@ impl ClipSpool {
             boot_epoch_sec,
             max_entries,
             max_spool_bytes,
+            max_ram_image_png_bytes: MAX_RAM_IMAGE_PNG_BYTES,
             next_id: 1,
             entries: VecDeque::new(),
             cleanup_dir_on_drop: false,
@@ -384,7 +389,15 @@ impl ClipSpool {
             }
         }
 
+        let raw_len = bgra.len();
         let (thumb_pbgra, thumb_w, thumb_h) = make_thumb_pbgra(&bgra, width, height);
+        // Immediately row-stream raw BGRA into compact fast PNG bytes (typically 0.4–1.5 MB
+        // instead of 16.6–33.2 MB raw BGRA) and drop raw `bgra` right away!
+        let Ok(png_bytes) = crate::screenshot::encode_bgra_to_png(&bgra, width, height) else {
+            return false;
+        };
+        drop(bgra);
+
         let id = self.alloc_id();
         self.entries.push_front(ClipEntry {
             id,
@@ -398,10 +411,13 @@ impl ClipSpool {
                 thumb_pbgra,
                 thumb_w,
                 thumb_h,
-                storage: ImageStorage::InRam(bgra),
+                storage: ImageStorage::InRamPng(png_bytes),
             },
         });
-        self.enforce_tiering();
+        let trimmed = self.enforce_tiering();
+        if !trimmed && raw_len >= 4 * 1024 * 1024 {
+            crate::win_monitor::trim_process_memory();
+        }
         true
     }
 
@@ -429,13 +445,10 @@ impl ClipSpool {
             .get(idx)
             .ok_or_else(|| "clipboard entry index out of bounds".to_string())?;
         match &entry.data {
-            ClipData::Image {
-                width,
-                height,
-                storage,
-                ..
-            } => match storage {
-                ImageStorage::InRam(bgra) => Ok((bgra.clone(), *width, *height)),
+            ClipData::Image { storage, .. } => match storage {
+                ImageStorage::InRamPng(png_bytes) => {
+                    decode_png_reader(std::io::Cursor::new(png_bytes.as_slice()))
+                }
                 ImageStorage::OnDisk(path) => decode_png_to_bgra(path),
             },
             ClipData::Text { .. } => Err("clipboard entry is text, not an image".to_string()),
@@ -528,10 +541,11 @@ impl ClipSpool {
         }
     }
 
-    /// Enforces strict RAM limits (`<= 2` Texts, `<= 1` Image), item-count cap (`max_entries`),
-    /// and total disk spool byte-size cap (`max_spool_bytes`), automatically evicting oldest entries
-    /// and deleting their disk files whenever either limit is exceeded.
-    fn enforce_tiering(&mut self) {
+    /// Enforces strict RAM limits (`<= 2` Texts, `<= 1` Image `<= max_ram_image_png_bytes`),
+    /// item-count cap (`max_entries`), and total disk spool byte-size cap (`max_spool_bytes`),
+    /// automatically evicting oldest entries and deleting their disk files whenever either limit is exceeded.
+    /// Returns `true` if `trim_process_memory()` was called.
+    fn enforce_tiering(&mut self) -> bool {
         let _ = std::fs::create_dir_all(&self.dir);
         while self.entries.len() > self.max_entries {
             if let Some(popped) = self.entries.pop_back() {
@@ -542,6 +556,7 @@ impl ClipSpool {
         let mut text_seen = 0usize;
         let mut image_seen = 0usize;
         let mut spilled_image = false;
+        let max_ram_png = self.max_ram_image_png_bytes;
 
         for entry in &mut self.entries {
             let id = entry.id;
@@ -562,18 +577,21 @@ impl ClipSpool {
                     text_seen += 1;
                 }
                 ClipData::Image {
-                    width,
-                    height,
                     thumb_pbgra,
                     thumb_w,
                     thumb_h,
                     storage,
                     ..
                 } => {
-                    if image_seen >= MAX_IMAGE_IN_RAM {
-                        if let ImageStorage::InRam(bgra) = storage {
+                    let oversized_in_ram = matches!(
+                        storage,
+                        ImageStorage::InRamPng(bytes) if bytes.len() > max_ram_png
+                    );
+                    if image_seen >= MAX_IMAGE_IN_RAM || oversized_in_ram {
+                        if let ImageStorage::InRamPng(png_bytes) = storage {
                             let path = self.dir.join(format!("img_{id}.png"));
-                            if encode_bgra_to_png_file(&path, bgra, *width, *height).is_ok() {
+                            // Write already-compressed PNG bytes straight to disk (zero re-encoding!).
+                            if atomic_write_bytes(&path, png_bytes).is_ok() {
                                 let tpath = self.dir.join(format!("thumb_{id}.bin"));
                                 let _ = write_thumb_bin(&tpath, *thumb_w, *thumb_h, thumb_pbgra);
                                 let img_sz =
@@ -606,6 +624,7 @@ impl ClipSpool {
         if spilled_image {
             crate::win_monitor::trim_process_memory();
         }
+        spilled_image
     }
 
     fn prune_orphan_files(&self) {
@@ -752,8 +771,8 @@ impl ClipSpool {
                     let tname = format!("thumb_{}.bin", entry.id);
                     let tpath = self.dir.join(&tname);
                     let ok = match storage {
-                        ImageStorage::InRam(bgra) => {
-                            let img_ok = encode_bgra_to_png_file(&path, bgra, *width, *height).is_ok();
+                        ImageStorage::InRamPng(png_bytes) => {
+                            let img_ok = atomic_write_bytes(&path, png_bytes).is_ok();
                             if img_ok {
                                 let _ = write_thumb_bin(&tpath, *thumb_w, *thumb_h, thumb_pbgra);
                             }
@@ -863,10 +882,23 @@ impl ClipSpool {
                     }
                     self.next_id = self.next_id.max(id.saturating_add(1));
                     let safe_tfile = thumb_file.filter(|f| is_safe_filename(f));
-                    if image_seen < MAX_IMAGE_IN_RAM {
-                        if let Ok((bgra, dw, dh)) = decode_png_to_bgra(&path) {
-                            let (thumb_pbgra, thumb_w, thumb_h) =
-                                make_thumb_pbgra(&bgra, dw, dh);
+                    let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    if image_seen < MAX_IMAGE_IN_RAM
+                        && file_len <= self.max_ram_image_png_bytes as u64
+                    {
+                        if let Ok(png_bytes) = std::fs::read(&path) {
+                            let thumb_loaded = safe_tfile
+                                .as_ref()
+                                .and_then(|tf| read_thumb_bin(&self.dir.join(tf)));
+                            let (thumb_pbgra, thumb_w, thumb_h) = match thumb_loaded {
+                                Some(t) => t,
+                                None => match decode_png_reader(std::io::Cursor::new(
+                                    png_bytes.as_slice(),
+                                )) {
+                                    Ok((bgra, dw, dh)) => make_thumb_pbgra(&bgra, dw, dh),
+                                    Err(_) => continue,
+                                },
+                            };
                             let _ = std::fs::remove_file(&path);
                             if let Some(ref tf) = safe_tfile {
                                 let _ = std::fs::remove_file(self.dir.join(tf));
@@ -878,13 +910,13 @@ impl ClipSpool {
                                 preview: String::new(),
                                 disk_bytes: 0,
                                 data: ClipData::Image {
-                                    width: dw,
-                                    height: dh,
+                                    width,
+                                    height,
                                     hash,
                                     thumb_pbgra,
                                     thumb_w,
                                     thumb_h,
-                                    storage: ImageStorage::InRam(bgra),
+                                    storage: ImageStorage::InRamPng(png_bytes),
                                 },
                             });
                         }
@@ -971,71 +1003,14 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// Streams a top-down BGRA32 buffer to a fast-compressed PNG file row-by-row,
-/// allocating only one single row (`width * 4` bytes) instead of a second full-image Vec.
-fn encode_bgra_to_png_file(path: &Path, bgra: &[u8], w: u32, h: u32) -> Result<(), String> {
-    let expected = (w as usize)
-        .checked_mul(h as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or("image dimension overflow")?;
-    if bgra.len() < expected || w == 0 || h == 0 {
-        return Err("invalid BGRA buffer dimensions".to_string());
-    }
-
-    let tmp = path.with_extension("png.tmp");
-    let write_res = (|| -> Result<(), String> {
-        let file = std::fs::File::create(&tmp).map_err(|e| format!("create png tmp failed: {e}"))?;
-        let bw = std::io::BufWriter::with_capacity(64 * 1024, file);
-        let mut enc = png::Encoder::new(bw, w, h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        let mut writer = enc
-            .write_header()
-            .map_err(|e| format!("png header error: {e}"))?;
-        let mut stream = writer
-            .stream_writer()
-            .map_err(|e| format!("png stream writer error: {e}"))?;
-
-        let row_bytes = (w as usize) * 4;
-        let mut row_rgba = vec![0u8; row_bytes];
-        for y in 0..h as usize {
-            let src = &bgra[y * row_bytes..(y + 1) * row_bytes];
-            for (spx, dpx) in src.chunks_exact(4).zip(row_rgba.chunks_exact_mut(4)) {
-                dpx[0] = spx[2];
-                dpx[1] = spx[1];
-                dpx[2] = spx[0];
-                dpx[3] = spx[3];
-            }
-            stream
-                .write_all(&row_rgba)
-                .map_err(|e| format!("png row write error: {e}"))?;
-        }
-        stream
-            .finish()
-            .map_err(|e| format!("png stream finish error: {e}"))?;
-        Ok(())
-    })();
-
-    if let Err(e) = write_res {
-        let _ = std::fs::remove_file(&tmp);
-        return Err(e);
-    }
-
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        let _ = std::fs::remove_file(path);
-        if let Err(e2) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("rename png tmp failed: {e} / {e2}"));
-        }
-    }
-    Ok(())
-}
-
 /// Decodes a PNG file back into top-down 32-bit BGRA pixels.
 fn decode_png_to_bgra(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
     let file = std::fs::File::open(path).map_err(|e| format!("open image spool failed: {e}"))?;
-    let mut decoder = png::Decoder::new(std::io::BufReader::new(file));
+    decode_png_reader(std::io::BufReader::new(file))
+}
+
+fn decode_png_reader<R: std::io::Read>(reader_src: R) -> Result<(Vec<u8>, u32, u32), String> {
+    let mut decoder = png::Decoder::new(reader_src);
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder
         .read_info()
@@ -1318,21 +1293,27 @@ mod tests {
             assert!(spool.push_image(64, 48, img3.clone(), "10:03".into()));
             assert_eq!(spool.len(), 3);
 
-            // Entry 0 (img3) must be InRam
+            // Entry 0 (img3) must be InRamPng (compact compressed PNG, not raw BGRA!)
             match &spool[0].data {
                 ClipData::Image {
-                    storage: ImageStorage::InRam(buf),
+                    storage: ImageStorage::InRamPng(buf),
                     thumb_w,
                     thumb_h,
                     thumb_pbgra,
                     ..
                 } => {
-                    assert_eq!(buf.len(), 64 * 48 * 4);
+                    assert_eq!(&buf[..8], b"\x89PNG\r\n\x1a\n", "in-RAM image must be PNG-encoded");
+                    assert!(
+                        buf.len() < 64 * 48 * 4,
+                        "compressed PNG ({} B) must be smaller than raw BGRA ({} B)",
+                        buf.len(),
+                        64 * 48 * 4
+                    );
                     assert!(*thumb_w > 0 && *thumb_w <= THUMB_MAX_W);
                     assert!(*thumb_h > 0 && *thumb_h <= THUMB_MAX_H);
                     assert_eq!(thumb_pbgra.len(), (*thumb_w * *thumb_h * 4) as usize);
                 }
-                other => panic!("newest image must be InRam, got {other:?}"),
+                other => panic!("newest image must be InRamPng, got {other:?}"),
             }
 
             // Entries 1 (img2) and 2 (img1) must be OnDisk as .png
@@ -1402,7 +1383,7 @@ mod tests {
                     matches!(
                         e.data,
                         ClipData::Image {
-                            storage: ImageStorage::InRam(_),
+                            storage: ImageStorage::InRamPng(_),
                             ..
                         }
                     )
@@ -1459,7 +1440,7 @@ mod tests {
             assert!(matches!(
                 spool[0].data,
                 ClipData::Image {
-                    storage: ImageStorage::InRam(_),
+                    storage: ImageStorage::InRamPng(_),
                     ..
                 }
             ));
@@ -1640,5 +1621,30 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&dir_img);
+    }
+
+    #[test]
+    fn oversized_in_ram_png_spills_directly_to_disk_without_exceeding_ram_cap() {
+        let dir = unique_test_dir("oversized_png_cap");
+        {
+            let mut spool = ClipSpool::with_dir(dir.clone(), 1_000_000);
+            // Set a tight cap (512 bytes) to exercise the MAX_RAM_IMAGE_PNG_BYTES overflow path deterministically.
+            spool.max_ram_image_png_bytes = 512;
+            let img = synthetic_bgra(64, 48, 33);
+            assert!(spool.push_image(64, 48, img.clone(), "16:00".into()));
+            assert_eq!(spool.len(), 1);
+            match &spool[0].data {
+                ClipData::Image {
+                    storage: ImageStorage::OnDisk(p),
+                    ..
+                } => {
+                    assert!(p.is_file(), "oversized PNG must spill straight to disk");
+                    assert!(spool[0].disk_bytes > 512);
+                }
+                other => panic!("oversized newest image must spill to OnDisk, got {other:?}"),
+            }
+            assert_eq!(spool.get_image_bgra(0).unwrap(), (img, 64, 48));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

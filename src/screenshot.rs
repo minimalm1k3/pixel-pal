@@ -271,9 +271,8 @@ fn timestamp_filename() -> String {
     )
 }
 
-/// Shows a native Windows Save dialog for the BGRA screenshot. Returns saved path or None if cancelled.
-pub fn save_bgra_dialog(bgra: &[u8], w: u32, h: u32) -> Result<Option<String>, String> {
-    let png_bytes = encode_bgra_to_png(bgra, w, h)?;
+/// Shows a native Windows Save dialog for pre-encoded PNG bytes. Returns saved path or None if cancelled.
+pub fn save_png_dialog(png_bytes: &[u8]) -> Result<Option<String>, String> {
     let name = timestamp_filename();
     let Some(path) = rfd::FileDialog::new()
         .set_directory(default_save_dir())
@@ -283,11 +282,17 @@ pub fn save_bgra_dialog(bgra: &[u8], w: u32, h: u32) -> Result<Option<String>, S
     else {
         return Ok(None);
     };
-    std::fs::write(&path, &png_bytes).map_err(|e| e.to_string())?;
+    std::fs::write(&path, png_bytes).map_err(|e| e.to_string())?;
     if let Some(parent) = path.parent() {
         *LAST_SAVE_DIR.lock().unwrap() = Some(parent.to_path_buf());
     }
     Ok(Some(path.to_string_lossy().to_string()))
+}
+
+/// Shows a native Windows Save dialog for the BGRA screenshot. Returns saved path or None if cancelled.
+pub fn save_bgra_dialog(bgra: &[u8], w: u32, h: u32) -> Result<Option<String>, String> {
+    let png_bytes = encode_bgra_to_png(bgra, w, h)?;
+    save_png_dialog(&png_bytes)
 }
 
 include!("hotkeys.rs");

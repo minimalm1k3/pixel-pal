@@ -593,7 +593,7 @@ impl Desktop {
         let c = &mut self.pet;
         let r = &mut self.radial;
         let now = Instant::now();
-        let dt = (now - self.last).as_secs_f32().min(0.06);
+        let dt = (now - self.last).as_secs_f32().clamp(0.0005, 0.05);
         self.last = now;
         let pulse = self.heartbeat.elapsed() >= Duration::from_secs(1);
         if pulse {

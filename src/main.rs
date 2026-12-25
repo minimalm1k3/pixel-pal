@@ -123,7 +123,7 @@ use super::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use windows::core::{implement, w};
@@ -169,11 +169,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, HICON,
     IDC_ARROW, IDC_HAND, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, MF_CHECKED,
     MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL, WM_QUERYENDSESSION,
-    WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    TPM_LEFTALIGN, TPM_RETURNCMD, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_ENDSESSION, WM_HOTKEY, WM_KEYDOWN,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NULL,
+    WM_QUERYENDSESSION, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use companion::{compute_main_window_size, CompanionState, HitAction, HubResizeDir};
@@ -186,6 +186,97 @@ const MAIN_CLASS: windows::core::PCWSTR = w!("PixelPalNativeMain");
 const HUD_CLASS: windows::core::PCWSTR = w!("PixelPalNativeHud");
 const RADIAL_CLASS: windows::core::PCWSTR = w!("PixelPalNativeRadial");
 const ANIM_TIMER_ID: usize = 1;
+const WM_APP_RADIAL_VSYNC: u32 = WM_APP + 3;
+
+/// Zero-overhead on-demand DWM VSync pacer for the radial hover menu.
+/// Blocks on a `Condvar` (0% CPU, 0 wakeups) whenever the radial menu is idle,
+/// and wakes on hardware DWM VBlank (`DwmFlush`, e.g. exact 240 Hz / 4.167 ms) while animating.
+struct RadialVsyncPacer {
+    state: Arc<(Mutex<(bool, bool)>, Condvar)>, // (active, stop)
+    frame_queued: Arc<AtomicBool>,
+    active_cached: bool,
+    started: bool,
+}
+
+impl RadialVsyncPacer {
+    fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new((false, false)), Condvar::new())),
+            frame_queued: Arc::new(AtomicBool::new(false)),
+            active_cached: false,
+            started: false,
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.active_cached
+    }
+
+    fn set_active(&mut self, main_hwnd: HWND, active: bool) {
+        if active && !self.started {
+            let state = self.state.clone();
+            let queued = self.frame_queued.clone();
+            let hwnd_raw = main_hwnd.0 as isize;
+            if std::thread::Builder::new()
+                .name("radial-vsync".into())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    use windows::Win32::Graphics::Dwm::DwmFlush;
+                    let (lock, cvar) = &*state;
+                    loop {
+                        {
+                            let mut g = lock.lock().unwrap();
+                            while !g.0 && !g.1 {
+                                g = cvar.wait(g).unwrap();
+                            }
+                            if g.1 {
+                                break;
+                            }
+                        }
+                        if unsafe { DwmFlush().is_err() } {
+                            std::thread::sleep(Duration::from_millis(4));
+                        }
+                        let still_active = {
+                            let g = lock.lock().unwrap();
+                            g.0 && !g.1
+                        };
+                        if still_active && !queued.swap(true, Ordering::AcqRel) {
+                            unsafe {
+                                let _ = PostMessageW(
+                                    HWND(hwnd_raw as *mut _),
+                                    WM_APP_RADIAL_VSYNC,
+                                    WPARAM(0),
+                                    LPARAM(0),
+                                );
+                            }
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                self.started = true;
+            }
+        }
+        if self.active_cached != active {
+            self.active_cached = active;
+            let (lock, cvar) = &*self.state;
+            let mut g = lock.lock().unwrap();
+            g.0 = active;
+            if active {
+                cvar.notify_one();
+            }
+        }
+    }
+
+    fn stop(&mut self) {
+        self.active_cached = false;
+        let (lock, cvar) = &*self.state;
+        let mut g = lock.lock().unwrap();
+        g.0 = false;
+        g.1 = true;
+        cvar.notify_one();
+    }
+}
 
 const TRAY_REMINDER: u32 = 1012;
 const TRAY_CMD_SHOW: u32 = 1001;
@@ -344,6 +435,7 @@ struct AppRuntime {
     radial_mouse_tracked: bool,
     radial: RadialMenuState,
     radial_last_step: Instant,
+    radial_vsync: RadialVsyncPacer,
     companion: CompanionState,
     rx: mpsc::Receiver<AppEvent>,
     shared_settings: Arc<Mutex<storage::AppSettings>>,
@@ -743,6 +835,7 @@ pub(super) fn run() {
             radial_mouse_tracked: false,
             radial: RadialMenuState::default(),
             radial_last_step: now_init,
+            radial_vsync: RadialVsyncPacer::new(),
             companion,
             rx,
             shared_settings: shared_settings.clone(),
@@ -971,7 +1064,6 @@ impl AppRuntime {
                 }
                 self.hud_visible = false;
                 self.hud_surf = None;
-                win_monitor::trim_process_memory();
             } else {
                 self.hud_surf = None;
             }
@@ -1015,19 +1107,34 @@ impl AppRuntime {
         self.companion.hud_needs_redraw = false;
     }
 
+    fn sync_radial_vsync(&mut self) {
+        let active = self.companion.is_radial_active();
+        let should_pace = !self.companion.is_desktop_hidden()
+            && !self.companion.hub_open
+            && !settings_ui::popup_open()
+            && self.radial.is_animating(active);
+        if should_pace && !self.radial_vsync.is_active() {
+            self.radial_last_step = Instant::now();
+        }
+        self.radial_vsync.set_active(self.main_hwnd, should_pace);
+    }
+
     fn hide_radial_immediate(&mut self) {
         self.radial_mouse_tracked = false;
         self.companion.hovered_radial = false;
         self.companion.radial_bridge = false;
         self.radial.reset();
+        self.radial_vsync.set_active(self.main_hwnd, false);
         if self.radial_visible {
             unsafe {
                 let _ = ShowWindow(self.radial_hwnd, SW_HIDE);
             }
             self.radial_visible = false;
-            self.radial_surf = None;
-            win_monitor::trim_process_memory();
-        } else {
+        }
+        if self.companion.is_desktop_hidden()
+            || self.companion.sleeping
+            || self.companion.settings.dnd
+        {
             self.radial_surf = None;
         }
     }
@@ -1044,16 +1151,18 @@ impl AppRuntime {
                     let _ = ShowWindow(self.radial_hwnd, SW_HIDE);
                 }
                 self.radial_visible = false;
-                self.radial_surf = None;
-                win_monitor::trim_process_memory();
-            } else {
+            }
+            if self.companion.is_desktop_hidden()
+                || self.companion.sleeping
+                || self.companion.settings.dnd
+            {
                 self.radial_surf = None;
             }
             return;
         }
 
         if self.radial_surf.is_none() {
-            match LayeredSurface::new(&self.d2d, 260, 260) {
+            match LayeredSurface::new(&self.d2d, 220, 160) {
                 Ok(surf) => self.radial_surf = Some(surf),
                 Err(_) => return,
             }
@@ -1123,6 +1232,7 @@ impl AppRuntime {
                 let _ = SetTimer(self.main_hwnd, ANIM_TIMER_ID, desired_ms, None);
             }
         }
+        self.sync_radial_vsync();
     }
 
     fn prepare_screenshot(&mut self, full: bool) -> Option<DeferredScreenshot> {
@@ -1632,7 +1742,6 @@ unsafe extern "system" fn radial_wnd_proc(
                         let hit = app.radial.hit_test(lx, ly);
                         if hit != app.radial.hovered_action {
                             app.radial.hovered_action = hit;
-                            app.update_radial();
                             app.adjust_timer_rate();
                         }
                     }
@@ -1668,13 +1777,10 @@ unsafe extern "system" fn radial_wnd_proc(
                         app.radial_mouse_tracked = false;
                         app.radial.pressed_action = None;
                         app.companion.hovered_radial = false;
-                        let had_hov = app.radial.hovered_action.take().is_some();
+                        let _had_hov = app.radial.hovered_action.take().is_some();
                         if app.companion.hovered_pet || app.radial_visible {
                             app.companion.hover_leave_at =
                                 Some(Instant::now() + Duration::from_millis(280));
-                        }
-                        if had_hov {
-                            app.update_radial();
                         }
                         app.adjust_timer_rate();
                     }
@@ -1696,9 +1802,12 @@ unsafe extern "system" fn radial_wnd_proc(
                         }
                         if msg == WM_LBUTTONDOWN {
                             app.radial.pressed_action = hit;
+                            app.adjust_timer_rate();
                             return;
                         }
-                        let Some(action) = app.radial.release(hit) else { return };
+                        let released = app.radial.release(hit);
+                        app.adjust_timer_rate();
+                        let Some(action) = released else { return };
                         match action {
                             radial_menu::RadialAction::Reminder => app
                                 .companion
@@ -1900,6 +2009,42 @@ unsafe extern "system" fn main_wnd_proc(
             run_deferred_actions(deferred);
             return LRESULT(0);
         }
+        WM_APP_RADIAL_VSYNC => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.radial_vsync.frame_queued.store(false, Ordering::Release);
+                        if screenshot_ui::is_open() {
+                            app.radial_vsync.set_active(app.main_hwnd, false);
+                            return;
+                        }
+                        let cursor = win_monitor::get_cursor_pos();
+                        app.companion.update_radial_bridge(&app.radial, cursor);
+                        let now_step = Instant::now();
+                        let dt = now_step
+                            .duration_since(app.radial_last_step)
+                            .as_secs_f32()
+                            .clamp(0.0005, 0.05);
+                        app.radial_last_step = now_step;
+                        let prev_rad_prog = app.radial.progress;
+                        let radial_active = app.companion.is_radial_active();
+                        let radial_busy = app.radial.step(radial_active, dt);
+                        let radial_just_closed =
+                            prev_rad_prog > 0.001 && app.radial.progress <= 0.001;
+
+                        if radial_busy || radial_just_closed {
+                            app.update_radial();
+                        }
+                        if radial_just_closed {
+                            app.present_main();
+                            app.update_hud();
+                        }
+                        app.sync_radial_vsync();
+                    }
+                }
+            });
+            return LRESULT(0);
+        }
         WM_APP_TRAY => {
             let mouse_msg = (lparam.0 & 0xFFFF) as u32;
             if mouse_msg == WM_RBUTTONUP {
@@ -2033,16 +2178,25 @@ unsafe extern "system" fn main_wnd_proc(
                         }
 
                         let now_step = Instant::now();
-                        let dt = now_step
-                            .duration_since(app.radial_last_step)
-                            .as_secs_f32()
-                            .clamp(0.001, 0.06);
-                        app.radial_last_step = now_step;
-                        let prev_rad_prog = app.radial.progress;
                         let radial_active = app.companion.is_radial_active();
-                        let radial_busy = app.radial.step(radial_active, dt);
-                        let radial_just_closed =
-                            prev_rad_prog > 0.001 && app.radial.progress <= 0.001;
+                        let vsync_fresh = app.radial_vsync.is_active()
+                            && now_step.duration_since(app.radial_last_step) < Duration::from_millis(12);
+                        let (radial_busy, radial_just_closed) = if !vsync_fresh
+                            && now_step.duration_since(app.radial_last_step) >= Duration::from_millis(2)
+                        {
+                            let dt = now_step
+                                .duration_since(app.radial_last_step)
+                                .as_secs_f32()
+                                .clamp(0.001, 0.06);
+                            app.radial_last_step = now_step;
+                            let prev_rad_prog = app.radial.progress;
+                            let busy = app.radial.step(radial_active, dt);
+                            let closed =
+                                prev_rad_prog > 0.001 && app.radial.progress <= 0.001;
+                            (busy, closed)
+                        } else {
+                            (false, false)
+                        };
 
                         if app.companion.needs_redraw || moved || radial_just_closed {
                             app.present_main();
@@ -2289,7 +2443,7 @@ unsafe extern "system" fn main_wnd_proc(
                 if radial_changed {
                     app.radial_last_step = Instant::now();
                     if app.companion.is_radial_active() && app.radial.progress < 0.02 {
-                        app.radial.step(true, 0.016);
+                        app.radial.step(true, 0.004);
                     }
                     app.present_main();
                     app.update_hud();
@@ -2497,6 +2651,13 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        app.radial_vsync.stop();
+                    }
+                }
+            });
             let _ = KillTimer(hwnd, ANIM_TIMER_ID);
             PostQuitMessage(0);
             return LRESULT(0);

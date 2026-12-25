@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -163,8 +164,15 @@ pub struct SkinRecord {
     pub name: String,
     pub author: Option<String>,
     pub builtin: bool,
-    pub raw_json: String,
-    pub skin: Arc<SkinJson>,
+    pub raw_json: Cow<'static, str>,
+}
+
+#[derive(Deserialize)]
+struct SkinHeader {
+    id: String,
+    name: String,
+    #[serde(default)]
+    author: Option<String>,
 }
 
 pub struct ValidationResult {
@@ -223,31 +231,38 @@ pub fn load_single_skin(id: &str) -> Arc<SkinJson> {
     Arc::new(clawd)
 }
 
+/// Parses a full `SkinJson` on demand (e.g. for compiling a single thumbnail or Studio preview)
+/// so `SkinRecord` never keeps massive sprite/motion ASTs resident in RAM.
+pub fn parse_skin_for_preview(raw_json: &str, id_override: Option<&str>) -> Option<SkinJson> {
+    let mut skin = serde_json::from_str::<SkinJson>(raw_json).ok()?;
+    if let Some(id) = id_override {
+        skin.id = id.to_string();
+    }
+    Some(skin)
+}
+
 pub fn load_all_skins() -> Vec<SkinRecord> {
     let mut out = Vec::new();
     for &(_bid, src) in BUILTIN_SKIN_SOURCES {
-        if let Ok(skin) = serde_json::from_str::<SkinJson>(src) {
+        if let Ok(hdr) = serde_json::from_str::<SkinHeader>(src) {
             out.push(SkinRecord {
-                id: skin.id.clone(),
-                name: skin.name.clone(),
-                author: skin.author.clone(),
+                id: hdr.id,
+                name: hdr.name,
+                author: hdr.author,
                 builtin: true,
-                raw_json: src.to_string(),
-                skin: Arc::new(skin),
+                raw_json: Cow::Borrowed(src),
             });
         }
     }
     if let Ok(customs) = storage::list_custom_skins() {
         for entry in customs {
-            if let Ok(mut skin) = serde_json::from_str::<SkinJson>(&entry.raw_json) {
-                skin.id = entry.id.clone();
+            if let Ok(hdr) = serde_json::from_str::<SkinHeader>(&entry.raw_json) {
                 out.push(SkinRecord {
-                    id: skin.id.clone(),
-                    name: skin.name.clone(),
-                    author: skin.author.clone(),
+                    id: entry.id,
+                    name: hdr.name,
+                    author: hdr.author,
                     builtin: false,
-                    raw_json: entry.raw_json,
-                    skin: Arc::new(skin),
+                    raw_json: Cow::Owned(entry.raw_json),
                 });
             }
         }
@@ -746,5 +761,23 @@ mod tests {
             .insert("accent".into(), serde_json::json!("not-a-color"));
         let res = validate_skin_json(&v.to_string());
         assert!(!res.valid, "invalid accent hex must fail validation");
+    }
+
+    #[test]
+    fn load_all_skins_borrows_builtin_json_and_parses_preview_on_demand() {
+        let all = load_all_skins();
+        let builtins: Vec<_> = all.iter().filter(|r| r.builtin).collect();
+        assert_eq!(builtins.len(), BUILTIN_SKIN_SOURCES.len());
+        for rec in builtins {
+            assert!(
+                matches!(rec.raw_json, Cow::Borrowed(_)),
+                "built-in skin {} must borrow static JSON without heap copy",
+                rec.id
+            );
+            let parsed = parse_skin_for_preview(rec.raw_json.as_ref(), None)
+                .expect("built-in preview parse must succeed");
+            assert_eq!(parsed.id, rec.id);
+            assert_eq!(parsed.name, rec.name);
+        }
     }
 }

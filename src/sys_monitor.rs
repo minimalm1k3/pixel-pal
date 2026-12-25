@@ -495,15 +495,23 @@ impl Drop for PdhSession {
 struct SamplerState {
     pdh: Option<PdhSession>,
     primary_gpu: Option<PrimaryGpuInfo>,
+    gpu_probed: bool,
     prev_cpu: Option<(u64, u64, u64)>,
     prev_net: Option<(u64, u64, Instant)>,
 }
 
 impl SamplerState {
-    fn new(want_disk_io: bool, want_gpu: bool) -> Self {
+    fn new(want_disk_io: bool, want_gpu: bool, want_vram: bool) -> Self {
+        let gpu_probed = want_gpu || want_vram;
+        let primary_gpu = if gpu_probed {
+            detect_primary_gpu()
+        } else {
+            None
+        };
         Self {
             pdh: PdhSession::open(want_disk_io, want_gpu),
-            primary_gpu: detect_primary_gpu(),
+            primary_gpu,
+            gpu_probed,
             prev_cpu: sample_cpu_times(),
             prev_net: sample_net_totals().map(|(i, o)| (i, o, Instant::now())),
         }
@@ -536,6 +544,11 @@ impl SamplerState {
         want_disk_io: bool,
     ) -> SysMetricsPayload {
         self.sync_pdh(want_disk_io, want_gpu);
+        // Lazy DXGI enumeration: never map DXGI + GPU UMD DLLs unless GPU or VRAM is enabled!
+        if (want_gpu || want_vram) && !self.gpu_probed {
+            self.gpu_probed = true;
+            self.primary_gpu = detect_primary_gpu();
+        }
 
         // CPU %
         let mut cpu_pct = 0.0f32;
@@ -732,7 +745,7 @@ pub fn spawn_sys_metrics_monitor(
                 if sampler.is_none() {
                     // Initialize baseline counters, wait briefly so first delta is real
                     force_emit.store(false, Ordering::Relaxed);
-                    sampler = Some(SamplerState::new(eff_disk_io, eff_gpu));
+                    sampler = Some(SamplerState::new(eff_disk_io, eff_gpu, eff_vram));
                     std::thread::sleep(Duration::from_millis(300));
                     if let Some(st) = sampler.as_mut() {
                         let payload =
@@ -773,7 +786,7 @@ mod tests {
         let drives = list_local_drives();
         assert!(!drives.is_empty(), "expected at least one local drive");
 
-        let mut sampler = SamplerState::new(true, true);
+        let mut sampler = SamplerState::new(true, true, true);
         std::thread::sleep(Duration::from_millis(350));
         let m = sampler.sample(&drives);
 
@@ -795,6 +808,22 @@ mod tests {
         if let Some(vram) = m.vram_pct {
             assert!((0.0..=100.0).contains(&vram));
         }
+    }
+
+    #[test]
+    fn lazy_gpu_probe_skips_dxgi_when_gpu_and_vram_disabled() {
+        let drives = list_local_drives();
+        let mut sampler = SamplerState::new(false, false, false);
+        assert!(!sampler.gpu_probed, "DXGI must not be probed when GPU & VRAM are off");
+        assert!(sampler.primary_gpu.is_none());
+
+        let m = sampler.sample_with_flags(&drives, false, false, false);
+        assert!(!sampler.gpu_probed, "sampling CPU/RAM/Disk only must not trigger DXGI probe");
+        assert!(m.gpu_pct.is_none());
+        assert!(m.vram_pct.is_none());
+
+        let _ = sampler.sample_with_flags(&drives, false, true, false);
+        assert!(sampler.gpu_probed, "enabling VRAM must lazily trigger DXGI probe");
     }
 }
 

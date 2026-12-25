@@ -94,6 +94,7 @@ impl DropMenu {
                     .spawn(move || {
                         let result =
                             std::panic::catch_unwind(|| export_batch(&paths, action, lang));
+                        crate::win_monitor::trim_process_memory();
                         BUSY.store(false, Ordering::Release);
                         let (text, ok) =
                             result.unwrap_or_else(|_| (labels::error(lang).into(), false));

@@ -190,6 +190,44 @@ struct GdiDib {
     dib_byte_len: usize,
 }
 
+impl GdiDib {
+    fn new(w: i32, h: i32) -> Result<Self, String> {
+        unsafe {
+            let mem_dc = CreateCompatibleDC(HDC::default());
+            if mem_dc.is_invalid() {
+                return Err("CreateCompatibleDC failed".into());
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down PBGRA32
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
+                .map_err(|e| {
+                    let _ = DeleteDC(mem_dc);
+                    format!("CreateDIBSection failed: {e}")
+                })?;
+            let old_obj = SelectObject(mem_dc, dib);
+            Ok(Self {
+                mem_dc,
+                dib,
+                old_obj,
+                dib_bits: bits_ptr as *mut u8,
+                dib_byte_len: (w as usize) * (h as usize) * 4,
+            })
+        }
+    }
+}
+
 impl Drop for GdiDib {
     fn drop(&mut self) {
         unsafe {
@@ -223,39 +261,8 @@ impl LayeredSurface {
     pub fn new(ctx: &D2dContext, width: i32, height: i32) -> Result<Self, String> {
         let w = width.max(1);
         let h = height.max(1);
+        let gdi = GdiDib::new(w, h)?;
         unsafe {
-            let mem_dc = CreateCompatibleDC(HDC::default());
-            if mem_dc.is_invalid() {
-                return Err("CreateCompatibleDC failed".into());
-            }
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down PBGRA32
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits_ptr: *mut c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(mem_dc, &bmi, DIB_RGB_COLORS, &mut bits_ptr, None, 0)
-                .map_err(|e| {
-                    let _ = DeleteDC(mem_dc);
-                    format!("CreateDIBSection failed: {e}")
-                })?;
-            let old_obj = SelectObject(mem_dc, dib);
-            let gdi = GdiDib {
-                mem_dc,
-                dib,
-                old_obj,
-                dib_bits: bits_ptr as *mut u8,
-                dib_byte_len: (w as usize) * (h as usize) * 4,
-            };
-
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
                 pixelFormat: D2D1_PIXEL_FORMAT {
@@ -320,8 +327,29 @@ impl LayeredSurface {
         if self.width == w && self.height == h {
             return Ok(());
         }
-        *self = Self::new(ctx, w, h)?;
-        Ok(())
+        // Drop cached bitmaps first so transient memory drops before allocating the new DIB.
+        self.static_bg = None;
+        self.sprite_bmp = None;
+        *self.linear_bmp.borrow_mut() = None;
+
+        let new_gdi = GdiDib::new(w, h)?;
+        let subrect = RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        };
+        if unsafe { self.dc_rt.BindDC(new_gdi.mem_dc, &subrect) }.is_ok() {
+            // Reuses existing ID2D1DCRenderTarget & cached solid brush; immediately drops old DIB!
+            self.gdi = new_gdi;
+            self.width = w;
+            self.height = h;
+            Ok(())
+        } else {
+            drop(new_gdi);
+            *self = Self::new(ctx, w, h)?;
+            Ok(())
+        }
     }
 
     pub fn begin_draw(&self) {
@@ -856,6 +884,14 @@ impl LayeredSurface {
         }
     }
 
+    /// Returns the underlying GDI memory DC and mutable top-down PBGRA32 pixel slice.
+    /// Must only be called outside `begin_draw`..`end_draw_to_dib` (e.g. to `BitBlt` a base image
+    /// directly into the DIB before `begin_draw_no_clear`).
+    pub fn dib_hdc_and_slice_mut(&mut self) -> (HDC, &mut [u8]) {
+        let slice = unsafe { std::slice::from_raw_parts_mut(self.gdi.dib_bits, self.gdi.dib_byte_len) };
+        (self.gdi.mem_dc, slice)
+    }
+
     /// Returns a fresh top-down BGRA32 byte copy of the DIB pixels.
     pub fn copy_bgra_bytes(&self) -> Vec<u8> {
         unsafe { std::slice::from_raw_parts(self.gdi.dib_bits, self.gdi.dib_byte_len).to_vec() }
@@ -911,5 +947,54 @@ mod tests {
         let bytes2 = surf.copy_bgra_bytes();
         let i = (10 * 128 + 10) * 4;
         assert_eq!(&bytes2[i..i + 4], &[30, 200, 10, 255]);
+    }
+
+    #[test]
+    fn resize_if_needed_reuses_dc_render_target_and_draws_cleanly() {
+        let ctx = D2dContext::new().expect("D2dContext::new");
+        let mut surf = LayeredSurface::new(&ctx, 128, 64).expect("LayeredSurface::new");
+        let fmt = ctx
+            .make_text_format("Segoe UI", 14.0, true, false, TextAlign::Left, true, false)
+            .expect("make_text_format");
+        let rt_ptr_0 = surf.dc_rt.as_raw();
+
+        for (w, h, col, label) in [
+            (128, 64, ColorF::rgb(255, 60, 40), "A1"),
+            (320, 180, ColorF::rgb(40, 210, 90), "ResizeUp"),
+            (96, 48, ColorF::rgb(50, 130, 255), "Down"),
+        ] {
+            surf.resize_if_needed(&ctx, w, h).expect("resize_if_needed");
+            assert_eq!(surf.width, w);
+            assert_eq!(surf.height, h);
+            assert_eq!(
+                surf.dc_rt.as_raw(),
+                rt_ptr_0,
+                "ID2D1DCRenderTarget must be reused across resize to {w}x{h}"
+            );
+
+            surf.begin_draw();
+            surf.fill_rect(4.0, 4.0, 24.0, 16.0, col);
+            surf.draw_text(label, &fmt, 32.0, 4.0, (w - 36) as f32, 32.0, ColorF::rgb(255, 255, 255));
+            surf.end_draw_to_dib().expect("end_draw_to_dib");
+
+            let bytes = surf.copy_bgra_bytes();
+            assert_eq!(bytes.len(), (w as usize) * (h as usize) * 4);
+            let i = (10 * (w as usize) + 10) * 4;
+            let exp_b = (col.b * 255.0).round() as u8;
+            let exp_g = (col.g * 255.0).round() as u8;
+            let exp_r = (col.r * 255.0).round() as u8;
+            assert_eq!(&bytes[i..i + 4], &[exp_b, exp_g, exp_r, 255]);
+            assert_eq!(&bytes[0..4], &[0, 0, 0, 0]);
+
+            let mut text_lit = 0usize;
+            for y in 4..36.min(h as usize) {
+                for x in 32..(w as usize).saturating_sub(4) {
+                    if bytes[(y * (w as usize) + x) * 4 + 3] > 0 {
+                        text_lit += 1;
+                    }
+                }
+            }
+            assert!(text_lit > 6, "expected text pixels after resize to {w}x{h}, got {text_lit}");
+        }
     }
 }

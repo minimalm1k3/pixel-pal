@@ -36,7 +36,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassW, SetCursor,
     SetForegroundWindow, ShowWindow, CS_DBLCLKS, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CANCELMODE,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_SHOW, WM_CANCELMODE,
     WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
     WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -2030,34 +2030,70 @@ impl ShotState {
         let cw = (x1 - x0).max(1);
         let ch = (y1 - y0).max(1);
 
-        #[cfg(windows)]
-        let src_bgra = self.orig_buf.as_slice();
-        #[cfg(not(windows))]
-        let src_bgra = self.capture.bgra.as_slice();
         let src_w = self.capture.width;
         let src_h = self.capture.height;
 
-        let mut crop = vec![0u8; (cw as usize) * (ch as usize) * 4];
-        for row in 0..ch {
-            let src_off = ((y0 + row) as usize * src_w as usize + x0 as usize) * 4;
-            let dst_off = (row as usize * cw as usize) * 4;
-            let len = (cw as usize) * 4;
-            crop[dst_off..dst_off + len].copy_from_slice(&src_bgra[src_off..src_off + len]);
-        }
-
         if self.annotations.is_empty() {
+            #[cfg(windows)]
+            let src_bgra = self.orig_buf.as_slice();
+            #[cfg(not(windows))]
+            let src_bgra = self.capture.bgra.as_slice();
+
+            let mut crop = vec![0u8; (cw as usize) * (ch as usize) * 4];
+            for row in 0..ch {
+                let src_off = ((y0 + row) as usize * src_w as usize + x0 as usize) * 4;
+                let dst_off = (row as usize * cw as usize) * 4;
+                let len = (cw as usize) * 4;
+                crop[dst_off..dst_off + len].copy_from_slice(&src_bgra[src_off..src_off + len]);
+            }
             return Ok((crop, cw as u32, ch as u32));
         }
 
-        let mut export_surf = LayeredSurface::new(&self.d2d, cw, ch)?;
-        export_surf.begin_draw();
-        export_surf.draw_pbgra_nearest(cw as u32, ch as u32, &crop, 0.0, 0.0, cw as f32, ch as f32, 1.0);
-        let annots = self.annotations.clone();
-        for a in &annots {
-            draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, &mut export_surf, a, x0 as f32, y0 as f32);
+        #[cfg(windows)]
+        {
+            // Blit directly from orig_buf into export_surf's DIB and draw annotations on top
+            // without clearing: eliminates both `crop: Vec<u8>` (-16.6 MB) and `sprite_bmp` (-16.6 MB)!
+            let mut export_surf = LayeredSurface::new(&self.d2d, cw, ch)?;
+            {
+                let (dst_dc, dst_slice) = export_surf.dib_hdc_and_slice_mut();
+                unsafe {
+                    let _ = BitBlt(dst_dc, 0, 0, cw, ch, self.orig_buf.dc, x0, y0, SRCCOPY);
+                    let _ = GdiFlush();
+                }
+                for px in dst_slice.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+            export_surf.begin_draw_no_clear();
+            let src_bgra = self.orig_buf.as_slice();
+            let annots = self.annotations.clone();
+            for a in &annots {
+                draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, &mut export_surf, a, x0 as f32, y0 as f32);
+            }
+            export_surf.end_draw_to_dib()?;
+            return Ok((export_surf.copy_bgra_bytes(), cw as u32, ch as u32));
         }
-        export_surf.end_draw_to_dib()?;
-        Ok((export_surf.copy_bgra_bytes(), cw as u32, ch as u32))
+
+        #[cfg(not(windows))]
+        {
+            let src_bgra = self.capture.bgra.as_slice();
+            let mut crop = vec![0u8; (cw as usize) * (ch as usize) * 4];
+            for row in 0..ch {
+                let src_off = ((y0 + row) as usize * src_w as usize + x0 as usize) * 4;
+                let dst_off = (row as usize * cw as usize) * 4;
+                let len = (cw as usize) * 4;
+                crop[dst_off..dst_off + len].copy_from_slice(&src_bgra[src_off..src_off + len]);
+            }
+            let mut export_surf = LayeredSurface::new(&self.d2d, cw, ch)?;
+            export_surf.begin_draw();
+            export_surf.draw_pbgra_nearest(cw as u32, ch as u32, &crop, 0.0, 0.0, cw as f32, ch as f32, 1.0);
+            let annots = self.annotations.clone();
+            for a in &annots {
+                draw_annotation_on(&self.d2d, src_bgra, src_w, src_h, &mut export_surf, a, x0 as f32, y0 as f32);
+            }
+            export_surf.end_draw_to_dib()?;
+            Ok((export_surf.copy_bgra_bytes(), cw as u32, ch as u32))
+        }
     }
 
 #[cfg(windows)]
@@ -2113,12 +2149,17 @@ fn run_copy() {
                 .map(|(bgra, w, h)| (bgra, w, h, st.main_hwnd, st.bus.clone()))
         })
     });
+    // Close editor & drop SHOT_STATE (orig_buf + back_buf + annot_surf = 33–50 MB)
+    // BEFORE encoding PNG / allocating CF_DIB on the Windows clipboard!
+    close_editor();
     if let Some((bgra, w, h, main_hwnd, bus)) = exported {
-        if screenshot::copy_bgra_to_clipboard(&bgra, w, h, Some(main_hwnd)).is_ok() {
+        let ok = screenshot::copy_bgra_to_clipboard(&bgra, w, h, Some(main_hwnd)).is_ok();
+        drop(bgra);
+        crate::win_monitor::trim_process_memory();
+        if ok {
             bus.send(AppEvent::ScreenshotDone { saved: false });
         }
     }
-    close_editor();
 }
 
 #[cfg(windows)]
@@ -2127,22 +2168,24 @@ fn run_save() {
         cell.borrow_mut().as_mut().and_then(|st| {
             st.export_selection_bgra()
                 .ok()
-                .map(|(bgra, w, h)| (bgra, w, h, st.hwnd, st.bus.clone()))
+                .map(|(bgra, w, h)| (bgra, w, h, st.bus.clone()))
         })
     });
-    if let Some((bgra, w, h, hwnd, bus)) = exported {
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-        match screenshot::save_bgra_dialog(&bgra, w, h) {
-            Ok(Some(_)) => {
+    if let Some((bgra, w, h, bus)) = exported {
+        // Free SHOT_STATE (33–50 MB) BEFORE PNG encoding & rfd::FileDialog Shell DLLs,
+        // and drop raw `bgra` (16.6 MB) BEFORE opening the Save dialog!
+        close_editor();
+        let png_res = screenshot::encode_bgra_to_png(&bgra, w, h);
+        drop(bgra);
+        if let Ok(png_bytes) = png_res {
+            let saved = matches!(screenshot::save_png_dialog(&png_bytes), Ok(Some(_)));
+            drop(png_bytes);
+            crate::win_monitor::trim_process_memory();
+            if saved {
                 bus.send(AppEvent::ScreenshotDone { saved: true });
-                close_editor();
             }
-            _ => unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-            },
+        } else {
+            crate::win_monitor::trim_process_memory();
         }
     }
 }
@@ -2475,6 +2518,77 @@ mod tests {
             SendMessageW(hwnd, WM_KEYDOWN, WPARAM(0x1B), LPARAM(0));
         }
         assert!(!is_open(), "editor must be closed after Esc");
+    }
+
+    #[test]
+    fn export_selection_with_annotations_blits_directly_and_streams_png() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        }
+        let w = 240i32;
+        let h = 160i32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for px in bgra.chunks_exact_mut(4) {
+            px[0] = 30;
+            px[1] = 60;
+            px[2] = 90;
+            px[3] = 255;
+        }
+        let capture = ScreenCapture {
+            vx: 0,
+            vy: 0,
+            width: w,
+            height: h,
+            bgra,
+            monitors: vec![MonitorRect { x: 0, y: 0, w, h }],
+            cursor_x: 100,
+            cursor_y: 80,
+        };
+        let (bus, _rx) = EventBus::new();
+        let mut st = ShotState::new(
+            HWND::default(),
+            HWND::default(),
+            bus,
+            Lang::En,
+            capture,
+            1.0,
+            Some([40, 20, 200, 140]),
+            (100, 80),
+        )
+        .expect("ShotState::new");
+
+        // Add a filled red rectangle inside selection [40, 20, 200, 140]
+        st.annotations.push(Annotation::Rect {
+            x0: 80.0,
+            y0: 50.0,
+            x1: 140.0,
+            y1: 100.0,
+            color: [239, 68, 68],
+            width: 3.0,
+            filled: true,
+        });
+
+        let (exported, ew, eh) = st.export_selection_bgra().expect("export_selection_bgra");
+        assert_eq!((ew, eh), (160, 120));
+
+        // Pixel outside annotation rect (local 10, 10) must preserve original BGRA [30, 60, 90, 255]
+        let off_bg = ((10 * ew + 10) * 4) as usize;
+        assert_eq!(&exported[off_bg..off_bg + 4], &[30, 60, 90, 255]);
+
+        // Pixel inside annotation rect (local 60, 50 => global 100, 70) must be filled red [68, 68, 239, 255]
+        let off_ann = ((50 * ew + 60) * 4) as usize;
+        assert_eq!(&exported[off_ann..off_ann + 4], &[68, 68, 239, 255]);
+
+        // Verify row-streamed encode_bgra_to_png round-trips both background and annotation pixels
+        let png_bytes = screenshot::encode_bgra_to_png(&exported, ew, eh).expect("encode_bgra_to_png");
+        assert_eq!(&png_bytes[..8], b"\x89PNG\r\n\x1a\n");
+        let decoder = png::Decoder::new(std::io::Cursor::new(png_bytes));
+        let mut reader = decoder.read_info().expect("png read_info");
+        let mut decoded = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut decoded).expect("png next_frame");
+        assert_eq!((info.width, info.height), (ew, eh));
+        assert_eq!(&decoded[off_bg..off_bg + 4], &[90, 60, 30, 255]);
+        assert_eq!(&decoded[off_ann..off_ann + 4], &[239, 68, 68, 255]);
     }
 }
 

@@ -76,13 +76,17 @@ impl CompanionState {
     pub fn frame_interval(&self, finder_fast: bool, radial: &crate::radial_menu::RadialMenuState) -> u32 {
         let glow_anim = self.file_drag_over || (self.drop_glow > 0.001 && self.drop_glow < 0.999);
         let radial_pending = self.hovered_pet && !self.is_radial_active() && self.hover_pet_since.is_some();
-        let radial_anim = (self.is_radial_active() && radial.progress < 0.999)
-            || (!self.is_radial_active() && radial.progress > 0.001)
-            || radial.hover_animating()
-            || radial_pending;
-        let desired_ms = if self.flying {
+        let radial_anim = radial.is_animating(self.is_radial_active());
+        let desired_ms = if cfg!(target_os = "macos") && radial_anim {
+            8
+        } else if self.flying {
             10
-        } else if finder_fast || self.dragging || self.gravity_dropping || glow_anim || radial_anim
+        } else if finder_fast
+            || self.dragging
+            || self.gravity_dropping
+            || glow_anim
+            || radial_pending
+            || (!cfg!(windows) && radial_anim)
         {
             16
         } else if (self.sleeping || self.settings.dnd) && self.bubbles.is_empty() && !self.hub_open

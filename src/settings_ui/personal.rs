@@ -426,17 +426,23 @@ impl SettingsWindow {
                         ("#ff587a", [255, 88, 122]),
                         ("#42f7a4", [66, 247, 164]),
                     ] {
-                        if ui
-                            .add_sized(
-                                [34., 34.],
-                                egui::Button::new(
-                                    RichText::new(if o.color == hex { "✓" } else { " " })
-                                        .color(Color32::BLACK),
-                                )
-                                .fill(Color32::from_rgb(col[0], col[1], col[2])),
-                            )
-                            .clicked()
-                        {
+                        let resp = ui.add_sized(
+                            [34., 34.],
+                            egui::Button::new("").fill(Color32::from_rgb(col[0], col[1], col[2])),
+                        );
+                        if o.color == hex {
+                            let c = resp.rect.center();
+                            let st = Stroke::new(2.0_f32, Color32::BLACK);
+                            ui.painter().line_segment(
+                                [Pos2::new(c.x - 5.0, c.y + 0.5), Pos2::new(c.x - 1.5, c.y + 4.0)],
+                                st,
+                            );
+                            ui.painter().line_segment(
+                                [Pos2::new(c.x - 1.5, c.y + 4.0), Pos2::new(c.x + 5.5, c.y - 3.5)],
+                                st,
+                            );
+                        }
+                        if resp.clicked() {
                             o.color = hex.into();
                             changed = true
                         }
