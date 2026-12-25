@@ -271,9 +271,6 @@ impl SettingsWindow {
         {
             self.studio_tex = None;
             self.wardrobe_tex = None;
-            if prev == SettingsTab::Studio && self.last_imported_image.take().is_some() {
-                crate::win_monitor::trim_process_memory();
-            }
         }
         self.search = Search {
             target,

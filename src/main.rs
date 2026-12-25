@@ -20,7 +20,6 @@ mod desktop_runtime;
 mod events;
 mod file_actions;
 mod i18n;
-mod image_to_skin;
 mod memory;
 #[cfg_attr(target_os = "macos", path = "macos/notifications.rs")]
 mod notifications;

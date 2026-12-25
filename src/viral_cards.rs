@@ -1,6 +1,5 @@
-//! Pure-CPU retro pixel-art PNG card renderers (Windows & macOS, zero Direct2D/OS deps):
-//! 1. Pico-8 Style PNG Skin Trading Card (`360x460`) with embedded `"pixelpal-skin"` `tEXt` chunk.
-//! 2. "Pixel Wrapped / Чек дня" Daily Summary Card (`420x520`) for clipboard sharing.
+//! Pure-CPU retro pixel-art PNG card renderer (Windows & macOS, zero Direct2D/OS deps):
+//! "Pixel Wrapped / Чек дня" Daily Summary Card (`420x520`) for clipboard sharing.
 
 use crate::daily_stats::format_duration;
 use crate::i18n::Lang;
@@ -8,8 +7,6 @@ use crate::skin_engine::{
     render_skin, CompiledSkin, CompanionMood, EquippedSlots, PixelStage, RenderState, Rgba,
 };
 
-pub const SKIN_CARD_W: usize = 360;
-pub const SKIN_CARD_H: usize = 460;
 pub const WRAPPED_CARD_W: usize = 420;
 pub const WRAPPED_CARD_H: usize = 520;
 
@@ -330,16 +327,12 @@ impl Canvas {
         bgra
     }
 
-    fn to_png(&self, text_chunk: Option<(&str, &str)>) -> Result<Vec<u8>, String> {
+    fn to_png(&self) -> Result<Vec<u8>, String> {
         let mut out = Vec::new();
         {
             let mut enc = png::Encoder::new(&mut out, self.w as u32, self.h as u32);
             enc.set_color(png::ColorType::Rgba);
             enc.set_depth(png::BitDepth::Eight);
-            if let Some((kw, val)) = text_chunk {
-                enc.add_text_chunk(kw.to_string(), val.to_string())
-                    .map_err(|e| format!("PNG text chunk error: {e}"))?;
-            }
             let mut writer = enc.write_header().map_err(|e| e.to_string())?;
             writer
                 .write_image_data(&self.rgba)
@@ -347,23 +340,6 @@ impl Canvas {
         }
         Ok(out)
     }
-}
-
-/// Escapes any non-ASCII codepoints into JSON `\uXXXX` sequences so the payload is pure
-/// ASCII/Latin-1 and always encodes into a standard PNG `tEXt` chunk cleanly.
-fn escape_json_to_ascii(raw_json: &str) -> String {
-    let mut out = String::with_capacity(raw_json.len());
-    for ch in raw_json.chars() {
-        if ch.is_ascii() {
-            out.push(ch);
-        } else {
-            let mut units = [0u16; 2];
-            for u in ch.encode_utf16(&mut units) {
-                out.push_str(&format!("\\u{:04x}", u));
-            }
-        }
-    }
-    out
 }
 
 fn fit_chars(text: &str, max_chars: usize) -> String {
@@ -380,156 +356,7 @@ fn fit_chars(text: &str, max_chars: usize) -> String {
 }
 
 // ============================================================================
-// 1. Pico-8 Style PNG Skin Trading Card (360x460 + "pixelpal-skin" tEXt chunk)
-// ============================================================================
-
-pub fn encode_skin_trading_card_png(
-    raw_json: &str,
-    compiled: &CompiledSkin,
-) -> Result<Vec<u8>, String> {
-    let accent = compiled
-        .skin
-        .accent
-        .as_deref()
-        .and_then(Rgba::from_hex)
-        .unwrap_or(Rgba(0x38, 0xbd, 0xf8, 255));
-    let bg = Rgba(0x0b, 0x10, 0x20, 255);
-    let panel = Rgba(0x13, 0x1b, 0x30, 255);
-    let stage_bg = Rgba(0x0f, 0x17, 0x2a, 255);
-    let border_dim = Rgba(0x33, 0x41, 0x55, 255);
-    let ink = Rgba(0x05, 0x08, 0x12, 255);
-    let white = Rgba(0xf1, 0xf5, 0xf9, 255);
-    let muted = Rgba(0x94, 0xa3, 0xb8, 255);
-
-    let mut c = Canvas::new(SKIN_CARD_W, SKIN_CARD_H, bg);
-    let cw = SKIN_CARD_W as i32;
-    let ch = SKIN_CARD_H as i32;
-
-    // Outer double pixel frame
-    c.stroke_rect(4, 4, cw - 8, ch - 8, 3, accent);
-    c.stroke_rect(9, 9, cw - 18, ch - 18, 2, border_dim);
-    // Corner pixel studs
-    for &(sx, sy) in &[(13, 13), (cw - 19, 13), (13, ch - 19), (cw - 19, ch - 19)] {
-        c.fill_rect(sx, sy, 6, 6, accent);
-    }
-
-    // Header bar
-    c.fill_rect(20, 18, cw - 40, 24, panel);
-    c.stroke_rect(20, 18, cw - 40, 24, 2, border_dim);
-    c.draw_text("PIXEL PAL", 30, 26, 1, accent, Some(ink));
-    let id_tag = fit_chars(&format!("#{}", compiled.skin.id), 22);
-    c.draw_text_right(&id_tag, cw - 30, 26, 1, muted, None);
-
-    // Stage showcase window
-    let sx0 = 20;
-    let sy0 = 50;
-    let sw = cw - 40;
-    let sh = 248;
-    c.fill_rect(sx0, sy0, sw, sh, stage_bg);
-    // Subtle retro pixel grid inside stage
-    let grid_col = Rgba(0x1e, 0x29, 0x3b, 110);
-    for gx in (sx0 + 16..sx0 + sw).step_by(16) {
-        c.fill_rect(gx, sy0 + 2, 1, sh - 4, grid_col);
-    }
-    for gy in (sy0 + 16..sy0 + sh).step_by(16) {
-        c.fill_rect(sx0 + 2, gy, sw - 4, 1, grid_col);
-    }
-    // Twinkling backdrop stars
-    for &(px, py) in &[
-        (sx0 + 24, sy0 + 22),
-        (sx0 + sw - 28, sy0 + 30),
-        (sx0 + 36, sy0 + sh - 32),
-        (sx0 + sw - 34, sy0 + sh - 26),
-    ] {
-        c.fill_rect(px, py, 2, 2, accent.with_alpha(0.65));
-    }
-    c.stroke_rect(sx0, sy0, sw, sh, 2, accent);
-
-    // Render happy pet sprite onto virtual stage & blit crisp 3x nearest-neighbor
-    let mut stage = PixelStage::new();
-    let rs = RenderState {
-        mood: CompanionMood::Happy,
-        body_frame: "happy",
-        show_shadow: true,
-        ..Default::default()
-    };
-    render_skin(&mut stage, compiled, &rs);
-    c.blit_stage_centered(&stage, sx0 + 8, sy0 + 8, sw - 16, sh - 16, 3);
-
-    // Character Name + Author
-    let title = fit_chars(&compiled.skin.name, 22);
-    let title_scale = if Canvas::measure_text(&title, 2) <= cw - 44 { 2 } else { 1 };
-    let title_y = if title_scale == 2 { 312 } else { 316 };
-    c.draw_text_centered(&title, 16, cw - 32, title_y, title_scale, white, Some(ink));
-
-    let author_str = compiled
-        .skin
-        .author
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .map(|a| format!("BY {}", fit_chars(a.trim(), 28)))
-        .unwrap_or_else(|| "PIXEL PAL CHARACTER".to_string());
-    c.draw_text_centered(&author_str, 16, cw - 32, 336, 1, muted, None);
-
-    // Color palette swatches (deterministic sorted order, up to 12 swatches)
-    let mut color_entries: Vec<(&String, &String)> = compiled.skin.colors.iter().collect();
-    color_entries.sort_by(|a, b| a.0.cmp(b.0));
-    let mut swatches: Vec<Rgba> = color_entries
-        .into_iter()
-        .filter_map(|(_, hex)| Rgba::from_hex(hex))
-        .take(12)
-        .collect();
-    if swatches.is_empty() {
-        swatches.push(accent);
-    }
-    let sw_gap = 4;
-    let sw_bar_w = cw - 48;
-    let n = swatches.len() as i32;
-    let sw_w = ((sw_bar_w - sw_gap * (n - 1)) / n.max(1)).clamp(12, 34);
-    let total_sw_w = sw_w * n + sw_gap * (n - 1);
-    let sw_x0 = (cw - total_sw_w) / 2;
-    let sw_y = 356;
-    for (i, col) in swatches.into_iter().enumerate() {
-        let bx = sw_x0 + i as i32 * (sw_w + sw_gap);
-        c.fill_rect(bx - 1, sw_y - 1, sw_w + 2, 20, ink);
-        c.fill_rect(bx, sw_y, sw_w, 18, col);
-        c.fill_rect(bx + 1, sw_y + 1, (sw_w - 2).max(1), 2, Rgba(255, 255, 255, 70));
-    }
-
-    // Motion & Style pills
-    let style_lbl = format!("STYLE:{}", fit_chars(&compiled.motion.style, 8));
-    let trait_lbl = format!("TRAIT:{}", fit_chars(&compiled.motion.personality, 8));
-    let parts_lbl = format!("PARTS:{}", compiled.motion.parts.len());
-    let pills = [style_lbl, trait_lbl, parts_lbl];
-    let pill_w = 102;
-    let pill_gap = 7;
-    let px0 = (cw - (pill_w * 3 + pill_gap * 2)) / 2;
-    for (i, txt) in pills.iter().enumerate() {
-        let bx = px0 + i as i32 * (pill_w + pill_gap);
-        c.fill_rect(bx, 386, pill_w, 22, panel);
-        c.stroke_rect(bx, 386, pill_w, 22, 2, border_dim);
-        c.draw_text_centered(txt, bx, pill_w, 394, 1, Rgba(0xba, 0xe6, 0xfd, 255), None);
-    }
-
-    // Footer banner
-    c.fill_rect(20, 418, cw - 40, 24, panel);
-    c.stroke_rect(20, 418, cw - 40, 24, 2, accent);
-    c.draw_text_centered(
-        "PIXEL PAL SKIN CARD - DRAG ONTO PET",
-        20,
-        cw - 40,
-        427,
-        1,
-        white,
-        Some(ink),
-    );
-
-    let ascii_json = escape_json_to_ascii(raw_json);
-    c.to_png(Some(("pixelpal-skin", &ascii_json)))
-}
-
-// ============================================================================
-// 2. "Pixel Wrapped / Чек дня" Daily Receipt Card (420x520)
+// "Pixel Wrapped / Чек дня" Daily Receipt Card (420x520)
 // ============================================================================
 
 fn pick_archetype(input: &DailyWrappedInput) -> &'static str {
@@ -766,7 +593,7 @@ pub fn encode_daily_wrapped_png(
     input: &DailyWrappedInput,
 ) -> Result<Vec<u8>, String> {
     let canvas = render_daily_wrapped_canvas(compiled, equipped, input);
-    canvas.to_png(None)
+    canvas.to_png()
 }
 
 /// Copies a BGRA card image to the OS clipboard (Windows CF_DIB + PNG, macOS NSPasteboard PNG).
@@ -792,67 +619,7 @@ pub fn copy_bgra_card_to_clipboard(bgra: &[u8], w: u32, h: u32) -> Result<(), St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::skins::{extract_skin_json_from_png, load_single_skin, validate_skin_json};
-
-    #[test]
-    fn skin_trading_card_png_round_trip_and_validation() {
-        let clawd_src = include_str!("../skins/clawd.json");
-        let compiled = CompiledSkin::compile(load_single_skin("clawd"));
-        let png_bytes = encode_skin_trading_card_png(clawd_src, &compiled)
-            .expect("encode skin trading card png");
-        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-
-        let extracted = extract_skin_json_from_png(&png_bytes)
-            .expect("extract pixelpal-skin tEXt chunk from PNG");
-        let val = validate_skin_json(&extracted);
-        assert!(val.valid, "extracted skin must validate: {:?}", val.errors);
-        assert_eq!(val.skin.unwrap().id, "clawd");
-    }
-
-    #[test]
-    fn extracts_ztxt_chunk_and_optional_external_photo_card() {
-        // Synthetic PNG with zlib-compressed zTXt chunk "pixelpal-skin"
-        use flate2::write::ZlibEncoder;
-        use flate2::Compression;
-        use std::io::Write;
-
-        let clawd_src = include_str!("../skins/clawd.json");
-        let compiled = CompiledSkin::compile(load_single_skin("clawd"));
-        let base_png = encode_skin_trading_card_png("{}", &compiled).unwrap();
-        // Rebuild a tiny valid PNG with ONLY IHDR + zTXt + IEND (grabbing first 8+25 bytes from base)
-        let mut z_payload = Vec::new();
-        z_payload.extend_from_slice(b"pixelpal-skin\0\0");
-        {
-            let mut enc = ZlibEncoder::new(&mut z_payload, Compression::default());
-            enc.write_all(clawd_src.as_bytes()).unwrap();
-            enc.finish().unwrap();
-        }
-        let mut synthetic = Vec::new();
-        synthetic.extend_from_slice(&base_png[..8]); // PNG signature
-        synthetic.extend_from_slice(&(z_payload.len() as u32).to_be_bytes());
-        synthetic.extend_from_slice(b"zTXt");
-        synthetic.extend_from_slice(&z_payload);
-        synthetic.extend_from_slice(&0u32.to_be_bytes()); // CRC skipped by chunk scanner
-        synthetic.extend_from_slice(&0u32.to_be_bytes());
-        synthetic.extend_from_slice(b"IEND");
-        synthetic.extend_from_slice(&0u32.to_be_bytes());
-
-        let extracted = extract_skin_json_from_png(&synthetic).expect("zTXt extraction");
-        let val = validate_skin_json(&extracted);
-        assert!(val.valid, "{:?}", val.errors);
-
-        // Optional external card check when PIXEL_PAL_TEST_PHOTO_CARD is set
-        if let Ok(ext_path) = std::env::var("PIXEL_PAL_TEST_PHOTO_CARD") {
-            let ext_card = std::path::Path::new(&ext_path);
-            if ext_card.is_file() {
-                let bytes = std::fs::read(ext_card).unwrap();
-                let raw = extract_skin_json_from_png(&bytes)
-                    .expect("external card must contain pixelpal-skin chunk");
-                let v = validate_skin_json(&raw);
-                assert!(v.valid, "external card skin must validate: {:?}", v.errors);
-            }
-        }
-    }
+    use crate::skins::load_single_skin;
 
     #[test]
     fn daily_wrapped_renders_cyrillic_and_english_with_smoke_row() {

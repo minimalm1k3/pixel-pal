@@ -44,8 +44,6 @@ impl Panel {
     fn height(&self) -> f32 {
         if self.files.is_none() {
             234.
-        } else if self.actions.contains(&Action::MakeSkin) {
-            314.
         } else if self.actions.contains(&Action::Webp) {
             274.
         } else {
@@ -284,7 +282,6 @@ fn button(
             Action::Copy => [0x1f, 0x11, 0x7d, 0x45, 0x7d, 0x44, 0x7c],
             Action::Compress => [0x41, 0x22, 0x36, 0, 0x36, 0x22, 0x41],
             Action::Webp => [0x7f, 0x41, 0x51, 0x43, 0x67, 0x7f, 0x7f],
-            Action::MakeSkin => [0x08, 0x1c, 0x7f, 0x3e, 0x7f, 0x1c, 0x08],
             Action::Trash => [0x1c, 0x7f, 0x22, 0x2a, 0x2a, 0x22, 0x3e],
             _ => [0; 7],
         };
@@ -401,12 +398,6 @@ impl SettingsWindow {
                     chip += 1;
                     (r, label, "", false)
                 }
-                Action::MakeSkin => (
-                    rect(11., y + 221., 336., 34.),
-                    tr(l, "Сделать скином", "Turn into Skin"),
-                    tr(l, "PNG → Скин", "Image → Skin"),
-                    true,
-                ),
                 Action::Trash => (rect(11., foot, 166., 32.), files::trash(l), "", true),
                 Action::Cancel => (
                     if menu.trash {

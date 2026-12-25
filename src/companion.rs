@@ -22,7 +22,7 @@ use crate::skin_engine::{
     RenderState, WallStickSide, STAGE_CX, STAGE_CY, STAGE_H, STAGE_W, WALL_SLIME_MAX_STRETCH_V,
     WALL_SLIME_PAD_V,
 };
-use crate::skins::{extract_skin_json_from_png, is_builtin_skin, load_single_skin, validate_skin_json};
+use crate::skins::{is_builtin_skin, load_single_skin, validate_skin_json};
 use crate::smoke_timer::SmokeTimer;
 use crate::sound::{self, SoundKind};
 use crate::storage::{self, AchievementsData, AppSettings};
@@ -2559,30 +2559,9 @@ impl CompanionState {
         }
         let now = Instant::now();
         let lang = self.lang();
-        // Check if single .json skin file or .png Pixel Pal Skin Trading Card
+        // Check if single .json skin file
         if paths.len() == 1 {
             if let Some(ext) = paths[0].extension().and_then(|e| e.to_str()) {
-                if ext.eq_ignore_ascii_case("png") {
-                    if let Ok(meta) = std::fs::metadata(&paths[0]) {
-                        if meta.is_file() && meta.len() <= 16 * 1024 * 1024 {
-                            if let Ok(bytes) = std::fs::read(&paths[0]) {
-                                if let Some(raw) = extract_skin_json_from_png(&bytes) {
-                                    let val = validate_skin_json(&raw);
-                                    if val.valid {
-                                        if let Some(skin) = val.skin {
-                                            self.apply_dropped_skin(
-                                                &skin.id,
-                                                &skin.name,
-                                                &val.cleaned_json,
-                                            );
-                                            return;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
                 if ext.eq_ignore_ascii_case("json") {
                     if let Ok(raw) = std::fs::read_to_string(&paths[0]) {
                         let val = validate_skin_json(&raw);
@@ -10001,7 +9980,7 @@ fn strike_clears_on_expiry_runaway_works_undocked_and_poke_propagates_welcome_ba
 }
 
 #[test]
-fn smoke_timer_flow_and_png_skin_card_drop_work_end_to_end() {
+fn smoke_timer_flow_and_json_skin_drop_work_end_to_end() {
     let (bus, _rx) = EventBus::new();
     let mut settings = AppSettings::default();
     settings.sound_enabled = false;
@@ -10055,22 +10034,18 @@ fn smoke_timer_flow_and_png_skin_card_drop_work_end_to_end() {
     assert!(comp.settings.smoke_prompt_answered);
     assert_eq!(comp.smoke_onboard_active_sec, 0);
 
-    // Dropping a PNG skin trading card installs & equips it and bypasses file_actions menu
+    // Dropping a .json skin file installs & equips it and bypasses file_actions menu
     let raw_src = include_str!("../skins/clawd.json");
     let mut v: serde_json::Value = serde_json::from_str(raw_src).unwrap();
-    v.as_object_mut().unwrap().insert("id".into(), serde_json::json!("card-drop-test"));
-    v.as_object_mut().unwrap().insert("name".into(), serde_json::json!("Card Drop Pet"));
+    v.as_object_mut().unwrap().insert("id".into(), serde_json::json!("json-drop-test"));
+    v.as_object_mut().unwrap().insert("name".into(), serde_json::json!("JSON Drop Pet"));
     let custom_raw = v.to_string();
-    let compiled = CompiledSkin::compile(std::sync::Arc::new(
-        serde_json::from_str(&custom_raw).unwrap(),
-    ));
-    let png_bytes = viral_cards::encode_skin_trading_card_png(&custom_raw, &compiled).unwrap();
-    let card_path = storage::data_dir().unwrap().join("test_drop_card.png");
-    std::fs::write(&card_path, &png_bytes).unwrap();
-    assert!(!crate::file_actions::use_menu(&[card_path.clone()]));
-    comp.on_files_dropped(vec![card_path.clone()]);
-    assert_eq!(comp.settings.active_skin_id, "card-drop-test");
-    assert_eq!(comp.compiled_skin.skin.name, "Card Drop Pet");
-    let _ = std::fs::remove_file(&card_path);
-    let _ = storage::delete_custom_skin("card-drop-test");
+    let json_path = storage::data_dir().unwrap().join("test_drop_skin.json");
+    std::fs::write(&json_path, &custom_raw).unwrap();
+    assert!(!crate::file_actions::use_menu(&[json_path.clone()]));
+    comp.on_files_dropped(vec![json_path.clone()]);
+    assert_eq!(comp.settings.active_skin_id, "json-drop-test");
+    assert_eq!(comp.compiled_skin.skin.name, "JSON Drop Pet");
+    let _ = std::fs::remove_file(&json_path);
+    let _ = storage::delete_custom_skin("json-drop-test");
 }

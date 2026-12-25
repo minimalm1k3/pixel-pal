@@ -283,11 +283,6 @@ enum PendingFileDialog {
         id: String,
         raw: String,
     },
-    ExportSkinCardPng {
-        name: String,
-        id: String,
-        bytes: Vec<u8>,
-    },
     PickNotificationSound,
 }
 
@@ -356,8 +351,6 @@ struct SettingsWindow {
     studio_stage: PixelStage,
     studio_errors: Vec<String>,
     studio_warnings: Vec<String>,
-    last_imported_image: Option<(String, String, Vec<u8>)>,
-    imported_face_mode: crate::image_to_skin::FaceMode,
     delete_confirm_skin: Option<(String, String)>,
     ignored_apps_text: String,
     local_drives: Vec<String>,
@@ -869,8 +862,6 @@ pub fn open_or_focus(
             studio_stage: PixelStage::new(),
             studio_errors: Vec::new(),
             studio_warnings: Vec::new(),
-            last_imported_image: None,
-            imported_face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
             delete_confirm_skin: None,
             ignored_apps_text,
             local_drives: if quick {
@@ -2641,7 +2632,7 @@ impl SettingsWindow {
                 }
             }
             if self.tab == SettingsTab::Skins {
-                let import_lbl = i18n::tr(lang, "Импорт / Скин из PNG", "Import / PNG to Skin");
+                let import_lbl = i18n::tr(lang, "Импорт JSON", "Import JSON");
                 if ui.available_width() >= 190.0 {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if tg_capsule_btn(ui, pal, import_lbl, BtnKind::Secondary, true).clicked() {
@@ -2727,11 +2718,10 @@ impl SettingsWindow {
             );
         }
 
-        // 4-column flat skin cards (click whole card to activate; circular export/card/del buttons top-right)
+        // 4-column flat skin cards (click whole card to activate; circular export/del buttons top-right)
         let skins_clone = self.skins.clone();
         let mut clicked_skin: Option<SkinRecord> = None;
         let mut export_skin: Option<SkinRecord> = None;
-        let mut export_card_skin: Option<SkinRecord> = None;
         let mut ask_delete: Option<(String, String)> = None;
 
         let avail_w = ui.available_width();
@@ -2758,17 +2748,12 @@ impl SettingsWindow {
                             Pos2::new(rect.right() - 34.0, rect.top() + 8.0),
                             Vec2::new(26.0, 26.0),
                         );
-                        let card_r = Rect::from_min_size(
-                            Pos2::new(rect.right() - 64.0, rect.top() + 8.0),
-                            Vec2::new(26.0, 26.0),
-                        );
                         let del_r = Rect::from_min_size(
-                            Pos2::new(rect.right() - 94.0, rect.top() + 8.0),
+                            Pos2::new(rect.right() - 64.0, rect.top() + 8.0),
                             Vec2::new(26.0, 26.0),
                         );
                         let ptr_pos = ui.ctx().pointer_hover_pos();
                         let over_exp = ptr_pos.map(|p| exp_r.contains(p)).unwrap_or(false);
-                        let over_card = ptr_pos.map(|p| card_r.contains(p)).unwrap_or(false);
                         let over_del = !rec.builtin && ptr_pos.map(|p| del_r.contains(p)).unwrap_or(false);
 
                         let bg = if active {
@@ -2811,8 +2796,6 @@ impl SettingsWindow {
                         );
                         if over_exp {
                             resp = resp.on_hover_text(i18n::tr(lang, "Выгрузить .json", "Export .json"));
-                        } else if over_card {
-                            resp = resp.on_hover_text(i18n::tr(lang, "PNG-карточка (.card.png)", "PNG Card (.card.png)"));
                         } else if over_del {
                             resp = resp.on_hover_text(i18n::tr(lang, "Удалить скин", "Delete skin"));
                         } else if name_truncated {
@@ -2857,34 +2840,6 @@ impl SettingsWindow {
                         p.line_segment([Pos2::new(c.x + 3.0, c.y - 1.0), Pos2::new(c.x, c.y + 2.0)], exp_st);
                         p.line_segment([Pos2::new(c.x - 4.2, c.y + 4.4), Pos2::new(c.x + 4.2, c.y + 4.4)], exp_st);
 
-                        // Circular PNG Trading Card button (vector picture/card icon)
-                        let c = card_r.center();
-                        p.circle_filled(
-                            c,
-                            13.0,
-                            if over_card { pal.accent } else { pal.field_bg },
-                        );
-                        if !over_card {
-                            p.circle_stroke(c, 12.5, Stroke::new(1.0_f32, pal.border));
-                        }
-                        let card_fg = if over_card { Color32::WHITE } else { pal.accent };
-                        p.rect_stroke(
-                            Rect::from_center_size(c, Vec2::new(11.5, 9.5)),
-                            CornerRadius::same(2),
-                            Stroke::new(1.5_f32, card_fg),
-                            StrokeKind::Inside,
-                        );
-                        p.circle_filled(Pos2::new(c.x - 2.4, c.y - 1.6), 1.1, card_fg);
-                        p.add(Shape::line(
-                            vec![
-                                Pos2::new(c.x - 3.8, c.y + 2.6),
-                                Pos2::new(c.x - 0.8, c.y - 0.4),
-                                Pos2::new(c.x + 1.2, c.y + 1.4),
-                                Pos2::new(c.x + 3.6, c.y - 0.6),
-                            ],
-                            Stroke::new(1.3_f32, card_fg),
-                        ));
-
                         // Circular Delete button (custom skins only, symmetric vector ×)
                         if !rec.builtin {
                             let c = del_r.center();
@@ -2911,8 +2866,6 @@ impl SettingsWindow {
                         if resp.clicked() {
                             if over_exp {
                                 export_skin = Some(rec.clone());
-                            } else if over_card {
-                                export_card_skin = Some(rec.clone());
                             } else if over_del {
                                 ask_delete = Some((rec.id.clone(), rec.name.clone()));
                             } else {
@@ -2941,25 +2894,6 @@ impl SettingsWindow {
                 raw: rec.raw_json,
             });
         }
-        if let Some(rec) = export_card_skin {
-            let compiled = CompiledSkin::compile(rec.skin);
-            match crate::viral_cards::encode_skin_trading_card_png(&rec.raw_json, &compiled) {
-                Ok(bytes) => {
-                    self.pending_dialog = Some(PendingFileDialog::ExportSkinCardPng {
-                        name: rec.name,
-                        id: rec.id,
-                        bytes,
-                    });
-                }
-                Err(_) => {
-                    self.set_toast(i18n::tr(
-                        lang,
-                        "Не удалось создать PNG-карточку",
-                        "Failed to create PNG Card",
-                    ));
-                }
-            }
-        }
         if let Some(d) = ask_delete {
             self.delete_confirm_skin = Some(d);
         }
@@ -2967,16 +2901,12 @@ impl SettingsWindow {
     }
 
     fn ui_studio_tab(&mut self, ui: &mut egui::Ui, pal: Palette, lang: Lang) {
-        // Studio Card (wrapped action row at top of card body, optional image-mode strip, editable name, 2-col JSON + preview)
+        // Studio Card (wrapped action row at top of card body, editable name, 2-col JSON + preview)
         let mut do_copy_prompt = false;
         let mut do_load_file = false;
-        let mut do_export_card = false;
         let mut do_save_skin = false;
         let mut json_changed = false;
         let mut name_changed = false;
-        let mut switch_face_mode: Option<crate::image_to_skin::FaceMode> = None;
-
-        let can_export_card = self.studio_compiled.is_some();
 
         tg_card(
             ui,
@@ -2984,8 +2914,8 @@ impl SettingsWindow {
             i18n::tr(lang, "Создать или загрузить скин", "Create or Import Skin"),
             i18n::tr(
                 lang,
-                "Загрузи любую PNG/WebP/JPG картинку (даже просто персонажа без фона), .card.png или вставь JSON от нейросети ниже.",
-                "Load any PNG/WebP/JPG image (including transparent cutouts), a .card.png, or paste AI-generated JSON below.",
+                "Скопируй промпт → отправь в нейросеть с описанием → вставь JSON ниже или загрузи .json файл.",
+                "Copy the prompt → send it to an AI with your description → paste JSON below or load a .json file.",
             ),
             |_| {},
             |ui| {
@@ -3005,7 +2935,7 @@ impl SettingsWindow {
                     if tg_capsule_btn(
                         ui,
                         pal,
-                        i18n::tr(lang, "Загрузить JSON / PNG", "Load JSON / PNG"),
+                        i18n::tr(lang, "Загрузить JSON", "Load JSON"),
                         BtnKind::Secondary,
                         true,
                     )
@@ -3013,71 +2943,10 @@ impl SettingsWindow {
                     {
                         do_load_file = true;
                     }
-                    if tg_capsule_btn(
-                        ui,
-                        pal,
-                        i18n::tr(lang, "PNG-карточка", "PNG Card"),
-                        BtnKind::Secondary,
-                        can_export_card,
-                    )
-                    .clicked()
-                    {
-                        do_export_card = true;
-                    }
                 });
                 ui.add_space(12.0);
 
-                if self.last_imported_image.is_some() {
-                    egui::Frame::NONE
-                        .fill(pal.surface_sunken)
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width((ui.available_width() - 24.0).max(160.0));
-                            ui.label(
-                                RichText::new(i18n::tr(
-                                    lang,
-                                    "Режим генерации из картинки:",
-                                    "Image generation mode:",
-                                ))
-                                .color(pal.ink_secondary)
-                                .size(12.5),
-                            );
-                            ui.add_space(6.0);
-                            ui.horizontal_wrapped(|ui| {
-                                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-                                for (mode, label) in [
-                                    (
-                                        crate::image_to_skin::FaceMode::PreserveOriginal,
-                                        i18n::tr(lang, "Оригинал PNG", "Original PNG"),
-                                    ),
-                                    (
-                                        crate::image_to_skin::FaceMode::PixelPalEyes,
-                                        i18n::tr(lang, "Живые глаза Pixel Pal", "Pixel Pal Eyes"),
-                                    ),
-                                    (
-                                        crate::image_to_skin::FaceMode::ChibiFullBody,
-                                        i18n::tr(lang, "Чиби (полный рост)", "Chibi (Full-body)"),
-                                    ),
-                                ] {
-                                    if personal::chip(
-                                        ui,
-                                        pal,
-                                        label,
-                                        self.imported_face_mode == mode,
-                                    )
-                                    .clicked()
-                                        && self.imported_face_mode != mode
-                                    {
-                                        switch_face_mode = Some(mode);
-                                    }
-                                }
-                            });
-                        });
-                    ui.add_space(10.0);
-                }
-
-                // Editable single-line Skin Name input synced with JSON & image regeneration
+                // Editable single-line Skin Name input synced with JSON
                 let name_label = i18n::tr(lang, "Название скина", "Skin name");
                 let name_w = (ui.available_width() - 140.0).max(160.0);
                 ui.horizontal_wrapped(|ui| {
@@ -3365,71 +3234,6 @@ impl SettingsWindow {
         if do_load_file {
             self.pending_dialog = Some(PendingFileDialog::ImportSkin);
         }
-        if do_export_card {
-            let export_source = if !self.studio_json.trim().is_empty() && self.studio_errors.is_empty() {
-                let res = validate_skin_json(&self.studio_json);
-                res.skin.map(|sk| {
-                    let id = sk.id.clone();
-                    let name = sk.name.clone();
-                    let compiled = CompiledSkin::compile(Arc::new(sk));
-                    (name, id, res.cleaned_json, compiled)
-                })
-            } else {
-                self.skins
-                    .iter()
-                    .find(|r| r.id == self.settings.active_skin_id)
-                    .or_else(|| self.skins.first())
-                    .map(|rec| {
-                        let compiled = CompiledSkin::compile(rec.skin.clone());
-                        (rec.name.clone(), rec.id.clone(), rec.raw_json.clone(), compiled)
-                    })
-            };
-            if let Some((name, id, raw_json, compiled)) = export_source {
-                match crate::viral_cards::encode_skin_trading_card_png(&raw_json, &compiled) {
-                    Ok(bytes) => {
-                        self.pending_dialog = Some(PendingFileDialog::ExportSkinCardPng {
-                            name,
-                            id,
-                            bytes,
-                        });
-                    }
-                    Err(_) => {
-                        self.set_toast(i18n::tr(
-                            lang,
-                            "Не удалось создать PNG-карточку",
-                            "Failed to create PNG Card",
-                        ));
-                    }
-                }
-            }
-        }
-        if let Some(new_mode) = switch_face_mode {
-            if let Some((id_hint, name_hint, bytes)) = self.last_imported_image.clone() {
-                let opts = crate::image_to_skin::ImageSkinOptions {
-                    id_hint,
-                    name_hint,
-                    face_mode: new_mode,
-                };
-                match crate::image_to_skin::generate_skin_from_image_bytes(&bytes, &opts) {
-                    Ok(cleaned_json) => {
-                        crate::win_monitor::trim_process_memory();
-                        self.imported_face_mode = new_mode;
-                        self.apply_generated_image_skin(
-                            cleaned_json,
-                            i18n::tr(
-                                lang,
-                                "Скин обновлён и применён!",
-                                "Skin updated and applied!",
-                            ),
-                        );
-                    }
-                    Err(e) => {
-                        crate::win_monitor::trim_process_memory();
-                        self.set_toast(e);
-                    }
-                }
-            }
-        }
         if name_changed {
             self.apply_studio_skin_name_to_json();
         }
@@ -3475,11 +3279,6 @@ impl SettingsWindow {
 
     fn apply_studio_skin_name_to_json(&mut self) {
         let trimmed = self.studio_skin_name.trim().to_string();
-        if let Some((_, ref mut name_hint, _)) = self.last_imported_image {
-            if !trimmed.is_empty() {
-                *name_hint = trimmed.clone();
-            }
-        }
         if self.studio_json.trim().is_empty() || trimmed.is_empty() {
             return;
         }
@@ -3495,9 +3294,10 @@ impl SettingsWindow {
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);
                 if !has_valid_id {
-                    let (id_hint, _) =
-                        crate::image_to_skin::hints_from_stem(&trimmed, trimmed.as_bytes());
-                    obj.insert("id".to_string(), serde_json::Value::String(id_hint));
+                    obj.insert(
+                        "id".to_string(),
+                        serde_json::Value::String(Self::slugify_skin_id(&trimmed)),
+                    );
                 }
                 if let Ok(pretty) = serde_json::to_string_pretty(&val) {
                     self.studio_json = pretty;
@@ -3507,25 +3307,34 @@ impl SettingsWindow {
         self.revalidate_studio();
     }
 
-    fn apply_generated_image_skin(&mut self, cleaned_json: String, toast_msg: &str) {
-        self.studio_json = cleaned_json;
-        self.revalidate_studio();
-        self.sync_studio_name_from_json();
-        let res = validate_skin_json(&self.studio_json);
-        if res.valid {
-            if let Some(skin) = res.skin {
-                if let Ok(saved_id) = storage::save_custom_skin(&skin.id, &res.cleaned_json) {
-                    self.settings.active_skin_id = saved_id;
-                    self.skins = load_all_skins();
-                    self.skins_loaded = true;
-                    self.skin_thumbs.clear();
-                    self.wardrobe_compiled = None;
-                    self.commit_settings();
-                    self.bus.send(AppEvent::SkinsUpdated);
-                    self.set_toast(toast_msg);
-                    self.dirty = true;
-                }
+    fn slugify_skin_id(name: &str) -> String {
+        let mut slug = String::new();
+        let mut prev_dash = false;
+        for ch in name.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if matches!(ch, ' ' | '-' | '_' | '.') && !slug.is_empty() && !prev_dash {
+                slug.push('-');
+                prev_dash = true;
             }
+            if slug.len() >= 32 {
+                break;
+            }
+        }
+        let slug = slug.trim_matches('-');
+        if !slug.is_empty() && !crate::skins::is_builtin_skin(slug) {
+            return slug.to_string();
+        }
+        let mut h: u32 = 0x811c_9dc5;
+        for &b in name.as_bytes() {
+            h ^= b as u32;
+            h = h.wrapping_mul(0x0100_0193);
+        }
+        if !slug.is_empty() {
+            format!("{slug}-{:04x}", h & 0xffff)
+        } else {
+            format!("custom-skin-{:04x}", h & 0xffff)
         }
     }
 
@@ -7808,10 +7617,7 @@ fn run_pending_file_dialog(
     match dlg {
         PendingFileDialog::ImportSkin => {
             let picked = rfd::FileDialog::new()
-                .add_filter(
-                    "Pixel Pal Skin / Image",
-                    &["json", "png", "webp", "jpg", "jpeg", "bmp"],
-                )
+                .add_filter("Pixel Pal Skin (JSON)", &["json"])
                 .pick_file();
             let Some(path) = picked else {
                 return;
@@ -7878,128 +7684,24 @@ fn run_pending_file_dialog(
                 });
                 return;
             };
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|s| s.to_ascii_lowercase())
-                .unwrap_or_default();
-            let is_png = ext == "png" || bytes.starts_with(b"\x89PNG\r\n\x1a\n");
-            let is_json = ext == "json";
 
-            enum ImportedKind {
-                SkinCardJson(String),
-                RawJson(String),
-                GeneratedFromImage {
-                    id_hint: String,
-                    name_hint: String,
-                    bytes: Vec<u8>,
-                    cleaned_json: String,
-                },
-            }
-
-            let imported: Result<ImportedKind, String> = if is_json {
-                String::from_utf8(bytes)
-                    .map(ImportedKind::RawJson)
-                    .map_err(|_| {
-                        i18n::tr(
-                            lang,
-                            "Файл скина не является валидным UTF-8 JSON",
-                            "Skin file is not valid UTF-8 JSON",
-                        )
-                        .to_string()
-                    })
-            } else if is_png {
-                if let Some(card_json) = crate::skins::extract_skin_json_from_png(&bytes) {
-                    Ok(ImportedKind::SkinCardJson(card_json))
-                } else {
-                    let (id_hint, name_hint) =
-                        crate::image_to_skin::hints_from_path(&path, &bytes);
-                    let opts = crate::image_to_skin::ImageSkinOptions {
-                        id_hint: id_hint.clone(),
-                        name_hint: name_hint.clone(),
-                        face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
-                    };
-                    let res = crate::image_to_skin::generate_skin_from_image_bytes(&bytes, &opts);
-                    crate::win_monitor::trim_process_memory();
-                    res
-                        .map(|cleaned_json| ImportedKind::GeneratedFromImage {
-                            id_hint,
-                            name_hint,
-                            bytes,
-                            cleaned_json,
-                        })
-                        .map_err(|e| match lang {
-                            Lang::Ru => format!("Не удалось создать скин из PNG: {e}"),
-                            Lang::En => format!("Failed to create skin from PNG: {e}"),
-                        })
-                }
-            } else {
-                // Any WebP / JPEG / BMP (or other image format supported by `image`)
-                let (id_hint, name_hint) = crate::image_to_skin::hints_from_path(&path, &bytes);
-                let opts = crate::image_to_skin::ImageSkinOptions {
-                    id_hint: id_hint.clone(),
-                    name_hint: name_hint.clone(),
-                    face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
-                };
-                let res = crate::image_to_skin::generate_skin_from_image_bytes(&bytes, &opts);
-                crate::win_monitor::trim_process_memory();
-                res
-                    .map(|cleaned_json| ImportedKind::GeneratedFromImage {
-                        id_hint,
-                        name_hint,
-                        bytes,
-                        cleaned_json,
-                    })
-                    .map_err(|e| match lang {
-                        Lang::Ru => format!("Не удалось создать скин из изображения: {e}"),
-                        Lang::En => format!("Failed to create skin from image: {e}"),
-                    })
-            };
+            let imported = String::from_utf8(bytes).map_err(|_| {
+                i18n::tr(
+                    lang,
+                    "Файл скина не является валидным UTF-8 JSON",
+                    "Skin file is not valid UTF-8 JSON",
+                )
+                .to_string()
+            });
 
             slot.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(win) = guard.as_mut() {
                         match imported {
-                            Ok(ImportedKind::RawJson(txt)) => {
-                                win.last_imported_image = None;
+                            Ok(txt) => {
                                 win.studio_json = txt;
                                 win.revalidate_studio();
                                 win.sync_studio_name_from_json();
-                                if win.tab != SettingsTab::Studio {
-                                    win.navigate(SettingsTab::Studio, None);
-                                }
-                            }
-                            Ok(ImportedKind::SkinCardJson(txt)) => {
-                                win.last_imported_image = None;
-                                win.studio_json = txt;
-                                win.revalidate_studio();
-                                win.sync_studio_name_from_json();
-                                if win.tab != SettingsTab::Studio {
-                                    win.navigate(SettingsTab::Studio, None);
-                                }
-                                win.set_toast(i18n::tr(
-                                    lang,
-                                    "Скин извлечён из PNG-карточки",
-                                    "Skin extracted from PNG Card",
-                                ));
-                            }
-                            Ok(ImportedKind::GeneratedFromImage {
-                                id_hint,
-                                name_hint,
-                                bytes,
-                                cleaned_json,
-                            }) => {
-                                win.last_imported_image = Some((id_hint, name_hint, bytes));
-                                win.imported_face_mode =
-                                    crate::image_to_skin::FaceMode::PreserveOriginal;
-                                win.apply_generated_image_skin(
-                                    cleaned_json,
-                                    i18n::tr(
-                                        lang,
-                                        "Скин создан из изображения и применён!",
-                                        "Skin created from image and applied!",
-                                    ),
-                                );
                                 if win.tab != SettingsTab::Studio {
                                     win.navigate(SettingsTab::Studio, None);
                                 }
@@ -8032,33 +7734,6 @@ fn run_pending_file_dialog(
                                 win.set_toast(match lang {
                                     Lang::Ru => format!("Скин «{name}» выгружен в .json"),
                                     Lang::En => format!("Exported «{name}» as .json"),
-                                });
-                            }
-                            win.dirty = true;
-                            #[cfg(windows)]
-                            unsafe {
-                                let _ = InvalidateRect(win.hwnd, None, false);
-                            }
-                        }
-                    }
-                });
-            }
-        }
-        PendingFileDialog::ExportSkinCardPng { name, id, bytes } => {
-            let fname = format!("{id}.card.png");
-            if let Some(path) = rfd::FileDialog::new()
-                .set_file_name(&fname)
-                .add_filter("Pixel Pal Skin Card (PNG)", &["png"])
-                .save_file()
-            {
-                let ok = std::fs::write(&path, &bytes).is_ok();
-                slot.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut() {
-                        if let Some(win) = guard.as_mut() {
-                            if ok {
-                                win.set_toast(match lang {
-                                    Lang::Ru => format!("PNG-карточка «{name}» сохранена"),
-                                    Lang::En => format!("Saved PNG Card for «{name}»"),
                                 });
                             }
                             win.dirty = true;
@@ -8913,8 +8588,6 @@ mod tests {
             studio_stage: PixelStage::new(),
             studio_errors: Vec::new(),
             studio_warnings: Vec::new(),
-            last_imported_image: None,
-            imported_face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
             delete_confirm_skin: None,
             ignored_apps_text: String::new(),
             local_drives: vec!["C:".to_string(), "D:".to_string()],
@@ -9282,8 +8955,6 @@ mod tests {
             studio_stage: PixelStage::new(),
             studio_errors: Vec::new(),
             studio_warnings: Vec::new(),
-            last_imported_image: None,
-            imported_face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
             delete_confirm_skin: None,
             ignored_apps_text: String::new(),
             local_drives: vec!["C:".to_string()],
@@ -9429,8 +9100,6 @@ mod tests {
             studio_stage: PixelStage::new(),
             studio_errors: Vec::new(),
             studio_warnings: Vec::new(),
-            last_imported_image: None,
-            imported_face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
             delete_confirm_skin: None,
             ignored_apps_text: String::new(),
             local_drives: vec!["C:".to_string()],
@@ -9587,8 +9256,6 @@ mod tests {
             studio_stage: PixelStage::new(),
             studio_errors: Vec::new(),
             studio_warnings: Vec::new(),
-            last_imported_image: None,
-            imported_face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
             delete_confirm_skin: None,
             ignored_apps_text: String::new(),
             local_drives: vec!["C:".to_string()],
@@ -9727,12 +9394,6 @@ mod tests {
             studio_warnings: vec![
                 "Очень длинное предупреждение валидации скина, которое должно аккуратно переноситься".to_string(),
             ],
-            last_imported_image: Some((
-                "img-test".to_string(),
-                "Initial Name".to_string(),
-                vec![1, 2, 3],
-            )),
-            imported_face_mode: crate::image_to_skin::FaceMode::PreserveOriginal,
             delete_confirm_skin: None,
             ignored_apps_text: String::new(),
             local_drives: vec!["C:".to_string()],
@@ -9743,17 +9404,13 @@ mod tests {
             dirty: true,
         };
 
-        // 1. Syncing studio_skin_name from JSON and editing it updates JSON + last_imported_image name_hint
+        // 1. Syncing studio_skin_name from JSON and editing it updates JSON
         win.sync_studio_name_from_json();
         assert!(!win.studio_skin_name.is_empty());
         win.studio_skin_name = "Кибер Кот".to_string();
         win.apply_studio_skin_name_to_json();
         let parsed: serde_json::Value = serde_json::from_str(&win.studio_json).unwrap();
         assert_eq!(parsed.get("name").and_then(|v| v.as_str()), Some("Кибер Кот"));
-        assert_eq!(
-            win.last_imported_image.as_ref().map(|(_, n, _)| n.as_str()),
-            Some("Кибер Кот")
-        );
 
         // 2. Render Skins, Studio, Wardrobe, Achievements (expanded), and Breaks (disabled & enabled Smoke Timer)
         // at both narrow 680px and default 940px widths
