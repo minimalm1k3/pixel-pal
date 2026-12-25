@@ -1717,7 +1717,7 @@ mod tests {
     fn local_moon_phase_matches_known_astronomical_epochs() {
         // Known New Moon: 2000-01-06 18:14 UTC
         let nm = moon_phase_for_unix_sec(947_182_440);
-        assert!(nm < 0.01 || nm > 0.99, "expected new moon ~0.0, got {nm}");
+        assert!(!(0.01..=0.99).contains(&nm), "expected new moon ~0.0, got {nm}");
         // Half synodic month later (~14.765 days) -> Full Moon ~0.5
         let fm = moon_phase_for_unix_sec(947_182_440 + (14.765 * 86400.0) as i64);
         assert!((fm - 0.5).abs() < 0.02, "expected full moon ~0.5, got {fm}");

@@ -558,7 +558,7 @@ fn load_or_decode_custom_sound(path: &Path) -> Result<(u32, u16, Vec<i16>), Stri
 }
 
 #[cfg(not(target_os = "macos"))]
-fn dispatch_custom_sound_playback(path: PathBuf, volume: u8) {
+fn dispatch_custom_sound_playback(path: PathBuf, volume: u8) -> bool {
     use std::sync::{mpsc, OnceLock};
 
     static WORKER_TX: OnceLock<mpsc::SyncSender<(PathBuf, u8)>> = OnceLock::new();
@@ -578,7 +578,45 @@ fn dispatch_custom_sound_playback(path: PathBuf, volume: u8) {
             });
         tx
     });
-    let _ = tx.try_send((path, volume));
+    tx.try_send((path, volume)).is_ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+const MAX_IN_FLIGHT_VALIDATIONS: usize = 2;
+#[cfg(not(target_os = "macos"))]
+static IN_FLIGHT_VALIDATIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+#[cfg(not(target_os = "macos"))]
+struct ValidationSlotGuard;
+
+#[cfg(not(target_os = "macos"))]
+impl ValidationSlotGuard {
+    fn try_acquire() -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        let mut cur = IN_FLIGHT_VALIDATIONS.load(Ordering::Acquire);
+        loop {
+            if cur >= MAX_IN_FLIGHT_VALIDATIONS {
+                return None;
+            }
+            match IN_FLIGHT_VALIDATIONS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(Self),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl Drop for ValidationSlotGuard {
+    fn drop(&mut self) {
+        IN_FLIGHT_VALIDATIONS.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 #[cfg(windows)]
@@ -616,6 +654,30 @@ fn play_pcm_buffer(sample_rate: u32, channels: u16, pcm_i16: &[i16], volume: u8)
     }
 }
 
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn sanitize_macos_afplay_path(path: &Path) -> Result<PathBuf, String> {
+    let canon = std::fs::canonicalize(path)
+        .map_err(|e| format!("Cannot canonicalize sound path: {e}"))?;
+    let lossy = canon.as_os_str().to_string_lossy();
+    if !canon.is_absolute() || lossy.starts_with('-') {
+        return Err("Invalid canonical audio path".to_string());
+    }
+    #[cfg(target_os = "macos")]
+    if !lossy.starts_with('/') {
+        return Err("Invalid macOS audio path".to_string());
+    }
+    Ok(canon)
+}
+
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn macos_afplay_args(gain: &str, canon: &Path) -> [std::ffi::OsString; 3] {
+    [
+        std::ffi::OsString::from("-v"),
+        std::ffi::OsString::from(gain),
+        canon.as_os_str().to_os_string(),
+    ]
+}
+
 #[cfg(target_os = "macos")]
 fn is_supported_macos_audio_file(path: &Path) -> Result<(), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read sound file: {e}"))?;
@@ -636,24 +698,47 @@ fn is_supported_macos_audio_file(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(target_os = "macos")]
-fn spawn_macos_afplay(path: &Path, volume: u8) -> bool {
+fn spawn_macos_afplay(path: &Path, volume: u8) -> Result<(), String> {
+    let canon = sanitize_macos_afplay_path(path)?;
+    is_supported_macos_audio_file(&canon)?;
     let gain = format!("{:.2}", (volume.min(100) as f32) / 100.0);
-    match std::process::Command::new("/usr/bin/afplay")
-        .args(["-v", &gain, "--"])
-        .arg(path)
+    let args = macos_afplay_args(&gain, &canon);
+    let mut child = std::process::Command::new("/usr/bin/afplay")
+        .args(args)
         .spawn()
-    {
-        Ok(mut child) => {
-            let _ = std::thread::Builder::new()
-                .name("afplay-reaper".into())
-                .stack_size(64 * 1024)
-                .spawn(move || {
-                    let _ = child.wait();
-                });
-            true
+        .map_err(|e| format!("Failed to spawn afplay: {e}"))?;
+
+    // Briefly probe whether afplay immediately rejected an unreadable/corrupt file (~80 ms max).
+    for _ in 0..4 {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                return if status.success() {
+                    Ok(())
+                } else {
+                    Err(format!("afplay failed with status {status}"))
+                };
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = std::thread::Builder::new()
+                    .name("afplay-reaper".into())
+                    .stack_size(64 * 1024)
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                return Err(format!("afplay status check failed: {e}"));
+            }
         }
-        Err(_) => false,
     }
+
+    let _ = std::thread::Builder::new()
+        .name("afplay-reaper".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let _ = child.wait();
+        });
+    Ok(())
 }
 
 /// Plays a notification sound: custom audio file if configured and decodable,
@@ -671,7 +756,7 @@ pub fn play_notification_sound(volume: u8, custom_path: &str) {
     let path = Path::new(trimmed);
     #[cfg(target_os = "macos")]
     {
-        if is_supported_macos_audio_file(path).is_ok() && spawn_macos_afplay(path, volume) {
+        if spawn_macos_afplay(path, volume).is_ok() {
             return;
         }
         play_sound(SoundKind::Notify, volume as u32);
@@ -691,8 +776,8 @@ pub fn play_notification_sound(volume: u8, custom_path: &str) {
             lookup_cached_custom_sound(path, meta.modified().ok(), meta.len())
         {
             play_pcm_buffer(sr, ch, &pcm, volume);
-        } else {
-            dispatch_custom_sound_playback(path.to_path_buf(), volume);
+        } else if !dispatch_custom_sound_playback(path.to_path_buf(), volume) {
+            play_sound(SoundKind::Notify, volume as u32);
         }
     }
 }
@@ -707,9 +792,10 @@ pub fn validate_or_preview_custom_sound(path: &str, volume: u8) -> Result<(), St
     let p = Path::new(trimmed);
     #[cfg(target_os = "macos")]
     {
-        is_supported_macos_audio_file(p)?;
-        if volume > 0 && !spawn_macos_afplay(p, volume) {
-            return Err("Failed to preview sound with afplay".to_string());
+        let canon = sanitize_macos_afplay_path(p)?;
+        is_supported_macos_audio_file(&canon)?;
+        if volume > 0 {
+            spawn_macos_afplay(&canon, volume)?;
         }
         return Ok(());
     }
@@ -755,12 +841,15 @@ pub fn validate_or_preview_custom_sound(path: &str, volume: u8) -> Result<(), St
         }
 
         // Decode non-PCM/compressed formats on a bounded MTA background thread so the STA UI thread cannot hang.
+        let slot_guard = ValidationSlotGuard::try_acquire()
+            .ok_or_else(|| "Audio preview busy, try again".to_string())?;
         let path_owned = p.to_path_buf();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::Builder::new()
             .name("sound-validate".into())
             .stack_size(512 * 1024)
             .spawn(move || {
+                let _slot = slot_guard;
                 let res = load_or_decode_custom_sound(&path_owned);
                 let _ = tx.send(res);
             })
@@ -1017,5 +1106,46 @@ mod tests {
         assert!(validate_custom_sound_size(1).is_ok());
         assert!(validate_custom_sound_size(MAX_CUSTOM_SOUND_BYTES).is_ok());
         assert!(validate_custom_sound_size(MAX_CUSTOM_SOUND_BYTES + 1).is_err());
+    }
+
+    #[test]
+    fn macos_afplay_path_sanitization_and_args_have_no_double_dash() {
+        let dir = crate::storage::data_dir().unwrap();
+        let file = dir.join("-leading-dash-sound.wav");
+        std::fs::write(&file, b"RIFF").unwrap();
+
+        let canon = sanitize_macos_afplay_path(&file).expect("canonicalize sound file");
+        assert!(canon.is_absolute());
+        assert!(
+            !canon.as_os_str().to_string_lossy().starts_with('-'),
+            "canonical path must not start with '-': {canon:?}"
+        );
+
+        let args = macos_afplay_args("0.75", &canon);
+        assert_eq!(args[0], std::ffi::OsStr::new("-v"));
+        assert_eq!(args[1], std::ffi::OsStr::new("0.75"));
+        assert_eq!(args[2], canon.as_os_str());
+        assert!(
+            !args.iter().any(|a| a == std::ffi::OsStr::new("--")),
+            "afplay args must never contain unsupported '--'"
+        );
+
+        assert!(sanitize_macos_afplay_path(Path::new("-nonexistent-flag.wav")).is_err());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn validation_slot_guard_caps_concurrency() {
+        let g1 = ValidationSlotGuard::try_acquire().expect("slot 1");
+        let g2 = ValidationSlotGuard::try_acquire().expect("slot 2");
+        assert!(
+            ValidationSlotGuard::try_acquire().is_none(),
+            "must cap concurrent validation workers at MAX_IN_FLIGHT_VALIDATIONS"
+        );
+        drop(g1);
+        let g3 = ValidationSlotGuard::try_acquire().expect("slot freed after drop");
+        drop(g2);
+        drop(g3);
     }
 }

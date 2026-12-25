@@ -1616,8 +1616,22 @@ uint8_t *pal_clip_image_png(size_t *out_len) {
         } else {
             if (data.length > 64 * 1024 * 1024)
                 return NULL;
+            CGImageSourceRef src = CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL);
+            if (!src)
+                return NULL;
+            NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, 0, NULL));
+            CFRelease(src);
+            NSInteger metaW = [props[(__bridge NSString *)kCGImagePropertyPixelWidth] integerValue];
+            NSInteger metaH = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] integerValue];
+            if (metaW <= 0 || metaH <= 0 || metaW > 8192 || metaH > 8192 ||
+                (uint64_t)metaW * (uint64_t)metaH > 36000000ULL)
+                return NULL;
             NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:data];
             if (!rep)
+                return NULL;
+            NSInteger w = [rep pixelsWide];
+            NSInteger h = [rep pixelsHigh];
+            if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || (uint64_t)w * (uint64_t)h > 36000000ULL)
                 return NULL;
             pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
         }

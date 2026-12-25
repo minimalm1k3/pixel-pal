@@ -394,32 +394,15 @@ pub fn set_windows_toasts_suppressed(suppressed: bool) -> Result<(), String> {
 
 fn restore_windows_toasts_emergency() {
     ensure_global_toast_enabled();
-    match MODIFIED_BANNER_APPS.try_lock() {
-        Ok(mut modified) => {
-            for app_key in modified.drain() {
-                restore_single_app_banner(&app_key);
-            }
-            save_modified_banner_apps(&modified);
-        }
-        Err(TryLockError::Poisoned(p)) => {
-            let mut modified = p.into_inner();
-            for app_key in modified.drain() {
-                restore_single_app_banner(&app_key);
-            }
-            save_modified_banner_apps(&modified);
-        }
-        Err(TryLockError::WouldBlock) => {
-            // Avoid deadlocking if a panic happened while MODIFIED_BANNER_APPS was held:
-            // restore directly from the on-disk backup.
-            let disk_apps = load_modified_banner_apps();
-            for app_key in &disk_apps {
-                restore_single_app_banner(app_key);
-            }
-            if let Some(p) = modified_apps_path() {
-                let _ = std::fs::remove_file(p);
-            }
-        }
+    let mut modified = match MODIFIED_BANNER_APPS.try_lock() {
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
+    };
+    for app_key in modified.drain() {
+        restore_single_app_banner(&app_key);
     }
+    save_modified_banner_apps(&modified);
 }
 
 const NOTIF_SOUND_ALLOW_VAL: &str = "NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND";
@@ -659,12 +642,31 @@ fn write_hkcu_dword(subkey: &str, value_name: &str, val: u32) -> Result<(), Stri
 /// Suppresses or restores Windows system notification sounds while Pixel Pal renders notifications.
 /// Backs up original Registry values atomically to `suppressed_notif_sounds.json` BEFORE modifying
 /// Registry so original sounds are always restored cleanly on disable, exit, or crash recovery.
+fn restore_windows_notification_sounds_locked() {
+    let Some(backup_path) = suppressed_notif_sounds_path() else {
+        return;
+    };
+    let _ = restore_notif_sounds_from_file(
+        &backup_path,
+        |v| write_hkcu_dword(NOTIF_SETTINGS_SUBKEY, NOTIF_SOUND_ALLOW_VAL, v),
+        || delete_reg_value(HKEY_CURRENT_USER, NOTIF_SETTINGS_SUBKEY, Some(NOTIF_SOUND_ALLOW_VAL)),
+        |ev, entry| {
+            let subkey = format!("AppEvents\\Schemes\\Apps\\.Default\\{ev}\\.Current");
+            write_reg_string_typed(HKEY_CURRENT_USER, &subkey, None, entry)
+        },
+        |ev| {
+            let subkey = format!("AppEvents\\Schemes\\Apps\\.Default\\{ev}\\.Current");
+            delete_reg_value(HKEY_CURRENT_USER, &subkey, None)
+        },
+    );
+}
+
 pub fn set_windows_notification_sounds_suppressed(suppress: bool) {
+    let _guard = NOTIF_SOUNDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     if !suppress {
-        restore_windows_notification_sounds_emergency();
+        restore_windows_notification_sounds_locked();
         return;
     }
-    let _guard = NOTIF_SOUNDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let Some(backup_path) = suppressed_notif_sounds_path() else {
         return;
     };
@@ -757,26 +759,11 @@ where
 /// attempt can still recover the user's original notification sounds.
 pub fn restore_windows_notification_sounds_emergency() {
     let _guard = match NOTIF_SOUNDS_LOCK.try_lock() {
-        Ok(g) => Some(g),
-        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
-        Err(TryLockError::WouldBlock) => None,
+        Ok(g) => g,
+        Err(TryLockError::Poisoned(p)) => p.into_inner(),
+        Err(TryLockError::WouldBlock) => return,
     };
-    let Some(backup_path) = suppressed_notif_sounds_path() else {
-        return;
-    };
-    let _ = restore_notif_sounds_from_file(
-        &backup_path,
-        |v| write_hkcu_dword(NOTIF_SETTINGS_SUBKEY, NOTIF_SOUND_ALLOW_VAL, v),
-        || delete_reg_value(HKEY_CURRENT_USER, NOTIF_SETTINGS_SUBKEY, Some(NOTIF_SOUND_ALLOW_VAL)),
-        |ev, entry| {
-            let subkey = format!("AppEvents\\Schemes\\Apps\\.Default\\{ev}\\.Current");
-            write_reg_string_typed(HKEY_CURRENT_USER, &subkey, None, entry)
-        },
-        |ev| {
-            let subkey = format!("AppEvents\\Schemes\\Apps\\.Default\\{ev}\\.Current");
-            delete_reg_value(HKEY_CURRENT_USER, &subkey, None)
-        },
-    );
+    restore_windows_notification_sounds_locked();
 }
 
 /// Emergency cleanup called on exit, WM_ENDSESSION, panic hook, and startup self-heal.

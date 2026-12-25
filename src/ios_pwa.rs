@@ -2789,7 +2789,8 @@ button svg *,
           off += c.byteLength;
         }
         return merged;
-      } catch (_) {
+      } catch (err) {
+        if (err && err.message === "deflate max size") return null;
         return inflateZlibPure(compressed, expectedLen);
       }
     }
@@ -2897,8 +2898,8 @@ button svg *,
   function playChipSound(kind, volume) {
     if (!pwaSoundEnabled || volume <= 0) return;
     try {
-      if (!audioCtx) unlockAudio();
-      if (!audioCtx || audioCtx.state === "suspended") return;
+      if (!audioCtx || audioCtx.state === "closed") unlockAudio();
+      if (!audioCtx || audioCtx.state === "suspended" || audioCtx.state === "closed") return;
       const buf = getSoundBuffer(kind);
       if (!buf) return;
       const src = audioCtx.createBufferSource();
@@ -3601,13 +3602,17 @@ button svg *,
         loadCachedSleepFrame();
         return;
       }
-      if (reason === "disabled") {
+      if (reason === "disabled" || reason === "locked") {
         if (!petCanvas.classList.contains("fly-to-pc")) resetPetFlyClass();
         shouldReconnect = false;
-        wsStatus = "disconnected";
-        renderDisplay();
-        showToast(t("ОТКЛЮЧЕНО НА ПК", "DISABLED ON PC"));
-        loadCachedSleepFrame();
+        if (wsStatus !== "auth_err") {
+          wsStatus = "disconnected";
+          renderDisplay();
+          showToast(reason === "locked"
+            ? t("СЛИШКОМ МНОГО ПОПЫТОК", "TOO MANY ATTEMPTS")
+            : t("ОТКЛЮЧЕНО НА ПК", "DISABLED ON PC"));
+          loadCachedSleepFrame();
+        }
         return;
       }
 

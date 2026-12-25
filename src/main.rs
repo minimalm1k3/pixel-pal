@@ -321,6 +321,62 @@ impl Drop for OsOverridesGuard {
     }
 }
 
+/// Cleans up Win32 windows, OLE drag-drop, and clipboard listener registrations if startup
+/// exits early before entering the main message loop (must be declared after `_ole_guard`
+/// so `RevokeDragDrop` and `DestroyWindow` run before `OleUninitialize`).
+struct StartupHwndGuard {
+    main_hwnd: Option<HWND>,
+    hud_hwnd: Option<HWND>,
+    radial_hwnd: Option<HWND>,
+    drag_drop_registered: bool,
+    clipboard_listener: bool,
+    armed: bool,
+}
+
+impl StartupHwndGuard {
+    fn new() -> Self {
+        Self {
+            main_hwnd: None,
+            hud_hwnd: None,
+            radial_hwnd: None,
+            drag_drop_registered: false,
+            clipboard_listener: false,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartupHwndGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        unsafe {
+            if let Some(hwnd) = self.main_hwnd {
+                if self.drag_drop_registered {
+                    let _ = RevokeDragDrop(hwnd);
+                }
+                if self.clipboard_listener {
+                    let _ = RemoveClipboardFormatListener(hwnd);
+                }
+            }
+            if let Some(hwnd) = self.radial_hwnd {
+                let _ = DestroyWindow(hwnd);
+            }
+            if let Some(hwnd) = self.hud_hwnd {
+                let _ = DestroyWindow(hwnd);
+            }
+            if let Some(hwnd) = self.main_hwnd {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+}
+
 const TRAY_REMINDER: u32 = 1012;
 const TRAY_CMD_SHOW: u32 = 1001;
 const TRAY_CMD_SETTINGS: u32 = 1002;
@@ -752,6 +808,8 @@ pub(super) fn run() {
         };
         let _ = RegisterClassW(&wc_radial);
 
+        let mut startup_guard = StartupHwndGuard::new();
+
         let Ok(main_hwnd) = CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             MAIN_CLASS,
@@ -768,6 +826,7 @@ pub(super) fn run() {
         ) else {
             return;
         };
+        startup_guard.main_hwnd = Some(main_hwnd);
 
         // Owned click-through layered HUD window
         let Ok(hud_hwnd) = CreateWindowExW(
@@ -790,6 +849,7 @@ pub(super) fn run() {
         ) else {
             return;
         };
+        startup_guard.hud_hwnd = Some(hud_hwnd);
 
         // Owned interactive layered semi-radial hover menu (alpha == 0 pixels are click-through!)
         let Ok(radial_hwnd) = CreateWindowExW(
@@ -808,16 +868,21 @@ pub(super) fn run() {
         ) else {
             return;
         };
+        startup_guard.radial_hwnd = Some(radial_hwnd);
 
         let drop_target: IDropTarget = CompanionDropTarget {
             hwnd: main_hwnd,
             has_files: Cell::new(false),
         }
         .into();
-        if RegisterDragDrop(main_hwnd, &drop_target).is_err() {
+        if RegisterDragDrop(main_hwnd, &drop_target).is_ok() {
+            startup_guard.drag_drop_registered = true;
+        } else {
             DragAcceptFiles(main_hwnd, true);
         }
-        let _ = AddClipboardFormatListener(main_hwnd);
+        if AddClipboardFormatListener(main_hwnd).is_ok() {
+            startup_guard.clipboard_listener = true;
+        }
         bus.bind_hwnd(main_hwnd);
 
         let dpi = GetDpiForWindow(main_hwnd);
@@ -863,12 +928,12 @@ pub(super) fn run() {
         };
 
         // Apply OS notification/sound overrides only AFTER all windows & render surfaces succeed,
-        // guarded by RAII `OsOverridesGuard` so they always restore on exit or unwind.
+        // armed BEFORE modifying OS state so even a panic between the two calls restores both.
+        let _os_overrides = OsOverridesGuard;
         let _ = win_monitor::set_windows_toasts_suppressed(settings.replace_windows_toasts);
         win_monitor::set_windows_notification_sounds_suppressed(
             settings.notifications_enabled && settings.mute_system_notification_sound,
         );
-        let _os_overrides = OsOverridesGuard;
 
         TASKBAR_CREATED_MSG.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),
@@ -966,6 +1031,7 @@ pub(super) fn run() {
         }
 
         desktop_runtime::dispatch_cli(&bus);
+        startup_guard.disarm();
 
         // Main Win32 message loop
         let mut msg = MSG::default();
@@ -976,6 +1042,7 @@ pub(super) fn run() {
 
         // Clean shutdown (OsOverridesGuard & OleGuard drop automatically in reverse order)
         let _ = RevokeDragDrop(main_hwnd);
+        let _ = RemoveClipboardFormatListener(main_hwnd);
         remove_tray_icon(main_hwnd);
         screenshot::unregister_prtsc_ll_hook();
         APP.with(|cell| {
@@ -1610,6 +1677,9 @@ impl AppRuntime {
                             self.adjust_timer_rate();
                             settings_ui::notify_remote_changed();
                         }
+                        RemoteCommand::StateChanged => {
+                            settings_ui::notify_remote_changed();
+                        }
                         RemoteCommand::PetTap => {
                             self.companion.on_pet_poke(wa);
                             self.companion.needs_redraw = true;
@@ -1619,11 +1689,12 @@ impl AppRuntime {
                             self.companion.needs_redraw = true;
                         }
                         RemoteCommand::BubbleClose(idx) => {
-                            if !self
+                            if self
                                 .companion
                                 .bubbles
                                 .get(idx)
-                                .is_some_and(|b| b.alarm().is_some())
+                                .and_then(|b| b.alarm())
+                                .is_none()
                             {
                                 self.companion.handle_hit_action(HitAction::BubbleClose(idx));
                             }

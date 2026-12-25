@@ -5374,7 +5374,10 @@ impl CompanionState {
                     self.toggle_away_break();
                 }
                 "break_snooze" => {
-                    if !self.bubbles.get(b_idx).is_some_and(|b| b.is_break) {
+                    let Some(b) = self.bubbles.get(b_idx) else {
+                        return;
+                    };
+                    if !b.is_break {
                         return;
                     }
                     self.clear_bubble_at(b_idx);
@@ -10423,7 +10426,11 @@ impl CompanionState {
             || self.activity.is_in_call
             || self.activity.activity == "gaming"
             || self.fullscreen
-            || (self.is_desktop_hidden() && !self.remote_handle.as_ref().is_some_and(|r| r.is_connected()));
+            || (self.is_desktop_hidden()
+                && self
+                    .remote_handle
+                    .as_ref()
+                    .is_none_or(|r| !r.is_connected()));
         let due = QUEUE.with_borrow(|q| q.next(t.timestamp()).cloned());
         let id = due.as_ref().map(|r| r.action(0));
         let prev = self.bubbles.len();
@@ -10494,19 +10501,18 @@ impl CompanionState {
     }
     fn alarm_action(&mut self, i: usize, id: &str) {
         use crate::reminders::{update, QUEUE};
-        if !self
-            .bubbles
-            .get(i)
-            .and_then(|b| b.alarm())
-            .is_some_and(|v| v.rsplit_once(':').map(|x| x.0) == id.rsplit_once(':').map(|x| x.0))
-        {
+        let Some(v) = self.bubbles.get(i).and_then(|b| b.alarm()) else {
+            return;
+        };
+        if v.rsplit_once(':').map(|x| x.0) != id.rsplit_once(':').map(|x| x.0) {
             return;
         }
         let t = chrono::Local::now().timestamp();
-        if !QUEUE.with_borrow(|q| {
+        let valid_action = QUEUE.with_borrow(|q| {
             q.next(t)
                 .is_some_and(|r| [0, 5, 15, 255].iter().any(|m| r.action(*m) == id))
-        }) {
+        });
+        if !valid_action {
             return;
         }
         if update(|q| {

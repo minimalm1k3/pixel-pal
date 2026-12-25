@@ -274,23 +274,31 @@ fn downloads_dir_from_registry() -> Option<PathBuf> {
         );
         let result = if query_sz.is_ok()
             && (2..=8192).contains(&bytes_len)
+            && bytes_len.is_multiple_of(2)
             && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ)
         {
-            let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2)];
+            let mut buf = vec![0u16; (bytes_len as usize) / 2];
+            let mut reg_type2 = windows::Win32::System::Registry::REG_VALUE_TYPE(0);
+            let mut read_len = bytes_len;
             if RegQueryValueExW(
                 hkey,
                 PCWSTR(value_name.as_ptr()),
                 None,
-                Some(&mut reg_type),
+                Some(&mut reg_type2),
                 Some(buf.as_mut_ptr() as *mut u8),
-                Some(&mut bytes_len),
+                Some(&mut read_len),
             )
             .is_ok()
+                && (2..=8192).contains(&read_len)
+                && read_len.is_multiple_of(2)
+                && (reg_type2 == REG_SZ || reg_type2 == REG_EXPAND_SZ)
             {
-                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-                let raw = String::from_utf16_lossy(&buf[..len]);
+                let valid_units = ((read_len as usize) / 2).min(buf.len());
+                let slice = &buf[..valid_units];
+                let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let raw = String::from_utf16_lossy(&slice[..len]);
                 let trimmed = raw.trim();
-                let expanded = if reg_type == REG_EXPAND_SZ {
+                let expanded = if reg_type2 == REG_EXPAND_SZ {
                     expand_env_vars(trimmed)
                 } else {
                     trimmed.to_string()
@@ -348,7 +356,9 @@ fn scan_partial_downloads(dir: &PathBuf) -> HashMap<String, String> {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.is_file() && !(cfg!(target_os = "macos") && path.extension().is_some_and(|e| e == "download")) {
+        let is_macos_bundle = cfg!(target_os = "macos")
+            && path.extension().is_some_and(|e| e == "download");
+        if !path.is_file() && !is_macos_bundle {
             continue;
         }
         let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -1448,32 +1458,11 @@ fn is_sensitive_key_name(raw_key: &str) -> bool {
         .any(|suffix| compact == *suffix || compact.ends_with(suffix))
 }
 
-fn strip_assignment_value(raw_val: &str) -> &str {
-    let mut v = raw_val.trim();
-    v = v.trim_end_matches([',', ';']).trim();
-    if let Some(first) = v.as_bytes().first().copied() {
-        if matches!(first, b'"' | b'\'' | b'`') {
-            let quote = first as char;
-            if let Some(end_idx) = v[1..].find(quote) {
-                return v[1..1 + end_idx].trim();
-            }
-            return v.trim_matches(quote).trim();
-        }
-    }
-    if let Some(comment_pos) = v.find(" #") {
-        v = v[..comment_pos].trim();
-    } else if let Some(comment_pos) = v.find("\t#") {
-        v = v[..comment_pos].trim();
-    }
-    v.trim_end_matches([',', ';', '}', ']']).trim()
-}
-
 fn is_sensitive_assignment_line(line: &str) -> bool {
     let mut s = line.trim();
     if s.is_empty() || s.starts_with('#') || s.starts_with("//") {
         return false;
     }
-    s = s.trim_start_matches('{').trim();
     if s.get(..7)
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case("export "))
     {
@@ -1485,58 +1474,237 @@ fn is_sensitive_assignment_line(line: &str) -> bool {
         s = s[4..].trim_start();
     }
 
-    if let Some((lhs, rhs)) = s.split_once('=') {
-        if is_sensitive_key_name(lhs) {
-            let val = strip_assignment_value(rhs);
-            if !is_placeholder_value(val) {
-                return true;
-            }
-        }
-    }
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
 
-    for segment in s.split(',') {
-        let seg = segment.trim().trim_start_matches('{').trim();
-        if let Some((lhs, rhs)) = seg.split_once(':') {
-            if rhs.starts_with("//") {
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_quote {
+            if b == b'\\' && (q == b'"' || q == b'\'') && i + 1 < bytes.len() {
+                i += 2;
                 continue;
             }
-            if is_sensitive_key_name(lhs) {
-                let val = strip_assignment_value(rhs);
-                if !is_placeholder_value(val) {
-                    return true;
+            if b == q {
+                in_quote = None;
+            }
+            i += 1;
+            continue;
+        }
+
+        if matches!(b, b'"' | b'\'' | b'`') {
+            in_quote = Some(b);
+            i += 1;
+            continue;
+        }
+
+        let is_sep = b == b'='
+            || (b == b':' && !bytes[i + 1..].starts_with(b"//"));
+        if !is_sep {
+            i += 1;
+            continue;
+        }
+
+        // Extract LHS key immediately preceding `i` (quoted or bare identifier).
+        let mut lhs_end = i;
+        while lhs_end > 0 && bytes[lhs_end - 1].is_ascii_whitespace() {
+            lhs_end -= 1;
+        }
+        let lhs = if lhs_end > 0 && matches!(bytes[lhs_end - 1], b'"' | b'\'' | b'`') {
+            let q = bytes[lhs_end - 1];
+            let mut k = lhs_end - 1;
+            while k > 0 {
+                k -= 1;
+                if bytes[k] == q && (k == 0 || bytes[k - 1] != b'\\') {
+                    break;
                 }
             }
+            if bytes[k] == q && k < lhs_end - 1 {
+                &s[k + 1..lhs_end - 1]
+            } else {
+                ""
+            }
+        } else {
+            let mut lhs_start = lhs_end;
+            while lhs_start > 0 {
+                let pb = bytes[lhs_start - 1];
+                if pb.is_ascii_whitespace()
+                    || matches!(
+                        pb,
+                        b',' | b';' | b'{' | b'}' | b'[' | b']' | b'(' | b')' | b'=' | b':'
+                    )
+                {
+                    break;
+                }
+                lhs_start -= 1;
+            }
+            &s[lhs_start..lhs_end]
+        };
+
+        // Extract RHS value immediately following `i`, keeping quoted values intact across commas.
+        let mut val_start = i + 1;
+        while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+            val_start += 1;
         }
+        let (val, next_i) = if val_start < bytes.len()
+            && matches!(bytes[val_start], b'"' | b'\'' | b'`')
+        {
+            let q = bytes[val_start];
+            let mut j = val_start + 1;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && (q == b'"' || q == b'\'') && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == q {
+                    break;
+                }
+                j += 1;
+            }
+            let slice = &s[val_start + 1..j];
+            let advance = if j < bytes.len() && bytes[j] == q {
+                j + 1
+            } else {
+                j
+            };
+            (slice.trim(), advance)
+        } else {
+            let mut j = val_start;
+            while j < bytes.len() {
+                let vb = bytes[j];
+                if vb.is_ascii_whitespace()
+                    || matches!(vb, b',' | b';' | b'}' | b']' | b')' | b'#')
+                {
+                    break;
+                }
+                j += 1;
+            }
+            (s[val_start..j].trim(), j)
+        };
+
+        if is_sensitive_key_name(lhs)
+            && !val.is_empty()
+            && !matches!(val, "{" | "[")
+            && !is_placeholder_value(val)
+        {
+            return true;
+        }
+
+        i = next_i.max(i + 1);
     }
+
     false
+}
+
+fn is_plausible_bearer_token(tok: &str) -> bool {
+    if tok.len() < 16 || is_placeholder_value(tok) {
+        return false;
+    }
+    if !tok.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'=' | b'~')
+    }) {
+        return false;
+    }
+    let has_non_alpha = tok
+        .bytes()
+        .any(|b| b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'='));
+    let has_mixed_case = tok.bytes().any(|b| b.is_ascii_uppercase())
+        && tok.bytes().any(|b| b.is_ascii_lowercase());
+    has_non_alpha || has_mixed_case
 }
 
 fn scan_auth_header_line(line: &str) -> Option<SecretKind> {
     let low = line.to_ascii_lowercase();
-    let idx = low.find("authorization:")?;
-    let after = line[idx + "authorization:".len()..].trim_start();
-    let rest_low = after.to_ascii_lowercase();
-    let token_start = if rest_low.starts_with("bearer ") {
-        "bearer ".len()
-    } else if rest_low.starts_with("basic ") {
-        "basic ".len()
-    } else if rest_low.starts_with("token ") {
-        "token ".len()
-    } else {
-        return None;
-    };
-    let tok_part = after[token_start..].trim_start();
-    let tok_end = tok_part
-        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')'))
-        .unwrap_or(tok_part.len());
-    let tok = &tok_part[..tok_end];
-    if tok.len() < 12 || is_placeholder_value(tok) {
-        return None;
+    let bytes = low.as_bytes();
+    let mut found_jwt = false;
+
+    // 1. Scan ALL occurrences of `Authorization` headers (plain or JSON-quoted `"Authorization": "Bearer ..."`).
+    let mut search_from = 0usize;
+    while let Some(rel) = low[search_from..].find("authorization") {
+        let pos = search_from + rel;
+        let end = pos + "authorization".len();
+        search_from = end;
+
+        let boundary_before = pos == 0
+            || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        if !boundary_before {
+            continue;
+        }
+
+        let mut j = end;
+        if j < bytes.len() && matches!(bytes[j], b'"' | b'\'' | b'`') {
+            j += 1;
+        }
+        while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j >= bytes.len() || bytes[j] != b':' {
+            continue;
+        }
+        j += 1;
+        while j < bytes.len()
+            && (bytes[j].is_ascii_whitespace() || matches!(bytes[j], b'"' | b'\'' | b'`'))
+        {
+            j += 1;
+        }
+
+        let rest_low = &low[j..];
+        let token_start = if rest_low.starts_with("bearer ") {
+            "bearer ".len()
+        } else if rest_low.starts_with("basic ") {
+            "basic ".len()
+        } else if rest_low.starts_with("token ") {
+            "token ".len()
+        } else {
+            continue;
+        };
+        let tok_part = line[j + token_start..].trim_start();
+        let tok_end = tok_part
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | '}' | ']')
+            })
+            .unwrap_or(tok_part.len());
+        let tok = &tok_part[..tok_end];
+        if tok.len() < 12 || is_placeholder_value(tok) {
+            continue;
+        }
+        if is_raw_jwt_token(tok) {
+            found_jwt = true;
+        } else {
+            return Some(SecretKind::ApiKey);
+        }
     }
-    if is_raw_jwt_token(tok) {
+
+    // 2. Scan ALL standalone `Bearer <token>` occurrences anywhere on the line.
+    let mut bearer_from = 0usize;
+    while let Some(rel) = low[bearer_from..].find("bearer ") {
+        let pos = bearer_from + rel;
+        let after_scheme = pos + "bearer ".len();
+        bearer_from = after_scheme;
+
+        let boundary_before = pos == 0
+            || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+        if !boundary_before {
+            continue;
+        }
+        let tok_part = line[after_scheme..].trim_start();
+        let tok_end = tok_part
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')' | '}' | ']')
+            })
+            .unwrap_or(tok_part.len());
+        let tok = &tok_part[..tok_end];
+        if is_raw_jwt_token(tok) {
+            found_jwt = true;
+        } else if is_plausible_bearer_token(tok) {
+            return Some(SecretKind::ApiKey);
+        }
+    }
+
+    if found_jwt {
         Some(SecretKind::Jwt)
     } else {
-        Some(SecretKind::ApiKey)
+        None
     }
 }
 
@@ -3009,6 +3177,42 @@ mod dib_tests {
             assert!(
                 !should_exclude_from_clipboard_history(safe),
                 "should_exclude_from_clipboard_history must NOT exclude safe text: {safe}"
+            );
+        }
+    }
+
+    #[test]
+    fn secret_filter_detects_json_auth_standalone_bearer_and_multi_pair_lines() {
+        let must_block = [
+            r#""Authorization": "Bearer sk-1234567890abcdef12345678""#,
+            r#"{"headers":{"X-Test":"1","Authorization":"Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlMTIzNDU2"}}"#,
+            "Bearer ya29.a0AfH6SMB_example_oauth_token_123456",
+            "Bearer super_secret_token_value_123456",
+            r#"{"user":"alice","note":"hello, world","api_key":"secret_val,with,commas_12345"}"#,
+            "ENV=prod OPENAI_API_KEY=sk-proj-1234567890abcdefghij",
+            r#"ENV=prod DB_PASSWORD="my,complex,password_99""#,
+        ];
+        for sample in must_block {
+            assert!(
+                contains_secret(sample),
+                "contains_secret must detect: {sample}"
+            );
+            assert!(
+                should_exclude_from_clipboard_history(sample),
+                "should_exclude_from_clipboard_history must exclude: {sample}"
+            );
+        }
+
+        // Non-secret prose mentioning "Bearer" must NOT false-positive
+        let safe = [
+            "Bearer of bad news",
+            "Bearer token placeholder",
+            r#"{"user":"alice","note":"hello, world","api_key":"changeme"}"#,
+        ];
+        for sample in safe {
+            assert!(
+                !contains_secret(sample),
+                "contains_secret must NOT flag safe text: {sample}"
             );
         }
     }

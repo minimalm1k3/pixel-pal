@@ -2265,7 +2265,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
                 let arc = 4.0 * t * (1.0 - t);
                 let by = ((paw_base_y - 6) as f32 - arc * peak_h).round().max(8.0) as i32;
                 draw_pixel_ball(stage, bx, by, col.with_alpha(body_alpha), hi.with_alpha(body_alpha));
-                if t < 0.14 || t > 0.86 {
+                if !(0.14..=0.86).contains(&t) {
                     if (going_r && t < 0.14) || (!going_r && t > 0.86) {
                         paw_l_b = -3;
                     } else {
@@ -2715,10 +2715,10 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
             Rgba(0xc0, 0x84, 0xfc, 235),
             Rgba(0xf4, 0x72, 0xb6, 235),
         ];
-        for i in 0..5 {
-            let h = ((state.audio_bands[i] * 14.0).round() as i32).clamp(2, 14);
+        for (i, (&band, &color)) in state.audio_bands.iter().zip(eq_colors.iter()).enumerate() {
+            let h = ((band * 14.0).round() as i32).clamp(2, 14);
             let bx = start_x + (i as i32) * (bar_w + bar_gap);
-            stage.fill_rect(bx, base_y - h + 1, bar_w, h, eq_colors[i].with_alpha(body_alpha));
+            stage.fill_rect(bx, base_y - h + 1, bar_w, h, color.with_alpha(body_alpha));
         }
     }
 

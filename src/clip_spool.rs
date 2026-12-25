@@ -11,7 +11,6 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
-use std::io::Write;
 use std::ops::Index;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -1104,6 +1103,7 @@ impl ClipSpool {
 
         self.next_id = parsed.next_id.max(1);
         let mut seen_ids: HashSet<u64> = HashSet::new();
+        let mut seen_files: HashSet<String> = HashSet::new();
         let mut text_seen = 0usize;
         let mut image_seen = 0usize;
         for item in parsed.entries {
@@ -1123,6 +1123,9 @@ impl ClipSpool {
                         continue;
                     }
                     if !is_safe_filename(&file) || !file.starts_with("txt_") {
+                        continue;
+                    }
+                    if !seen_files.insert(file.to_ascii_lowercase()) {
                         continue;
                     }
                     let path = self.dir.join(&file);
@@ -1185,6 +1188,9 @@ impl ClipSpool {
                     if !is_safe_filename(&file) || !file.starts_with("img_") {
                         continue;
                     }
+                    if !seen_files.insert(file.to_ascii_lowercase()) {
+                        continue;
+                    }
                     let path = self.dir.join(&file);
                     let Some(file_len) = regular_file_len(&path) else {
                         continue;
@@ -1193,8 +1199,11 @@ impl ClipSpool {
                         continue;
                     }
                     self.next_id = self.next_id.max(id.saturating_add(1));
-                    let safe_tfile =
-                        thumb_file.filter(|f| is_safe_filename(f) && f.starts_with("thumb_"));
+                    let safe_tfile = thumb_file.filter(|f| {
+                        is_safe_filename(f)
+                            && f.starts_with("thumb_")
+                            && seen_files.insert(f.to_ascii_lowercase())
+                    });
                     if image_seen < MAX_IMAGE_IN_RAM
                         && file_len <= self.max_ram_image_png_bytes as u64
                     {
@@ -1356,7 +1365,6 @@ fn remove_regular_file_if_safe(path: &Path) {
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
     let parent = path
         .parent()
         .ok_or_else(|| "atomic write path has no parent".to_string())?;
@@ -1366,44 +1374,7 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("refusing to overwrite symlink".to_string());
     }
-    let stem = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("spool");
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
-    if std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err("refusing to write through temp symlink".to_string());
-    }
-    {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| format!("create tmp failed: {e}"))?;
-        if let Err(e) = f.write_all(bytes) {
-            drop(f);
-            remove_regular_file_if_safe(&tmp);
-            return Err(format!("write tmp failed: {e}"));
-        }
-    }
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        remove_regular_file_if_safe(&tmp);
-        return Err("refusing to rename over symlink".to_string());
-    }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        // On Windows, rename fails if target exists; remove target only if it's a regular non-symlink file.
-        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-            remove_regular_file_if_safe(&tmp);
-            return Err("refusing to remove target symlink".to_string());
-        }
-        remove_regular_file_if_safe(path);
-        if let Err(e2) = std::fs::rename(&tmp, path) {
-            remove_regular_file_if_safe(&tmp);
-            return Err(format!("rename tmp failed: {e} / {e2}"));
-        }
-    }
-    Ok(())
+    crate::storage::write_bytes_atomic(path, bytes)
 }
 
 /// Decodes a PNG file back into top-down 32-bit BGRA pixels.
@@ -2246,5 +2217,98 @@ mod tests {
 
         let err = decode_png_reader(std::io::Cursor::new(png_bytes)).unwrap_err();
         assert!(err.contains("dimensions exceed limits"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn reload_deduplicates_shared_backing_filenames_across_distinct_ids() {
+        let dir = unique_test_dir("reload_dedup_files");
+        std::fs::create_dir_all(&dir).unwrap();
+        let boot = 1_700_000_000i64;
+        std::fs::write(dir.join(BOOT_META_FILE), boot.to_string()).unwrap();
+
+        std::fs::write(dir.join("txt_1.utf8"), "unique text payload").unwrap();
+        // Create two valid 2x2 PNG files and one thumb file on disk
+        let png_bytes = crate::screenshot::encode_bgra_to_png(&[0xFFu8; 2 * 2 * 4], 2, 2).unwrap();
+        std::fs::write(dir.join("img_10.png"), &png_bytes).unwrap();
+        std::fs::write(dir.join("img_12.png"), &png_bytes).unwrap();
+        let thumb_pbgra = [0xAAu8; 2 * 2 * 4];
+        write_thumb_bin(&dir.join("thumb_10.bin"), 2, 2, &thumb_pbgra).unwrap();
+
+        let index = serde_json::json!({
+            "next_id": 20,
+            "entries": [
+                {
+                    "kind": "text",
+                    "id": 1,
+                    "time_str": "10:00",
+                    "preview": "first text",
+                    "char_count": 19,
+                    "hash": 1,
+                    "file": "txt_1.utf8"
+                },
+                {
+                    "kind": "text",
+                    "id": 2,
+                    "time_str": "10:01",
+                    "preview": "aliased text",
+                    "char_count": 19,
+                    "hash": 2,
+                    "file": "txt_1.utf8"
+                },
+                {
+                    "kind": "image",
+                    "id": 10,
+                    "time_str": "10:02",
+                    "width": 2,
+                    "height": 2,
+                    "hash": 10,
+                    "file": "img_10.png",
+                    "thumb_file": "thumb_10.bin"
+                },
+                {
+                    "kind": "image",
+                    "id": 11,
+                    "time_str": "10:03",
+                    "width": 2,
+                    "height": 2,
+                    "hash": 11,
+                    "file": "img_10.png",
+                    "thumb_file": null
+                },
+                {
+                    "kind": "image",
+                    "id": 12,
+                    "time_str": "10:04",
+                    "width": 2,
+                    "height": 2,
+                    "hash": 12,
+                    "file": "img_12.png",
+                    "thumb_file": "thumb_10.bin"
+                }
+            ]
+        });
+        std::fs::write(dir.join(INDEX_FILE), serde_json::to_vec(&index).unwrap()).unwrap();
+
+        let spool = ClipSpool::with_dir(dir.clone(), boot);
+        assert_eq!(
+            spool.len(),
+            3,
+            "distinct IDs aliasing the same txt_ or img_ file must be deduplicated, while unique img_12 loads with its own thumb"
+        );
+        assert_eq!(spool.get_text(0).unwrap(), "unique text payload");
+        let (_, w, h) = spool.get_image_bgra(1).expect("first image entry loaded");
+        assert_eq!((w, h), (2, 2));
+        let (_, w2, h2) = spool.get_image_bgra(2).expect("second unique image entry loaded");
+        assert_eq!((w2, h2), (2, 2));
+        // Entry 12 must NOT have reused entry 10's aliased thumb_10.bin (0xAA) — it must regenerate from white img_12.png (0xFF).
+        match &spool[2].data {
+            ClipData::Image { thumb_pbgra, .. } => {
+                assert_eq!(&thumb_pbgra[0..4], &[0xFF, 0xFF, 0xFF, 0xFF]);
+            }
+            other => panic!("expected Image for entry 12, got {other:?}"),
+        }
+        drop(spool);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

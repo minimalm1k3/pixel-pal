@@ -3254,9 +3254,12 @@ impl SettingsWindow {
             self.apply_studio_skin_name_to_json();
         }
         if json_changed {
-            if self.studio_name_edited && !self.studio_skin_name.trim().is_empty() {
-                self.apply_studio_skin_name_to_json();
+            if self.studio_json.trim().is_empty() {
+                self.studio_name_edited = false;
+                self.studio_skin_name.clear();
                 self.revalidate_studio();
+            } else if self.studio_name_edited && !self.studio_skin_name.trim().is_empty() {
+                self.apply_studio_skin_name_to_json();
             } else {
                 self.revalidate_studio();
                 self.sync_studio_name_from_json();
@@ -4240,31 +4243,44 @@ impl SettingsWindow {
                                     };
                                     let main_hwnd = self.bus.main_hwnd();
                                     let mut reverted = false;
+                                    let mut bind_failed = false;
                                     if crate::screenshot::parse_hotkey(&self.settings.screenshot_hotkey)
                                         == Some((MOD_NOREPEAT, 0x2C))
                                     {
-                                        self.settings.screenshot_hotkey = "Alt+Shift+S".to_string();
-                                        let _ = crate::screenshot::bind_shortcut(
+                                        if crate::screenshot::bind_shortcut(
                                             main_hwnd,
                                             crate::screenshot::HOTKEY_ID_REGION,
                                             "Alt+Shift+S",
-                                        );
-                                        reverted = true;
+                                        ) {
+                                            self.settings.screenshot_hotkey = "Alt+Shift+S".to_string();
+                                            reverted = true;
+                                        } else {
+                                            bind_failed = true;
+                                        }
                                     }
                                     if crate::screenshot::parse_hotkey(
                                         &self.settings.screenshot_full_hotkey,
                                     ) == Some((MOD_NOREPEAT | MOD_CONTROL, 0x2C))
                                     {
-                                        self.settings.screenshot_full_hotkey.clear();
-                                        let _ = crate::screenshot::bind_shortcut(
+                                        if crate::screenshot::bind_shortcut(
                                             main_hwnd,
                                             crate::screenshot::HOTKEY_ID_FULL,
                                             "",
-                                        );
-                                        reverted = true;
+                                        ) {
+                                            self.settings.screenshot_full_hotkey.clear();
+                                            reverted = true;
+                                        } else {
+                                            bind_failed = true;
+                                        }
                                     }
                                     self.commit_settings();
-                                    self.set_toast(if reverted {
+                                    self.set_toast(if bind_failed {
+                                        i18n::tr(
+                                            lang,
+                                            "Системный PrtSc восстановлен, но не удалось переназначить хоткей скриншота",
+                                            "System PrtSc restored, but failed to rebind screenshot hotkey",
+                                        )
+                                    } else if reverted {
                                         i18n::tr(
                                             lang,
                                             "Системный PrtSc восстановлен; хоткей области сброшен на Alt + Shift + S",
@@ -8181,7 +8197,6 @@ unsafe fn panel_proc(
                             }
                         }
                     });
-                    let _ = run_pending_file_dialog(slot);
                 }
             }
             return LRESULT(0);
@@ -8245,9 +8260,6 @@ unsafe fn panel_proc(
                     }
                 }
             });
-            if handled {
-                let _ = run_pending_file_dialog(slot);
-            }
             if handled || (!is_sys && vk != 0x2C) {
                 return LRESULT(0);
             }
@@ -8292,6 +8304,9 @@ unsafe fn panel_proc(
                 }
             });
             let _ = EndPaint(hwnd, &ps);
+            if run_pending_file_dialog(slot) {
+                let _ = InvalidateRect(hwnd, None, false);
+            }
             return LRESULT(0);
         }
         WM_CLOSE => {

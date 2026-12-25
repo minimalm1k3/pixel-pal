@@ -391,13 +391,13 @@ impl LayeredSurface {
         h: f32,
         a: f32,
     ) {
-        if sw == 0
-            || sh == 0
-            || w <= 0.0
-            || h <= 0.0
-            || a <= 0.0
-            || data.len() < (sw as usize) * (sh as usize) * 4
-        {
+        let Some(src_len) = (sw as usize)
+            .checked_mul(sh as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return;
+        };
+        if sw == 0 || sh == 0 || w <= 0.0 || h <= 0.0 || a <= 0.0 || data.len() < src_len {
             return;
         }
         let op = (a.clamp(0.0, 1.0) * 255.0).round() as u32;
@@ -408,9 +408,13 @@ impl LayeredSurface {
         if ptr.is_null() {
             return;
         }
+        let Some(bw) = self.width.checked_mul(self.scale) else {
+            return;
+        };
+        let Some(bh) = self.height.checked_mul(self.scale) else {
+            return;
+        };
         let sc = self.scale as f32;
-        let bw = self.width * self.scale;
-        let bh = self.height * self.scale;
         let dx = x * sc;
         let dy = y * sc;
         let dw = w * sc;
@@ -424,8 +428,12 @@ impl LayeredSurface {
         }
         let inv_dw = sw as f32 / dw;
         let inv_dh = sh as f32 / dh;
-        let src_stride = sw as usize * 4;
-        let dst_stride = bw as usize * 4;
+        let Some(src_stride) = (sw as usize).checked_mul(4) else {
+            return;
+        };
+        let Some(dst_stride) = (bw as usize).checked_mul(4) else {
+            return;
+        };
         let Some(dst_len) = self.backing_byte_len() else {
             return;
         };
@@ -488,9 +496,13 @@ impl LayeredSurface {
         let Some(dst_len) = self.backing_byte_len() else {
             return;
         };
+        let Some(bw) = self.width.checked_mul(self.scale) else {
+            return;
+        };
+        let Some(bh) = self.height.checked_mul(self.scale) else {
+            return;
+        };
         let sc = self.scale as f32;
-        let bw = self.width * self.scale;
-        let bh = self.height * self.scale;
         let dx = x * sc;
         let dy = y * sc;
         let dw = w * sc;
@@ -506,8 +518,12 @@ impl LayeredSurface {
         let sh_i = sh as i32;
         let inv_dw = (sw as f32) / dw;
         let inv_dh = (sh as f32) / dh;
-        let src_stride = (sw as usize) * 4;
-        let dst_stride = (bw as usize) * 4;
+        let Some(src_stride) = (sw as usize).checked_mul(4) else {
+            return;
+        };
+        let Some(dst_stride) = (bw as usize).checked_mul(4) else {
+            return;
+        };
 
         let span_w = (ix1 - ix0) as usize;
         let mut x_samples = Vec::with_capacity(span_w);
@@ -682,7 +698,13 @@ impl LayeredSurface {
         self.canvas
     }
     pub fn restore(&self, data: &[u8], rect: [i32; 4], dim: bool) {
-        if data.len() < self.width as usize * self.height as usize * 4 {
+        let Some(expected) = (self.width as usize)
+            .checked_mul(self.height as usize)
+            .and_then(|n| n.checked_mul(4))
+        else {
+            return;
+        };
+        if data.len() < expected {
             return;
         }
         let [x, y, r, b] = rect;

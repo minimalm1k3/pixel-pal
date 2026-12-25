@@ -280,19 +280,22 @@ fn current_user_sid_string() -> Option<String> {
             let _ = CloseHandle(token);
             return None;
         }
-        let mut buf = vec![0u8; needed as usize];
+        let words = (needed as usize).div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let buf_bytes = (words * std::mem::size_of::<usize>()) as u32;
+        let mut returned: u32 = 0;
         let ok = GetTokenInformation(
             token,
             TOKEN_USER_CLASS,
             buf.as_mut_ptr() as *mut c_void,
-            needed,
-            &mut needed,
+            buf_bytes,
+            &mut returned,
         );
         let _ = CloseHandle(token);
-        if ok == 0 || (needed as usize) < std::mem::size_of::<TokenUser>() {
+        if ok == 0 || (returned as usize) < std::mem::size_of::<TokenUser>() {
             return None;
         }
-        let token_user = &*(buf.as_ptr() as *const TokenUser);
+        let token_user: TokenUser = std::ptr::read_unaligned(buf.as_ptr() as *const TokenUser);
         if token_user.user.sid.is_null() {
             return None;
         }
@@ -1677,6 +1680,16 @@ mod tests {
         assert_eq!(
             cache.get_cached("chrome.exe", false, 180, false, t0 + Duration::from_secs(4)),
             None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn current_user_sid_string_returns_valid_windows_sid() {
+        let sid = current_user_sid_string().expect("current process user SID");
+        assert!(
+            sid.starts_with("S-1-"),
+            "expected Windows SID starting with S-1-, got {sid}"
         );
     }
 }

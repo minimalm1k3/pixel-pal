@@ -679,7 +679,21 @@ pub fn bind_shortcut(hwnd: HWND, id: i32, combo: &str) -> bool {
                 }
                 if RegisterHotKey(hwnd, id, mods, vk).is_err() {
                     if let Some((m, k)) = old.as_deref().and_then(parse_hotkey) {
-                        if RegisterHotKey(hwnd, id, m, k).is_err() {
+                        if old_was_ll && k == VK_SNAPSHOT_CODE {
+                            PRTSC_LL_BINDINGS.with(|v| {
+                                let mut list = v.borrow_mut();
+                                list.retain(|b| b.id != id);
+                                list.push(PrtScLlBinding {
+                                    id,
+                                    mods: (m & !MOD_NOREPEAT).0,
+                                    hwnd: hwnd.0 as isize,
+                                });
+                            });
+                            if !sync_prtsc_ll_hook() {
+                                remove_prtsc_ll_binding(id);
+                                keys.remove(&id);
+                            }
+                        } else if RegisterHotKey(hwnd, id, m, k).is_err() {
                             keys.remove(&id);
                         }
                     }

@@ -57,6 +57,7 @@ fn lock_unpoison<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub enum RemoteCommand {
     ClientConnected { device_name: String },
     ClientDisconnected,
+    StateChanged,
     PetTap,
     PetShake,
     BubbleClose(usize),
@@ -1421,10 +1422,15 @@ fn validate_request_host_and_origin(
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
         return Err(());
     }
-    if trimmed.len() <= 7 || !trimmed[..7].eq_ignore_ascii_case("http://") {
+    let Some(scheme) = trimmed.as_bytes().get(..7) else {
+        return Err(());
+    };
+    if !scheme.eq_ignore_ascii_case(b"http://") {
         return Err(());
     }
-    let origin_host = &trimmed[7..];
+    let Some(origin_host) = trimmed.get(7..).filter(|s| !s.is_empty()) else {
+        return Err(());
+    };
     if !is_allowed_local_host_with_addr(origin_host, local_addr, listen_port) {
         return Err(());
     }
@@ -1724,7 +1730,9 @@ fn handle_ws_stream(handle: RemoteServerHandle, stream: PrefixedStream, is_brows
             pin_rotated,
         } => {
             if pin_rotated {
-                crate::settings_ui::notify_remote_changed();
+                handle
+                    .bus
+                    .send(AppEvent::RemoteCommand(RemoteCommand::StateChanged));
             }
             let _ = ws.send(Message::Text(format!(
                 r#"{{"type":"auth_err","reason":"{reason}"}}"#
@@ -2574,7 +2582,7 @@ mod tests {
 
     #[test]
     fn pin_lockout_and_auto_rotation_after_five_failed_attempts() {
-        let (bus, _rx) = EventBus::new();
+        let (bus, rx) = EventBus::new();
         let handle = RemoteServerHandle::new(bus, true, 0, String::new(), "Test".into());
         let initial_pin = lock_unpoison(&handle.shared).pin.clone();
         let wrong_pin = if initial_pin == "000000" {
@@ -2635,6 +2643,13 @@ mod tests {
             assert_ne!(st.pin, initial_pin, "PIN must rotate automatically after 5 failures");
             st.pin.clone()
         };
+        assert!(
+            matches!(
+                rx.recv_timeout(timeout).unwrap(),
+                AppEvent::RemoteCommand(RemoteCommand::StateChanged)
+            ),
+            "PIN auto-rotation must notify the UI thread via RemoteCommand::StateChanged"
+        );
 
         // 6th attempt even with the newly rotated PIN must be immediately rejected as locked
         let locked_reply = send_pair(&handle, &rotated_pin);
@@ -2712,6 +2727,20 @@ mod tests {
             validate_request_host_and_origin(req_null_origin, local_lan, port),
             Err(())
         );
+
+        // Non-ASCII multi-byte UTF-8 headers must never panic on char-boundary slicing
+        for utf8_req in [
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:47831\r\nOrigin: éééé\r\n",
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:47831\r\nOrigin: http://éééé\r\n",
+            "GET / HTTP/1.1\r\nHost: éééé\r\n",
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:47831\r\nOrigin: http://127.0.0.1:47831/é\r\n",
+        ] {
+            assert_eq!(
+                validate_request_host_and_origin(utf8_req, local_lan, port),
+                Err(()),
+                "non-ASCII header must be cleanly rejected: {utf8_req:?}"
+            );
+        }
 
         // End-to-end TCP rejection on HTTP and WebSocket Upgrade with bad Host / cross-site Origin
         let (bus, _rx) = EventBus::new();

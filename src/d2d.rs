@@ -1177,13 +1177,11 @@ impl LayeredSurface {
         opacity: f32,
     ) {
         let was_active = self.d2d_active.get();
-        let resumed_ok = if was_active {
-            self.end_draw_to_dib().is_ok()
-        } else {
-            false
-        };
+        if was_active && self.end_draw_to_dib().is_err() {
+            return;
+        }
         self.blit_pbgra_nearest(src_w, src_h, pbgra, dst_x, dst_y, dst_w, dst_h, opacity);
-        if resumed_ok {
+        if was_active {
             self.resume_draw_no_clear();
         }
     }
@@ -1202,13 +1200,11 @@ impl LayeredSurface {
         opacity: f32,
     ) {
         let was_active = self.d2d_active.get();
-        let resumed_ok = if was_active {
-            self.end_draw_to_dib().is_ok()
-        } else {
-            false
-        };
+        if was_active && self.end_draw_to_dib().is_err() {
+            return;
+        }
         self.blit_pbgra_linear(src_w, src_h, pbgra, dst_x, dst_y, dst_w, dst_h, opacity);
-        if resumed_ok {
+        if was_active {
             self.resume_draw_no_clear();
         }
     }

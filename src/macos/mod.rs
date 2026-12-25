@@ -391,10 +391,14 @@ impl Desktop {
                 }
                 settings_ui::notify_remote_changed()
             }
+            StateChanged => {
+                settings_ui::notify_remote_changed();
+                return;
+            }
             PetTap => c.on_pet_poke(wa),
             PetShake => c.trigger_remote_shake(),
             BubbleClose(i) => {
-                if !c.bubbles.get(i).is_some_and(|b| b.alarm().is_some()) {
+                if c.bubbles.get(i).and_then(|b| b.alarm()).is_none() {
                     c.handle_hit_action(HitAction::BubbleClose(i))
                 }
             }
