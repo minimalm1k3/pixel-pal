@@ -142,7 +142,7 @@ struct Canvas {
 impl Canvas {
     fn new(w: usize, h: usize, fill: Rgba) -> Self {
         let mut rgba = vec![0u8; w * h * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = fill.0;
             px[1] = fill.1;
             px[2] = fill.2;
@@ -157,21 +157,31 @@ impl Canvas {
             return;
         }
         let idx = (y as usize * self.w + x as usize) * 4;
-        if col.3 == 255 {
+        let da = self.rgba[idx + 3] as u32;
+        if col.3 == 255 || da == 0 {
             self.rgba[idx] = col.0;
             self.rgba[idx + 1] = col.1;
             self.rgba[idx + 2] = col.2;
-            self.rgba[idx + 3] = 255;
+            self.rgba[idx + 3] = col.3;
             return;
         }
         let sa = col.3 as u32;
-        let inv = 255 - sa;
-        self.rgba[idx] = ((col.0 as u32 * sa + self.rgba[idx] as u32 * inv + 127) / 255) as u8;
+        let inv_sa = 255 - sa;
+        let da_scaled = (da * inv_sa + 127) / 255;
+        let out_a = sa + da_scaled;
+        if out_a == 0 {
+            return;
+        }
+        let half = out_a / 2;
+        self.rgba[idx] =
+            ((col.0 as u32 * sa + self.rgba[idx] as u32 * da_scaled + half) / out_a).min(255) as u8;
         self.rgba[idx + 1] =
-            ((col.1 as u32 * sa + self.rgba[idx + 1] as u32 * inv + 127) / 255) as u8;
+            ((col.1 as u32 * sa + self.rgba[idx + 1] as u32 * da_scaled + half) / out_a).min(255)
+                as u8;
         self.rgba[idx + 2] =
-            ((col.2 as u32 * sa + self.rgba[idx + 2] as u32 * inv + 127) / 255) as u8;
-        self.rgba[idx + 3] = 255;
+            ((col.2 as u32 * sa + self.rgba[idx + 2] as u32 * da_scaled + half) / out_a).min(255)
+                as u8;
+        self.rgba[idx + 3] = out_a.min(255) as u8;
     }
 
     fn fill_rect(&mut self, x: i32, y: i32, w: i32, h: i32, col: Rgba) {
@@ -318,7 +328,7 @@ impl Canvas {
 
     fn to_bgra(&self) -> Vec<u8> {
         let mut bgra = Vec::with_capacity(self.rgba.len());
-        for px in self.rgba.chunks_exact(4) {
+        for px in self.rgba.as_chunks::<4>().0 {
             bgra.push(px[2]);
             bgra.push(px[1]);
             bgra.push(px[0]);
@@ -360,60 +370,33 @@ fn fit_chars(text: &str, max_chars: usize) -> String {
 // ============================================================================
 
 fn pick_archetype(input: &DailyWrappedInput) -> &'static str {
-    match input.lang {
-        Lang::Ru => {
-            if input.night_work_sec >= 1800 {
-                "НОЧНОЙ ВАЙБКОДЕР"
-            } else if input.peak_cpm >= 320 {
-                "ПУЛЕМЁТ КЛАВИАТУРЫ"
-            } else if input.breaks >= 4 {
-                "ДЗЕН-МАСТЕР"
-            } else if input.work_sec >= 4 * 3600 {
-                "МАСТЕР ФОКУСА"
-            } else if matches!(input.top_activity.as_str(), "coding" | "vibecoding") {
-                "ПИКСЕЛЬ-КОДЕР"
-            } else {
-                "ДРУГ ПИКСЕЛЯ"
-            }
-        }
-        Lang::En => {
-            if input.night_work_sec >= 1800 {
-                "NIGHT VIBECODER"
-            } else if input.peak_cpm >= 320 {
-                "KEYBOARD MACHINEGUN"
-            } else if input.breaks >= 4 {
-                "ZEN MASTER"
-            } else if input.work_sec >= 4 * 3600 {
-                "FOCUS MASTER"
-            } else if matches!(input.top_activity.as_str(), "coding" | "vibecoding") {
-                "PIXEL CODER"
-            } else {
-                "PIXEL BUDDY"
-            }
-        }
+    let lang = input.lang;
+    if input.night_work_sec >= 1800 {
+        crate::i18n::tr(lang, "НОЧНОЙ ВАЙБКОДЕР", "NIGHT VIBECODER")
+    } else if input.peak_cpm >= 320 {
+        crate::i18n::tr(lang, "ПУЛЕМЁТ КЛАВИАТУРЫ", "KEYBOARD MACHINEGUN")
+    } else if input.breaks >= 4 {
+        crate::i18n::tr(lang, "ДЗЕН-МАСТЕР", "ZEN MASTER")
+    } else if input.work_sec >= 4 * 3600 {
+        crate::i18n::tr(lang, "МАСТЕР ФОКУСА", "FOCUS MASTER")
+    } else if matches!(input.top_activity.as_str(), "coding" | "vibecoding") {
+        crate::i18n::tr(lang, "ПИКСЕЛЬ-КОДЕР", "PIXEL CODER")
+    } else {
+        crate::i18n::tr(lang, "ДРУГ ПИКСЕЛЯ", "PIXEL BUDDY")
     }
 }
 
 fn localized_activity_label(kind: &str, lang: Lang) -> &'static str {
-    match (kind, lang) {
-        ("vibecoding", Lang::Ru) => "ВАЙБКОДИНГ",
-        ("vibecoding", Lang::En) => "VIBECODING",
-        ("coding", Lang::Ru) => "КОДИНГ",
-        ("coding", Lang::En) => "CODING",
-        ("gaming", Lang::Ru) => "ИГРЫ",
-        ("gaming", Lang::En) => "GAMING",
-        ("watching", Lang::Ru) => "ВИДЕО",
-        ("watching", Lang::En) => "VIDEO",
-        ("music", Lang::Ru) => "МУЗЫКА",
-        ("music", Lang::En) => "MUSIC",
-        ("reading", Lang::Ru) => "ЧТЕНИЕ",
-        ("reading", Lang::En) => "READING",
-        ("chatting", Lang::Ru) => "ЧАТИК",
-        ("chatting", Lang::En) => "CHATTING",
-        ("typing", Lang::Ru) => "ПЕЧАТЬ",
-        ("typing", Lang::En) => "TYPING",
-        (_, Lang::Ru) => "РАБОТА",
-        (_, Lang::En) => "DESKTOP",
+    match kind {
+        "vibecoding" => crate::i18n::tr(lang, "ВАЙБКОДИНГ", "VIBECODING"),
+        "coding" => crate::i18n::tr(lang, "КОДИНГ", "CODING"),
+        "gaming" => crate::i18n::tr(lang, "ИГРЫ", "GAMING"),
+        "watching" => crate::i18n::tr(lang, "ВИДЕО", "VIDEO"),
+        "music" => crate::i18n::tr(lang, "МУЗЫКА", "MUSIC"),
+        "reading" => crate::i18n::tr(lang, "ЧТЕНИЕ", "READING"),
+        "chatting" => crate::i18n::tr(lang, "ЧАТИК", "CHATTING"),
+        "typing" => crate::i18n::tr(lang, "ПЕЧАТЬ", "TYPING"),
+        _ => crate::i18n::tr(lang, "РАБОТА", "DESKTOP"),
     }
 }
 
@@ -453,10 +436,7 @@ fn render_daily_wrapped_canvas(
     }
 
     // Header title + date
-    let header = match input.lang {
-        Lang::Ru => "ЧЕК ДНЯ",
-        Lang::En => "PIXEL WRAPPED",
-    };
+    let header = crate::i18n::tr(input.lang, "ЧЕК ДНЯ", "PIXEL WRAPPED");
     c.draw_text_centered(header, 20, cw - 40, 28, 2, border, Some(ink));
     let date_sub = format!(
         "{} • {}",
@@ -507,48 +487,55 @@ fn render_daily_wrapped_canvas(
     // Stat rows
     let work_str = format_duration(input.work_sec, input.lang.as_str());
     let act_str = localized_activity_label(&input.top_activity, input.lang).to_string();
-    let cpm_str = if input.peak_cpm > 0 {
-        match input.lang {
-            Lang::Ru => format!("{} ЗН/М", input.peak_cpm),
-            Lang::En => format!("{} CPM", input.peak_cpm),
-        }
+    let cpm_str = if input.peak_cpm > 0 && input.avg_cpm > 0 {
+        crate::i18n::tr(input.lang, "{peak} (СР. {avg}) ЗН/М", "{peak} (AVG {avg}) CPM")
+            .replace("{peak}", &input.peak_cpm.to_string())
+            .replace("{avg}", &input.avg_cpm.to_string())
+    } else if input.peak_cpm > 0 {
+        crate::i18n::tr(input.lang, "{peak} ЗН/М", "{peak} CPM")
+            .replace("{peak}", &input.peak_cpm.to_string())
     } else {
         "-".to_string()
     };
-    let breaks_str = input.breaks.to_string();
-
-    let mut rows: Vec<(String, String, Rgba)> = match input.lang {
-        Lang::Ru => vec![
-            ("АКТИВНОСТЬ".to_string(), work_str, white),
-            ("ТОП ЗАНЯТИЕ".to_string(), act_str, accent),
-            ("ПИК ПЕЧАТИ".to_string(), cpm_str, gold),
-            ("ПЕРЕРЫВЫ".to_string(), breaks_str, green),
-        ],
-        Lang::En => vec![
-            ("ACTIVE TIME".to_string(), work_str, white),
-            ("TOP ACTIVITY".to_string(), act_str, accent),
-            ("PEAK TYPING".to_string(), cpm_str, gold),
-            ("BREAKS TAKEN".to_string(), breaks_str, green),
-        ],
+    let breaks_str = if input.rest_sec >= 60 {
+        format!("{} ({})", input.breaks, format_duration(input.rest_sec, input.lang.as_str()))
+    } else {
+        input.breaks.to_string()
     };
 
+    let mut rows: Vec<(String, String, Rgba)> = vec![
+        (
+            crate::i18n::tr(input.lang, "АКТИВНОСТЬ", "ACTIVE TIME").to_string(),
+            work_str,
+            white,
+        ),
+        (
+            crate::i18n::tr(input.lang, "ТОП ЗАНЯТИЕ", "TOP ACTIVITY").to_string(),
+            act_str,
+            accent,
+        ),
+        (
+            crate::i18n::tr(input.lang, "ПИК ПЕЧАТИ", "PEAK TYPING").to_string(),
+            cpm_str,
+            gold,
+        ),
+        (
+            crate::i18n::tr(input.lang, "ПЕРЕРЫВЫ", "BREAKS TAKEN").to_string(),
+            breaks_str,
+            green,
+        ),
+    ];
+
     if input.smoke_enabled {
-        let (lbl, val) = match input.lang {
-            Lang::Ru => (
-                "ПЕРЕКУРЫ".to_string(),
-                format!(
-                    "{}/{} (ПРОПУЩЕНО: {})",
-                    input.smoke_smoked, input.smoke_limit, input.smoke_skipped
-                ),
-            ),
-            Lang::En => (
-                "SMOKE BREAKS".to_string(),
-                format!(
-                    "{}/{} (SKIPPED: {})",
-                    input.smoke_smoked, input.smoke_limit, input.smoke_skipped
-                ),
-            ),
-        };
+        let lbl = crate::i18n::tr(input.lang, "ПЕРЕКУРЫ", "SMOKE BREAKS").to_string();
+        let val = crate::i18n::tr(
+            input.lang,
+            "{smoked}/{limit} (ПРОПУЩЕНО: {skipped})",
+            "{smoked}/{limit} (SKIPPED: {skipped})",
+        )
+        .replace("{smoked}", &input.smoke_smoked.to_string())
+        .replace("{limit}", &input.smoke_limit.to_string())
+        .replace("{skipped}", &input.smoke_skipped.to_string());
         let col = if input.smoke_smoked <= input.smoke_limit {
             green
         } else {
@@ -609,6 +596,7 @@ pub fn copy_bgra_card_to_clipboard(bgra: &[u8], w: u32, h: u32) -> Result<(), St
             fn pal_png(p: *const u8, n: usize) -> bool;
         }
         if unsafe { pal_png(png.as_ptr(), png.len()) } {
+            crate::watcher::mark_current_clipboard_as_self();
             Ok(())
         } else {
             Err("Failed to copy PNG to macOS pasteboard".to_string())

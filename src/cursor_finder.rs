@@ -250,14 +250,12 @@ impl Finder {
             #[cfg(windows)]
             if s.present_layered(*h, p.0 - c, p.1 - c, ((1. - t) * 850.).min(255.) as u8)
                     .is_ok()
-            {
-                if !self.visible {
+                && !self.visible {
                     unsafe {
                         let _ = ShowWindow(*h, SW_SHOWNOACTIVATE);
                     }
                     self.visible = true
                 }
-            }
         }
         trigger
     }

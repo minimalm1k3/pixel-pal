@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -119,9 +119,7 @@ pub fn try_claim_kernel_prtsc_clipboard(
     let ctrl_down = (unsafe { GetAsyncKeyState(0x11) } as u16 & 0x8000) != 0;
     let target_full = if ctrl_down && full_ctrl {
         true
-    } else if ctrl_down && reg_ctrl {
-        false
-    } else if reg_bare {
+    } else if (ctrl_down && reg_ctrl) || reg_bare {
         false
     } else if full_bare {
         true
@@ -258,7 +256,7 @@ pub fn capture_virtual_screen() -> Result<ScreenCapture, String> {
         let bgra = if blt.is_ok() {
             let dib_slice = std::slice::from_raw_parts_mut(bits as *mut u8, pixel_bytes);
             // GDI BitBlt leaves alpha channel at 0 on some surfaces; force opaque 255 in-place.
-            for px in dib_slice.chunks_exact_mut(4) {
+            for px in dib_slice.as_chunks_mut::<4>().0 {
                 px[3] = 255;
             }
             dib_slice.to_vec()
@@ -471,8 +469,10 @@ struct PrtScLlBinding {
 thread_local! {
     static PRTSC_LL_BINDINGS: std::cell::RefCell<Vec<PrtScLlBinding>> = const { std::cell::RefCell::new(Vec::new()) };
     static PRTSC_LL_HOOK: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-    static PRTSC_DOWN_SEEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static PRTSC_DOWN_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
+
+const PRTSC_DOWN_TTL: Duration = Duration::from_millis(1500);
 
 fn is_prtsc_ll_fallback(id: i32) -> bool {
     PRTSC_LL_BINDINGS.with(|v| v.borrow().iter().any(|b| b.id == id))
@@ -537,8 +537,13 @@ unsafe extern "system" fn prtsc_ll_hook_proc(
     });
     let Some(binding) = matched else {
         // If user pressed e.g. Ctrl+PrtSc and released Ctrl before releasing PrtSc,
-        // clear PRTSC_DOWN_SEEN and swallow the matching orphan KEYUP cleanly.
-        if is_up && PRTSC_DOWN_SEEN.with(|c| c.replace(false)) {
+        // clear PRTSC_DOWN_AT and swallow the matching orphan KEYUP cleanly (within TTL).
+        if is_up
+            && PRTSC_DOWN_AT.with(|c| {
+                c.replace(None)
+                    .is_some_and(|t| Instant::now().duration_since(t) < PRTSC_DOWN_TTL)
+            })
+        {
             return LRESULT(1);
         }
         return CallNextHookEx(None, code, wparam, lparam);
@@ -547,7 +552,14 @@ unsafe extern "system" fn prtsc_ll_hook_proc(
     let hk_lparam = LPARAM((((VK_SNAPSHOT_CODE as usize) << 16) | (binding.mods as usize)) as isize);
 
     if is_down {
-        let already = PRTSC_DOWN_SEEN.with(|c| c.replace(true));
+        let now = Instant::now();
+        let already = PRTSC_DOWN_AT.with(|c| {
+            let active = c
+                .get()
+                .is_some_and(|t| now.duration_since(t) < PRTSC_DOWN_TTL);
+            c.set(Some(now));
+            active
+        });
         if !already {
             let _ = PostMessageW(
                 HWND(binding.hwnd as _),
@@ -559,7 +571,11 @@ unsafe extern "system" fn prtsc_ll_hook_proc(
         return LRESULT(1);
     }
     if is_up {
-        let saw_down = PRTSC_DOWN_SEEN.with(|c| c.replace(false));
+        let now = Instant::now();
+        let saw_down = PRTSC_DOWN_AT.with(|c| {
+            c.replace(None)
+                .is_some_and(|t| now.duration_since(t) < PRTSC_DOWN_TTL)
+        });
         if !saw_down {
             let _ = PostMessageW(
                 HWND(binding.hwnd as _),
@@ -590,7 +606,7 @@ fn sync_prtsc_ll_hook() -> bool {
             let _ = UnhookWindowsHookEx(HHOOK(cur as _));
         }
         PRTSC_LL_HOOK.with(|h| h.set(0));
-        PRTSC_DOWN_SEEN.with(|c| c.set(false));
+        PRTSC_DOWN_AT.with(|c| c.set(None));
         true
     } else {
         true
@@ -700,9 +716,25 @@ pub fn bind_shortcut(hwnd: HWND, id: i32, combo: &str) -> bool {
             }
             remove_prtsc_ll_binding(id);
             if let Some((m, k)) = old.as_deref().and_then(parse_hotkey) {
-                unsafe {
-                    if RegisterHotKey(hwnd, id, m, k).is_err() {
+                if old_was_ll && k == VK_SNAPSHOT_CODE {
+                    PRTSC_LL_BINDINGS.with(|v| {
+                        let mut list = v.borrow_mut();
+                        list.retain(|b| b.id != id);
+                        list.push(PrtScLlBinding {
+                            id,
+                            mods: (m & !MOD_NOREPEAT).0,
+                            hwnd: hwnd.0 as isize,
+                        });
+                    });
+                    if !sync_prtsc_ll_hook() {
+                        remove_prtsc_ll_binding(id);
                         keys.remove(&id);
+                    }
+                } else {
+                    unsafe {
+                        if RegisterHotKey(hwnd, id, m, k).is_err() {
+                            keys.remove(&id);
+                        }
                     }
                 }
             }

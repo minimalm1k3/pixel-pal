@@ -1,7 +1,7 @@
 //! Declarative movement vocabulary shared by import, Studio and both desktops.
 use crate::{
     i18n::rand_u64,
-    skin_engine::{CompiledSkin, IdleSceneKind, PixelStage, Rgba, STAGE_CX, STAGE_CY, STAGE_H, STAGE_W},
+    skin_engine::{CompiledSkin, IdleSceneKind, PixelStage, Rgba, STAGE_H, STAGE_W},
     skins::SkinJson,
 };
 use serde::{Deserialize, Serialize};
@@ -637,6 +637,11 @@ pub struct Animation {
     pub cue: Cue,
     pub pose: Pose,
 }
+#[inline]
+fn dance_step(dx: f32, time: f32) -> f32 {
+    ((dx.abs() - 30.0) / 8.0).clamp(0.0, 1.0) * dx.signum() * (time * 12.).sin()
+}
+
 impl Animation {
     pub fn parts(
         &self,
@@ -822,8 +827,8 @@ impl Animation {
         for x in 0..STAGE_W {
             let dx = x as f32 - cx as f32;
             let phase = dx * 0.15 - time * speed;
-            // Smooth ramp across |dx| = 30 avoids a vertical tear seam during dance/step motion.
-            let step = ((dx.abs() - 30.0) / 8.0).clamp(-1.0, 1.0) * dx.signum() * (time * 12.).sin();
+            // Smooth ramp across |dx| = 30..38 keeps torso (|dx| <= 30) stationary with zero seam at dx = 0.
+            let step = dance_step(dx, time);
             lifts[x] = phase.sin() * a.wave + step.max(0.) * a.feet;
             bends[x] = a.fold * (dx * 0.12).sin();
         }
@@ -843,14 +848,14 @@ impl Animation {
         }
     }
     // Keep pixel art 1:1 crisp: translate by whole pixels, and apply crisp nearest-neighbor
-    // rotation around (STAGE_CX, STAGE_CY) whenever `pose.angle` is at least 0.5 degrees.
+    // rotation around (cx, cy) whenever `pose.angle` is at least 0.5 degrees.
     // The background buffer retains the floor shadow, wall slime, and particles.
     pub fn composite(
         &self,
         stage: &mut PixelStage,
         _skin: &CompiledSkin,
-        _cx: i32,
-        _cy: i32,
+        cx: i32,
+        cy: i32,
         _time: f32,
         docked_floor: bool,
     ) {
@@ -862,8 +867,8 @@ impl Animation {
         let opacity = (1. - a.fade).clamp(0.06, 1.);
         let use_rot = a.angle.abs() >= 0.5_f32.to_radians();
         let (sin_a, cos_a) = if use_rot { a.angle.sin_cos() } else { (0.0, 1.0) };
-        let pcx = STAGE_CX as f32;
-        let pcy = STAGE_CY as f32;
+        let pcx = cx as f32;
+        let pcy = cy as f32;
 
         for y in 0..STAGE_H as i32 {
             let dy_rot = (y - oy) as f32 - pcy;
@@ -1025,7 +1030,7 @@ impl Runtime {
                 variant: v,
                 dir: if matches!(event, "petting" | "throw" | "walk") {
                     dir
-                } else if rand_u64() % 2 == 0 {
+                } else if rand_u64().is_multiple_of(2) {
                     1.
                 } else {
                     -1.
@@ -1665,7 +1670,7 @@ mod tests {
                     render_skin(&mut stage, skin, &st);
                     for (y, line) in stage
                         .to_rgba_scaled(STAGE_W, STAGE_H)
-                        .chunks_exact(4 * STAGE_W)
+                        .as_chunks::<{ 4 * STAGE_W }>().0.iter()
                         .enumerate()
                     {
                         let start = (y * skins.len() + j) * 4 * STAGE_W;
@@ -1750,6 +1755,53 @@ mod tests {
         assert!(
             !c.needs_redraw,
             "phone_only with no connected remote must not force idle redraws"
+        );
+    }
+
+    #[test]
+    fn dance_step_has_zero_seam_across_torso_and_composite_rotates_around_pivot() {
+        for time in [0.1_f32, 0.5, 1.23] {
+            for dx in [-30.0_f32, -15.0, -1.0, -0.01, 0.0, 0.01, 1.0, 15.0, 30.0] {
+                assert_eq!(
+                    dance_step(dx, time),
+                    0.0,
+                    "dance_step must be exactly 0.0 inside torso |dx| <= 30 (dx={dx}, time={time})"
+                );
+            }
+            let s = (time * 12.0).sin();
+            assert!((dance_step(38.0, time) - s).abs() < 1e-5);
+            assert!((dance_step(-38.0, time) + s).abs() < 1e-5);
+        }
+
+        // Verify Animation::composite rotates around the passed (cx, cy) pivot, not (STAGE_CX, STAGE_CY).
+        let clawd = CompiledSkin::compile(load_single_skin("clawd"));
+        let cx = 45i32;
+        let cy = 55i32;
+        let mut stage = PixelStage::new();
+        stage.layer = vec![Rgba::TRANSPARENT; STAGE_W * STAGE_H];
+        let pivot_col = Rgba(255, 0, 0, 255);
+        let arm_col = Rgba(0, 255, 0, 255);
+        stage.layer[cy as usize * STAGE_W + cx as usize] = pivot_col;
+        stage.layer[cy as usize * STAGE_W + (cx + 20) as usize] = arm_col;
+
+        let anim = Animation {
+            cue: Cue::default(),
+            pose: Pose {
+                angle: std::f32::consts::FRAC_PI_2,
+                ..Default::default()
+            },
+        };
+        anim.composite(&mut stage, &clawd, cx, cy, 0.0, false);
+
+        assert_eq!(
+            stage.pixels[cy as usize * STAGE_W + cx as usize],
+            pivot_col,
+            "pivot pixel (cx, cy) must remain stationary under rotation"
+        );
+        assert_eq!(
+            stage.pixels[(cy + 20) as usize * STAGE_W + cx as usize],
+            arm_col,
+            "(cx + 20, cy) must rotate 90 degrees clockwise around (cx, cy) to (cx, cy + 20)"
         );
     }
 }

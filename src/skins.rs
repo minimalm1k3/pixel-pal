@@ -218,9 +218,12 @@ pub fn load_single_skin(id: &str) -> Arc<SkinJson> {
     if let Ok(customs) = storage::list_custom_skins() {
         for entry in customs {
             if entry.id == id {
-                if let Ok(mut skin) = serde_json::from_str::<SkinJson>(&entry.raw_json) {
-                    skin.id = entry.id;
-                    return Arc::new(skin);
+                let res = validate_skin_json(&entry.raw_json);
+                if res.valid {
+                    if let Some(mut skin) = res.skin {
+                        skin.id = entry.id;
+                        return Arc::new(skin);
+                    }
                 }
             }
         }
@@ -476,6 +479,12 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
                             continue;
                         };
                         let rlen = row.chars().count();
+                        if rlen == 0 {
+                            errors.push(format!(
+                                "Спрайт \"{sp_name}\", кадр \"{fname}\", строка {r_idx}: пустая строка."
+                            ));
+                            break;
+                        }
                         match expected_w {
                             None => expected_w = Some(rlen),
                             Some(ew) if rlen != ew => {
@@ -506,11 +515,11 @@ pub fn validate_skin_json(raw_text: &str) -> ValidationResult {
     if let Some(attach_val) = obj.get("attach") {
         if !attach_val.is_null() {
             match attach_val.as_object() {
-                None => errors.push("Поле \"attach\" должно быть объектом { head, hand, back }.".to_string()),
+                None => errors.push("Поле \"attach\" должно быть объектом { head, hand, back, neck }.".to_string()),
                 Some(aobj) => {
                     for (k, v) in aobj {
                         if !matches!(k.as_str(), "head" | "neck" | "hand" | "back") {
-                            warnings.push(format!("Поле \"attach.{k}\" неизвестно (поддерживаются head, hand, back)."));
+                            warnings.push(format!("Поле \"attach.{k}\" неизвестно (поддерживаются head, hand, back, neck)."));
                             continue;
                         }
                         if v.is_null() {

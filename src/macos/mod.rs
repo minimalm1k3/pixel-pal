@@ -190,6 +190,7 @@ impl Desktop {
         );
         remote.set_ios_pwa_enabled(s.ios_pwa_enabled);
         pet.remote_handle = Some(remote.clone());
+        pet.remote_hidden = s.remote_display_mode == "phone_only";
         let shared = Arc::new(Mutex::new(s));
         crate::notifications::spawn_notification_watcher(bus.clone(), shared.clone());
         crate::watcher::spawn_watcher(bus.clone(), shared.clone());
@@ -283,7 +284,7 @@ impl Desktop {
         edit(&mut s);
         s.clamp_fields();
         let _ = storage::save_settings_file(&s);
-        *self.shared.lock().unwrap() = s.clone();
+        *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = s.clone();
         settings_ui::push_dnd(s.dnd);
         settings_ui::push_quick_toggles(s.sys_monitor_enabled, s.dock_to_taskbar);
         self.pet
@@ -358,21 +359,32 @@ impl Desktop {
                     c.hovered_radial = false;
                     c.radial_bridge = false;
                     LayeredSurface::hide(2);
+                    c.dragging = false;
+                    c.drag_moved = false;
                     c.launch_swipe_out_to_bottom(wa);
                 }
                 c.refresh_system_volume();
                 if c.settings.sys_monitor_enabled {
                     self.force.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
+                c.render_skin_stage();
+                self.remote.push_frame(
+                    &c.skin_stage.pixels,
+                    crate::skin_engine::STAGE_W as u16,
+                    crate::skin_engine::STAGE_H as u16,
+                    c.sleeping || c.settings.dnd,
+                );
                 settings_ui::notify_remote_changed()
             }
             ClientDisconnected => {
+                let was_remote_hidden = c.remote_hidden;
+                let was_swiping_out = c.swipe_out_active;
                 c.remote_hidden = match c.settings.remote_display_mode.as_str() {
                     "phone_only" => true,
                     "both" => false,
                     _ => self.remote.is_connected(),
                 };
-                if !c.is_desktop_hidden() {
+                if !c.is_desktop_hidden() && (was_remote_hidden || was_swiping_out) {
                     c.launch_swipe_in_from_bottom(wa);
                 } else if c.swipe_out_active {
                     c.cancel_flight();
@@ -476,11 +488,11 @@ impl Desktop {
                         AppEvent::AchievementsUpdated(d) => settings_ui::push_achievements(d),
                         AppEvent::SkinsUpdated => settings_ui::reload_skins(),
                         AppEvent::SkinActivated(id) => {
-                            self.shared.lock().unwrap().active_skin_id = id.clone();
+                            self.shared.lock().unwrap_or_else(|e| e.into_inner()).active_skin_id = id.clone();
                             settings_ui::set_active_skin(id);
                         }
                         AppEvent::SmokeStateChanged => {
-                            let mut s = self.shared.lock().unwrap();
+                            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
                             s.smoke_timer_enabled = self.pet.settings.smoke_timer_enabled;
                             s.smoke_prompt_answered = self.pet.settings.smoke_prompt_answered;
                             s.smoke_daily_limit = self.pet.settings.smoke_daily_limit;
@@ -584,7 +596,7 @@ impl Desktop {
             3 if c.hub_resizing.take().is_some() => {
                 c.note_companion_click_up(Instant::now());
                 let _ = storage::save_settings_file(&c.settings);
-                *self.shared.lock().unwrap() = c.settings.clone();
+                *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = c.settings.clone();
             }
             3 if c.dragging => {
                 c.dragging = false;
@@ -608,7 +620,7 @@ impl Desktop {
             3 => {
                 c.note_companion_click_up(Instant::now());
             }
-            4 => {
+            4 if !c.swipe_out_active => {
                 c.note_companion_right_click_up(Instant::now());
                 c.hub_open = !c.hub_open;
                 if c.hub_open {
@@ -647,7 +659,7 @@ impl Desktop {
         let pulse = self.heartbeat.elapsed() >= Duration::from_secs(1);
         if pulse {
             self.heartbeat = now;
-            screenshot::retry_missing((), &self.shared.lock().unwrap());
+            screenshot::retry_missing((), &self.shared.lock().unwrap_or_else(|e| e.into_inner()));
             extern "C" {
                 fn pal_fullscreen() -> bool;
             }
@@ -735,12 +747,12 @@ impl Desktop {
                 _ => self.remote.is_connected(),
             };
         if invite && c.settings.memory.consent == Some(false) {
-            self.shared.lock().unwrap().memory.consent = Some(false);
+            self.shared.lock().unwrap_or_else(|e| e.into_inner()).memory.consent = Some(false);
             settings_ui::invitation_shown();
             let _ = storage::save_settings_file(&c.settings);
         }
         {
-            let mut s = self.shared.lock().unwrap();
+            let mut s = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             s.pos_x = c.settings.pos_x;
             s.pos_y = c.settings.pos_y;
         }
@@ -968,7 +980,7 @@ fn update_menu(app: &Desktop) {
     let remote_lbl = if remote {
         tr(lang, "Внешний экран (подключён)", "External Display (connected)")
     } else {
-        tr(lang, "Внешний экран (Android)…", "External Display (Android)…")
+        tr(lang, "Внешний экран…", "External Display…")
     };
     let show_lbl = if hidden {
         tr(lang, "Показать", "Show")

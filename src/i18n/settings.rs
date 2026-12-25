@@ -4,6 +4,7 @@ use super::{tr, Lang};
 macro_rules! catalog {
     ($($key:ident => ($ru:literal, $en:literal, $aliases:literal),)*) => {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[allow(clippy::enum_variant_names)]
         pub(crate) enum Key { $($key,)* }
         impl Key {
             pub(crate) fn text(self, lang: Lang) -> &'static str {

@@ -36,7 +36,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, RegisterClassW, SetCursor,
     SetForegroundWindow, ShowWindow, CS_DBLCLKS, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_SIZEALL,
-    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_SHOW, WM_CANCELMODE,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, SW_HIDE, SW_SHOW, WM_CANCELMODE,
     WM_CAPTURECHANGED, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONDOWN,
     WM_SETCURSOR, WNDCLASSW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -251,7 +251,7 @@ impl GdiBuffer {
 #[allow(dead_code)]
 #[inline(always)]
 fn darken_bgra_span(span: &mut [u8]) {
-    for px in span.chunks_exact_mut(4) {
+    for px in span.as_chunks_mut::<4>().0 {
         px[0] = ((px[0] as u32 * 141) >> 8) as u8;
         px[1] = ((px[1] as u32 * 141) >> 8) as u8;
         px[2] = ((px[2] as u32 * 141) >> 8) as u8;
@@ -2077,6 +2077,9 @@ impl ShotState {
             // DstOver-composite the opaque orig_buf selection crop underneath in-place!
             let mut export_surf = LayeredSurface::new(&self.d2d, cw, ch)?;
             export_surf.begin_draw();
+            if !export_surf.has_d2d_target() {
+                return Err("Direct2D target unavailable".to_string());
+            }
             let src_bgra = self.orig_buf.as_slice();
             let annots = self.annotations.clone();
             for a in &annots {
@@ -2111,7 +2114,7 @@ impl ShotState {
                     }
                 }
             }
-            return Ok((dst_slice.to_vec(), cw as u32, ch as u32));
+            Ok((dst_slice.to_vec(), cw as u32, ch as u32))
         }
 
         #[cfg(not(windows))]
@@ -2183,10 +2186,12 @@ fn flush_paint(hwnd: HWND, should_flush: bool) {
 #[cfg(windows)]
 fn run_copy() {
     let exported = SHOT_STATE.with(|cell| {
-        cell.borrow_mut().as_mut().and_then(|st| {
-            st.export_selection_bgra()
-                .ok()
-                .map(|(bgra, w, h)| (bgra, w, h, st.main_hwnd, st.bus.clone()))
+        cell.try_borrow_mut().ok().and_then(|mut guard| {
+            guard.as_mut().and_then(|st| {
+                st.export_selection_bgra()
+                    .ok()
+                    .map(|(bgra, w, h)| (bgra, w, h, st.main_hwnd, st.bus.clone()))
+            })
         })
     });
     // Close editor & drop SHOT_STATE (orig_buf + back_buf + annot_surf = 33–50 MB)
@@ -2205,27 +2210,37 @@ fn run_copy() {
 #[cfg(windows)]
 fn run_save() {
     let exported = SHOT_STATE.with(|cell| {
-        cell.borrow_mut().as_mut().and_then(|st| {
-            st.export_selection_bgra()
-                .ok()
-                .map(|(bgra, w, h)| (bgra, w, h, st.bus.clone()))
+        cell.try_borrow_mut().ok().and_then(|mut guard| {
+            guard.as_mut().and_then(|st| {
+                st.export_selection_bgra()
+                    .ok()
+                    .map(|(bgra, w, h)| (bgra, w, h, st.hwnd, st.bus.clone()))
+            })
         })
     });
-    if let Some((bgra, w, h, bus)) = exported {
-        // Free SHOT_STATE (33–50 MB) BEFORE PNG encoding & rfd::FileDialog Shell DLLs,
-        // and drop raw `bgra` (16.6 MB) BEFORE opening the Save dialog!
-        close_editor();
+    if let Some((bgra, w, h, shot_hwnd, bus)) = exported {
+        // Encode PNG and drop raw `bgra` before hiding the overlay for the Save dialog.
+        // Keep SHOT_STATE alive while the dialog is open so cancelling restores the
+        // user's selection and annotations instead of discarding their work!
         let png_res = screenshot::encode_bgra_to_png(&bgra, w, h);
         drop(bgra);
-        if let Ok(png_bytes) = png_res {
-            let saved = matches!(screenshot::save_png_dialog(&png_bytes), Ok(Some(_)));
-            drop(png_bytes);
+        let Ok(png_bytes) = png_res else {
+            return;
+        };
+        unsafe {
+            let _ = ShowWindow(shot_hwnd, SW_HIDE);
+        }
+        let saved = matches!(screenshot::save_png_dialog(&png_bytes), Ok(Some(_)));
+        drop(png_bytes);
+        if saved {
+            close_editor();
             crate::win_monitor::trim_process_memory();
-            if saved {
-                bus.send(AppEvent::ScreenshotDone { saved: true });
-            }
+            bus.send(AppEvent::ScreenshotDone { saved: true });
         } else {
-            crate::win_monitor::trim_process_memory();
+            unsafe {
+                let _ = ShowWindow(shot_hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(shot_hwnd);
+            }
         }
     }
 }
@@ -2233,9 +2248,9 @@ fn run_save() {
 #[cfg(windows)]
 fn run_custom_color(hwnd: HWND) {
     let init = SHOT_STATE.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|st| (st.color, st.custom_colors))
+        cell.try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|st| (st.color, st.custom_colors)))
     });
     let Some((color, mut custom_colors)) = init else {
         return;
@@ -2251,16 +2266,17 @@ fn run_custom_color(hwnd: HWND) {
     };
     let picked = unsafe { ChooseColorW(&mut cc).as_bool() };
     let should_flush = SHOT_STATE.with(|cell| {
-        if let Some(st) = cell.borrow_mut().as_mut() {
-            st.custom_colors = custom_colors;
-            if picked {
-                let v = cc.rgbResult.0;
-                st.set_color([(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8], false);
+        if let Ok(mut guard) = cell.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.custom_colors = custom_colors;
+                if picked {
+                    let v = cc.rgbResult.0;
+                    st.set_color([(v & 0xFF) as u8, ((v >> 8) & 0xFF) as u8, ((v >> 16) & 0xFF) as u8], false);
+                }
+                return st.schedule_repaint(false, true);
             }
-            st.schedule_repaint(false, true)
-        } else {
-            false
         }
+        false
     });
     flush_paint(hwnd, should_flush);
 }
@@ -2604,7 +2620,7 @@ mod tests {
         let w = 240i32;
         let h = 160i32;
         let mut bgra = vec![0u8; (w * h * 4) as usize];
-        for px in bgra.chunks_exact_mut(4) {
+        for px in bgra.as_chunks_mut::<4>().0 {
             px[0] = 30;
             px[1] = 60;
             px[2] = 90;
@@ -2891,7 +2907,7 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
     match input {
         EditorInput::Double => {
             let should_copy = SHOT_STATE.with(|cell| {
-                let guard = cell.borrow();
+                let Ok(guard) = cell.try_borrow() else { return false; };
                 let Some(st) = guard.as_ref() else { return false; };
                 if st.tool != ShotTool::None || st.ui_hits.iter().any(|h| h.contains(x as f32, y as f32)) {
                     return false;
@@ -2904,7 +2920,6 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
             if should_copy {
                 run_copy();
             }
-            return;
         }
         EditorInput::Down => {
             let mut do_copy = false;
@@ -2915,7 +2930,7 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
             let mut want_capture = false;
 
             let should_flush = SHOT_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else { return false; };
                 let Some(st) = guard.as_mut() else { return false; };
                 if st.drag_mode == DragMode::Drawing {
                     st.commit_active_annot();
@@ -3076,11 +3091,10 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
             } else {
                 flush_paint(hwnd, should_flush);
             }
-            return;
         }
         EditorInput::Move => {
             let should_flush = SHOT_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else { return false; };
                 let Some(st) = guard.as_mut() else { return false; };
                 let prev_ptr = st.pointer;
                 st.pointer = (x, y);
@@ -3185,11 +3199,10 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                 st.schedule_repaint(false, false)
             });
             flush_paint(hwnd, should_flush);
-            return;
         }
         EditorInput::Up => {
             let should_flush = SHOT_STATE.with(|cell| {
-                let mut guard = cell.borrow_mut();
+                let Ok(mut guard) = cell.try_borrow_mut() else { return false; };
                 let Some(st) = guard.as_mut() else { return false; };
                 let prev = st.drag_mode;
                 st.drag_mode = DragMode::None;
@@ -3238,52 +3251,51 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
             #[cfg(windows)]
             unsafe { let _ = ReleaseCapture(); }
             flush_paint(hwnd, should_flush);
-            return;
         }
         EditorInput::Cancel => {
             close_editor();
-            return;
         }
         EditorInput::Wheel => {
             let delta = ((value >> 16) as u16) as i16;
             let should_flush = SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if st.sel.is_none() {
-                        return false;
-                    }
-                    if delta > 0 {
-                        st.set_size_idx(st.size_idx + 1);
-                    } else if st.size_idx > 0 {
-                        st.set_size_idx(st.size_idx - 1);
-                    }
-                    st.schedule_repaint(false, true)
-                } else {
-                    false
-                }
-            });
-            flush_paint(hwnd, should_flush);
-            return;
-        }
-        EditorInput::Text => {
-            let ch = value as u32;
-            let should_flush = SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if let Some(ref mut te) = st.typing_text {
-                        if ch == 8 {
-                            te.text.pop();
-                        } else if ch >= 32 && ch != 127 {
-                            if let Some(c) = char::from_u32(ch) {
-                                te.text.push(c);
-                            }
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if st.sel.is_none() {
+                            return false;
                         }
-                        st.annot_dirty = true;
+                        if delta > 0 {
+                            st.set_size_idx(st.size_idx + 1);
+                        } else if st.size_idx > 0 {
+                            st.set_size_idx(st.size_idx - 1);
+                        }
                         return st.schedule_repaint(false, true);
                     }
                 }
                 false
             });
             flush_paint(hwnd, should_flush);
-            return;
+        }
+        EditorInput::Text => {
+            let ch = value as u32;
+            let should_flush = SHOT_STATE.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if let Some(ref mut te) = st.typing_text {
+                            if ch == 8 {
+                                te.text.pop();
+                            } else if ch >= 32 && ch != 127 {
+                                if let Some(c) = char::from_u32(ch) {
+                                    te.text.push(c);
+                                }
+                            }
+                            st.annot_dirty = true;
+                            return st.schedule_repaint(false, true);
+                        }
+                    }
+                }
+                false
+            });
+            flush_paint(hwnd, should_flush);
         }
         EditorInput::Key => {
             let vk = value as u32;
@@ -3291,25 +3303,27 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
             let shift = shift_down();
 
             let (handled_text, text_flush) = SHOT_STATE.with(|cell| {
-                if let Some(st) = cell.borrow_mut().as_mut() {
-                    if st.typing_text.is_some() {
-                        if vk == 0x1B {
-                            st.typing_text = None;
-                            st.annot_dirty = true;
-                            return (true, st.schedule_repaint(false, true));
-                        }
-                        if vk == 0x0D {
-                            if shift {
-                                if let Some(ref mut te) = st.typing_text {
-                                    te.text.push('\n');
-                                }
-                            } else {
-                                st.commit_typing();
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        if st.typing_text.is_some() {
+                            if vk == 0x1B {
+                                st.typing_text = None;
+                                st.annot_dirty = true;
+                                return (true, st.schedule_repaint(false, true));
                             }
-                            st.annot_dirty = true;
-                            return (true, st.schedule_repaint(false, true));
+                            if vk == 0x0D {
+                                if shift {
+                                    if let Some(ref mut te) = st.typing_text {
+                                        te.text.push('\n');
+                                    }
+                                } else {
+                                    st.commit_typing();
+                                }
+                                st.annot_dirty = true;
+                                return (true, st.schedule_repaint(false, true));
+                            }
+                            return (true, false);
                         }
-                        return (true, false);
                     }
                 }
                 (false, false)
@@ -3324,32 +3338,48 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                 return;
             }
             if vk == 0x0D {
-                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
+                let has_sel = SHOT_STATE.with(|c| {
+                    c.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|s| s.sel))
+                        .is_some()
+                });
                 if has_sel {
                     run_copy();
                 } else {
                     let should_flush = SHOT_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            let mon = monitor_at_pt(&st.capture, st.pointer.0, st.pointer.1);
-                            st.sel = Some([mon.x, mon.y, mon.x + mon.w, mon.y + mon.h]);
-                            st.schedule_repaint(true, true)
-                        } else {
-                            false
+                        if let Ok(mut guard) = c.try_borrow_mut() {
+                            if let Some(st) = guard.as_mut() {
+                                let mon = monitor_at_pt(&st.capture, st.pointer.0, st.pointer.1);
+                                st.sel = Some([mon.x, mon.y, mon.x + mon.w, mon.y + mon.h]);
+                                return st.schedule_repaint(true, true);
+                            }
                         }
+                        false
                     });
                     flush_paint(hwnd, should_flush);
                 }
                 return;
             }
             if ctrl && vk == b'C' as u32 {
-                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
+                let has_sel = SHOT_STATE.with(|c| {
+                    c.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|s| s.sel))
+                        .is_some()
+                });
                 if has_sel {
                     run_copy();
                 }
                 return;
             }
             if ctrl && vk == b'S' as u32 {
-                let has_sel = SHOT_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.sel).is_some());
+                let has_sel = SHOT_STATE.with(|c| {
+                    c.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().and_then(|s| s.sel))
+                        .is_some()
+                });
                 if has_sel {
                     run_save();
                 }
@@ -3357,16 +3387,17 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
             }
             if ctrl && vk == b'Z' as u32 {
                 let should_flush = SHOT_STATE.with(|c| {
-                    if let Some(st) = c.borrow_mut().as_mut() {
-                        st.commit_typing();
-                        st.commit_active_annot();
-                        st.annotations.pop();
-                        st.annot_dirty = true;
-                        st.chrome_dirty = true;
-                        st.schedule_repaint(false, true)
-                    } else {
-                        false
+                    if let Ok(mut guard) = c.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            st.commit_typing();
+                            st.commit_active_annot();
+                            st.annotations.pop();
+                            st.annot_dirty = true;
+                            st.chrome_dirty = true;
+                            return st.schedule_repaint(false, true);
+                        }
                     }
+                    false
                 });
                 flush_paint(hwnd, should_flush);
                 return;
@@ -3384,10 +3415,12 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                 };
                 if let Some(t) = mapped {
                     let should_flush = SHOT_STATE.with(|c| {
-                        if let Some(st) = c.borrow_mut().as_mut() {
-                            if st.sel.is_some() {
-                                st.select_tool(t);
-                                return st.schedule_repaint(false, true);
+                        if let Ok(mut guard) = c.try_borrow_mut() {
+                            if let Some(st) = guard.as_mut() {
+                                if st.sel.is_some() {
+                                    st.select_tool(t);
+                                    return st.schedule_repaint(false, true);
+                                }
                             }
                         }
                         false
@@ -3395,7 +3428,6 @@ fn editor_input(hwnd:EditorWindow,input:EditorInput,x:i32,y:i32,value:usize){
                     flush_paint(hwnd, should_flush);
                 }
             }
-            return;
         }
     }
 }

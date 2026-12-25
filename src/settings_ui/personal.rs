@@ -38,7 +38,7 @@ pub(super) fn chip(ui: &mut egui::Ui, p: Palette, text: &str, selected: bool) ->
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(10),
-            Stroke::new(1., p.accent),
+            Stroke::new(1.0_f32, p.accent),
             egui::StrokeKind::Inside,
         );
     }
@@ -647,7 +647,7 @@ impl SettingsWindow {
                                         },
                                     ),
                                 ] {
-                                    if chip(ui, p, &label, false).clicked() {
+                                    if chip(ui, p, label, false).clicked() {
                                         if !reminders::update(|q| {
                                             q.change(r.id, m, if past { now } else { r.due })
                                         }) {

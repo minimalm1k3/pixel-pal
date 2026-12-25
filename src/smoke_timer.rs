@@ -65,16 +65,37 @@ fn publish_snapshot(data: &SmokeTimerData) {
 }
 
 /// Returns the latest Smoke Timer snapshot for Settings UI or cards without hitting disk
-/// once `SmokeTimer` is loaded.
+/// once `SmokeTimer` is loaded, rolling over stale logical days in memory without writing disk.
 pub fn current_smoke_snapshot() -> SmokeSnapshot {
-    if let Ok(guard) = SHARED_SNAPSHOT.lock() {
-        if let Some(ref snap) = *guard {
-            return snap.clone();
+    let today_key = active_date_key(Local::now());
+    let mut snap = if let Ok(guard) = SHARED_SNAPSHOT.lock() {
+        if let Some(ref s) = *guard {
+            s.clone()
+        } else {
+            SmokeSnapshot::from(&SmokeTimer::load().data)
         }
+    } else {
+        SmokeSnapshot::from(&SmokeTimer::load().data)
+    };
+    if !snap.day.is_empty() && snap.day != today_key {
+        if snap.smoked_today > 0 || snap.skipped_today > 0 {
+            snap.history
+                .insert(snap.day.clone(), (snap.smoked_today, snap.skipped_today));
+            while snap.history.len() > MAX_HISTORY_DAYS {
+                if let Some(oldest) = snap.history.keys().next().cloned() {
+                    snap.history.remove(&oldest);
+                } else {
+                    break;
+                }
+            }
+        }
+        snap.day = today_key;
+        snap.smoked_today = 0;
+        snap.skipped_today = 0;
+        snap.last_smoked_ts = None;
+        snap.next_due_ts = None;
     }
-    let mut timer = SmokeTimer::load();
-    timer.roll_day_if_needed(Local::now(), false, 10, 9, 23);
-    SmokeSnapshot::from(&timer.data)
+    snap
 }
 
 /// Logical date using 04:00 local rollover so late-night sessions do not reset quota at 00:01.
@@ -315,7 +336,15 @@ impl SmokeTimer {
     }
 
     /// Postpones the current smoke permission by `mins` minutes (`"smoke:delay:15"`).
-    pub fn delay_minutes(&mut self, now: DateTime<Local>, mins: u32) -> SmokeSnapshot {
+    pub fn delay_minutes(
+        &mut self,
+        now: DateTime<Local>,
+        mins: u32,
+        daily_limit: u32,
+        wake_hour: u8,
+        sleep_hour: u8,
+    ) -> SmokeSnapshot {
+        self.roll_day_if_needed(now, true, daily_limit, wake_hour, sleep_hour);
         self.data.next_due_ts = Some(now.timestamp() + (mins.max(1) as i64) * 60);
         self.save();
         self.snapshot()
@@ -488,7 +517,7 @@ mod tests {
 
         // +15m delay followed by "Покурил" restores full equal interval from click time
         let t_due = local_at(2026, 5, 10, 12, 0);
-        let s_delay = timer.delay_minutes(t_due, 15);
+        let s_delay = timer.delay_minutes(t_due, 15, 10, 9, 23);
         assert_eq!(s_delay.next_due_ts, Some(t_due.timestamp() + 15 * 60));
         let t_after_delay = local_at(2026, 5, 10, 12, 20);
         let s_done = timer.record_smoked(t_after_delay, 10, 9, 23);
@@ -510,7 +539,7 @@ mod tests {
         assert!(timer.is_due(at_due, true, 5, 9, 23));
 
         // Delay +15m
-        let snap_delay = timer.delay_minutes(at_due, 15);
+        let snap_delay = timer.delay_minutes(at_due, 15, 5, 9, 23);
         assert_eq!(snap_delay.next_due_ts, Some(at_due.timestamp() + 900));
         assert!(!timer.is_due(at_due, true, 5, 9, 23));
 

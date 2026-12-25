@@ -301,7 +301,7 @@ impl SettingsWindow {
                 pal.field_bg
             })
             .stroke(Stroke::new(
-                1.,
+                1.0_f32,
                 if focused { pal.accent } else { pal.border },
             ))
             .corner_radius(10.)
@@ -335,7 +335,7 @@ impl SettingsWindow {
         let submit = field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
 
         let lens = field.rect.left_center() + Vec2::new(ICON_X - 1., -1.);
-        let stroke = Stroke::new(1.6, if focused { pal.accent } else { pal.ink_muted });
+        let stroke = Stroke::new(1.6_f32, if focused { pal.accent } else { pal.ink_muted });
         ui.painter().circle_stroke(lens, 5., stroke);
         ui.painter()
             .line_segment([lens + Vec2::splat(3.6), lens + Vec2::splat(7.)], stroke);
@@ -356,7 +356,7 @@ impl SettingsWindow {
                 let d = Vec2::new(4., y);
                 ui.painter().line_segment(
                     [center - d, center + d],
-                    Stroke::new(1.6, pal.ink_secondary),
+                    Stroke::new(1.6_f32, pal.ink_secondary),
                 );
             }
             if clear.clicked() || ui.input(|i| i.key_pressed(Key::Escape)) {
@@ -486,7 +486,7 @@ impl SettingsWindow {
                             p.rect_stroke(
                                 rect.shrink(0.5),
                                 CornerRadius::same(18),
-                                Stroke::new(1.0, Color32::from_rgba_unmultiplied(r, g, b, border_alpha)),
+                                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(r, g, b, border_alpha)),
                                 StrokeKind::Inside,
                             );
                         }

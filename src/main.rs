@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
-#![allow(dead_code)]
+#![allow(dead_code, clippy::too_many_arguments)]
+#![cfg_attr(test, allow(clippy::field_reassign_with_default))]
 
 mod accessory_sprites;
 mod achievements;
@@ -167,7 +168,7 @@ use windows::Win32::UI::Shell::{
     NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, KillTimer, LoadCursorW, LoadIconW,
     PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetCursor,
     SetForegroundWindow, SetTimer, ShowWindow, TrackPopupMenu, TranslateMessage, CS_DBLCLKS, HICON,
@@ -191,22 +192,24 @@ const HUD_CLASS: windows::core::PCWSTR = w!("PixelPalNativeHud");
 const RADIAL_CLASS: windows::core::PCWSTR = w!("PixelPalNativeRadial");
 const ANIM_TIMER_ID: usize = 1;
 const WM_APP_RADIAL_VSYNC: u32 = WM_APP + 3;
+static RADIAL_FRAME_QUEUED: AtomicBool = AtomicBool::new(false);
 
 /// Zero-overhead on-demand DWM VSync pacer for the radial hover menu.
 /// Blocks on a `Condvar` (0% CPU, 0 wakeups) whenever the radial menu is idle,
 /// and wakes on hardware DWM VBlank (`DwmFlush`, e.g. exact 240 Hz / 4.167 ms) while animating.
 struct RadialVsyncPacer {
     state: Arc<(Mutex<(bool, bool)>, Condvar)>, // (active, stop)
-    frame_queued: Arc<AtomicBool>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
     active_cached: bool,
     started: bool,
 }
 
 impl RadialVsyncPacer {
     fn new() -> Self {
+        RADIAL_FRAME_QUEUED.store(false, Ordering::Release);
         Self {
             state: Arc::new((Mutex::new((false, false)), Condvar::new())),
-            frame_queued: Arc::new(AtomicBool::new(false)),
+            worker: Mutex::new(None),
             active_cached: false,
             started: false,
         }
@@ -219,9 +222,8 @@ impl RadialVsyncPacer {
     fn set_active(&mut self, main_hwnd: HWND, active: bool) {
         if active && !self.started {
             let state = self.state.clone();
-            let queued = self.frame_queued.clone();
             let hwnd_raw = main_hwnd.0 as isize;
-            if std::thread::Builder::new()
+            if let Ok(handle) = std::thread::Builder::new()
                 .name("radial-vsync".into())
                 .stack_size(64 * 1024)
                 .spawn(move || {
@@ -229,9 +231,9 @@ impl RadialVsyncPacer {
                     let (lock, cvar) = &*state;
                     loop {
                         {
-                            let mut g = lock.lock().unwrap();
+                            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
                             while !g.0 && !g.1 {
-                                g = cvar.wait(g).unwrap();
+                                g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
                             }
                             if g.1 {
                                 break;
@@ -241,30 +243,33 @@ impl RadialVsyncPacer {
                             std::thread::sleep(Duration::from_millis(4));
                         }
                         let still_active = {
-                            let g = lock.lock().unwrap();
+                            let g = lock.lock().unwrap_or_else(|e| e.into_inner());
                             g.0 && !g.1
                         };
-                        if still_active && !queued.swap(true, Ordering::AcqRel) {
-                            unsafe {
-                                let _ = PostMessageW(
+                        if still_active && !RADIAL_FRAME_QUEUED.swap(true, Ordering::AcqRel) {
+                            let posted = unsafe {
+                                PostMessageW(
                                     HWND(hwnd_raw as *mut _),
                                     WM_APP_RADIAL_VSYNC,
                                     WPARAM(0),
                                     LPARAM(0),
-                                );
+                                )
+                            };
+                            if posted.is_err() {
+                                RADIAL_FRAME_QUEUED.store(false, Ordering::Release);
                             }
                         }
                     }
                 })
-                .is_ok()
             {
+                *self.worker.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
                 self.started = true;
             }
         }
         if self.active_cached != active {
             self.active_cached = active;
             let (lock, cvar) = &*self.state;
-            let mut g = lock.lock().unwrap();
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
             g.0 = active;
             if active {
                 cvar.notify_one();
@@ -275,10 +280,44 @@ impl RadialVsyncPacer {
     fn stop(&mut self) {
         self.active_cached = false;
         let (lock, cvar) = &*self.state;
-        let mut g = lock.lock().unwrap();
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.0 = false;
         g.1 = true;
         cvar.notify_one();
+    }
+}
+
+impl Drop for RadialVsyncPacer {
+    fn drop(&mut self) {
+        self.stop();
+        if let Some(handle) = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct OleGuard;
+
+impl Drop for OleGuard {
+    fn drop(&mut self) {
+        sys_volume::clear_cache();
+        unsafe {
+            OleUninitialize();
+        }
+    }
+}
+
+struct OsOverridesGuard;
+
+impl Drop for OsOverridesGuard {
+    fn drop(&mut self) {
+        let _ = win_monitor::set_windows_toasts_suppressed(false);
+        win_monitor::set_windows_notification_sounds_suppressed(false);
     }
 }
 
@@ -353,6 +392,7 @@ struct DeferredActions {
     open_panels: Vec<DeferredOpenPanel>,
     screenshot: Option<DeferredScreenshot>,
     release_capture: bool,
+    destroy_main_hwnd: Option<HWND>,
 }
 
 impl DeferredActions {
@@ -362,6 +402,9 @@ impl DeferredActions {
             self.screenshot = other.screenshot;
         }
         self.release_capture |= other.release_capture;
+        if other.destroy_main_hwnd.is_some() {
+            self.destroy_main_hwnd = other.destroy_main_hwnd;
+        }
     }
 }
 
@@ -370,6 +413,12 @@ fn run_deferred_actions(actions: DeferredActions) {
         unsafe {
             let _ = ReleaseCapture();
         }
+    }
+    if let Some(hwnd) = actions.destroy_main_hwnd {
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+        return;
     }
     for p in actions.open_panels {
         settings_ui::open_or_focus(
@@ -395,7 +444,9 @@ fn run_deferred_actions(actions: DeferredActions) {
                     let _ = ShowWindow(ds.hud_hwnd, SW_HIDE);
                 }
             }
-            std::thread::sleep(Duration::from_millis(80));
+            if ds.was_visible || ds.was_hud_visible {
+                std::thread::sleep(Duration::from_millis(80));
+            }
             let cap = screenshot::capture_virtual_screen();
             unsafe {
                 if ds.was_visible {
@@ -630,17 +681,20 @@ pub(super) fn run() {
             0,
             w!("Local\\PixelPalDesktopSingleInstance").as_ptr(),
         );
-        if !h.is_invalid() && GetLastError() == ERROR_ALREADY_EXISTS {
-            let _ = CloseHandle(h);
+        if h.is_invalid() || GetLastError() == ERROR_ALREADY_EXISTS {
+            if !h.is_invalid() {
+                let _ = CloseHandle(h);
+            }
             return;
         }
         SingleInstanceGuard(h)
     };
 
-    unsafe {
+    let _ole_guard = unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = OleInitialize(None);
-    }
+        let ole_ok = OleInitialize(None).is_ok();
+        ole_ok.then_some(OleGuard)
+    };
 
     let mut settings = storage::load_settings();
     settings.autostart = win_monitor::get_autostart();
@@ -658,11 +712,6 @@ pub(super) fn run() {
     }
     let achievements = storage::load_achievements();
 
-    let _ = win_monitor::set_windows_toasts_suppressed(settings.replace_windows_toasts);
-    win_monitor::set_windows_notification_sounds_suppressed(
-        settings.notifications_enabled && settings.mute_system_notification_sound,
-    );
-
     let (bus, rx) = EventBus::new();
     let shared_settings = Arc::new(Mutex::new(settings.clone()));
     let sys_preview_flag = Arc::new(AtomicBool::new(false));
@@ -674,7 +723,7 @@ pub(super) fn run() {
         };
         let hinst: HINSTANCE = hmod.into();
 
-        let hicon = LoadIconW(hinst, windows::core::PCWSTR(1 as *const u16)).unwrap_or_default();
+        let hicon = LoadIconW(hinst, windows::core::PCWSTR(std::ptr::without_provenance::<u16>(1))).unwrap_or_default();
         let wc_main = WNDCLASSW {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(main_wnd_proc),
@@ -813,6 +862,14 @@ pub(super) fn run() {
             return;
         };
 
+        // Apply OS notification/sound overrides only AFTER all windows & render surfaces succeed,
+        // guarded by RAII `OsOverridesGuard` so they always restore on exit or unwind.
+        let _ = win_monitor::set_windows_toasts_suppressed(settings.replace_windows_toasts);
+        win_monitor::set_windows_notification_sounds_suppressed(
+            settings.notifications_enabled && settings.mute_system_notification_sound,
+        );
+        let _os_overrides = OsOverridesGuard;
+
         TASKBAR_CREATED_MSG.store(
             RegisterWindowMessageW(w!("TaskbarCreated")),
             Ordering::Relaxed,
@@ -821,7 +878,7 @@ pub(super) fn run() {
         // Register global hotkeys & system tray icon
         if screenshot::register_startup(main_hwnd, &mut settings) {
             companion.settings.reminder_hotkey = settings.reminder_hotkey.clone();
-            *shared_settings.lock().unwrap() = settings.clone();
+            *shared_settings.lock().unwrap_or_else(|e| e.into_inner()) = settings.clone();
             let _ = storage::save_settings_file(&settings);
             if !settings.dnd {
                 let text = i18n::tr(
@@ -917,7 +974,7 @@ pub(super) fn run() {
             DispatchMessageW(&msg);
         }
 
-        // Clean shutdown
+        // Clean shutdown (OsOverridesGuard & OleGuard drop automatically in reverse order)
         let _ = RevokeDragDrop(main_hwnd);
         remove_tray_icon(main_hwnd);
         screenshot::unregister_prtsc_ll_hook();
@@ -928,10 +985,6 @@ pub(super) fn run() {
                 let _ = storage::save_achievements(&app.companion.achievements);
             }
         });
-        let _ = win_monitor::set_windows_toasts_suppressed(false);
-        win_monitor::set_windows_notification_sounds_suppressed(false);
-        sys_volume::clear_cache();
-        OleUninitialize();
     }
 }
 
@@ -1370,7 +1423,8 @@ impl AppRuntime {
                 self.companion.settings.sys_monitor_enabled =
                     !self.companion.settings.sys_monitor_enabled;
                 let _ = storage::save_settings(&self.companion.settings);
-                *self.shared_settings.lock().unwrap() = self.companion.settings.clone();
+                *self.shared_settings.lock().unwrap_or_else(|e| e.into_inner()) =
+                    self.companion.settings.clone();
                 settings_ui::push_quick_toggles(
                     self.companion.settings.sys_monitor_enabled,
                     self.companion.settings.dock_to_taskbar,
@@ -1388,7 +1442,8 @@ impl AppRuntime {
                 let prev_dnd = self.companion.settings.dnd;
                 self.companion.settings.dnd = !prev_dnd;
                 let _ = storage::save_settings(&self.companion.settings);
-                *self.shared_settings.lock().unwrap() = self.companion.settings.clone();
+                *self.shared_settings.lock().unwrap_or_else(|e| e.into_inner()) =
+                    self.companion.settings.clone();
                 settings_ui::push_dnd(self.companion.settings.dnd);
                 self.companion.apply_dnd_transition(prev_dnd);
                 self.present_main();
@@ -1424,9 +1479,9 @@ impl AppRuntime {
             TRAY_CMD_REMOTE_DISPLAY => {
                 deferred.open_panels.push(self.prepare_open_panel(Some("remote"), None));
             }
-            TRAY_CMD_QUIT => unsafe {
-                PostQuitMessage(0);
-            },
+            TRAY_CMD_QUIT => {
+                deferred.destroy_main_hwnd = Some(self.main_hwnd);
+            }
             _ => {}
         }
         deferred
@@ -1514,6 +1569,7 @@ impl AppRuntime {
                                 self.hide_radial_immediate();
                                 if self.companion.dragging {
                                     self.companion.dragging = false;
+                                    self.companion.drag_moved = false;
                                     self.companion.clear_companion_click_suppress();
                                     deferred.release_capture = true;
                                 }
@@ -1534,11 +1590,13 @@ impl AppRuntime {
                         }
                         RemoteCommand::ClientDisconnected => {
                             let was_remote_hidden = self.companion.remote_hidden;
+                            let was_swiping_out = self.companion.swipe_out_active;
                             let still_phone_only =
                                 self.companion.settings.remote_display_mode == "phone_only";
                             if !still_phone_only
                                 && !self.companion.user_hidden
                                 && !self.companion.hidden_for_fs
+                                && (was_remote_hidden || was_swiping_out)
                             {
                                 let pet_wa = self.companion.pet_work_area();
                                 self.companion.launch_swipe_in_from_bottom(pet_wa);
@@ -1646,7 +1704,10 @@ impl AppRuntime {
                     self.companion.handle_event(ev, wa);
                 }
                 AppEvent::SkinActivated(id) => {
-                    self.shared_settings.lock().unwrap().active_skin_id = id.clone();
+                    self.shared_settings
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .active_skin_id = id.clone();
                     settings_ui::set_active_skin(&id);
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     self.companion.handle_event(AppEvent::SkinActivated(id), wa);
@@ -1657,7 +1718,7 @@ impl AppRuntime {
                     self.companion.handle_event(ev, wa);
                 }
                 AppEvent::SmokeStateChanged => {
-                    let mut s = self.shared_settings.lock().unwrap();
+                    let mut s = self.shared_settings.lock().unwrap_or_else(|e| e.into_inner());
                     s.smoke_timer_enabled = self.companion.settings.smoke_timer_enabled;
                     s.smoke_prompt_answered = self.companion.settings.smoke_prompt_answered;
                     s.smoke_daily_limit = self.companion.settings.smoke_daily_limit;
@@ -1683,9 +1744,7 @@ impl AppRuntime {
         }
 
         if quit {
-            unsafe {
-                PostQuitMessage(0);
-            }
+            deferred.destroy_main_hwnd = Some(self.main_hwnd);
             return deferred;
         }
         if let Some(tab) = open_settings_tab {
@@ -1779,7 +1838,7 @@ fn show_tray_menu_safe(hwnd: HWND) {
         let remote_lbl = if remote_connected {
             i18n::tr(lang, "Внешний экран (подключён)", "External Display (connected)")
         } else {
-            i18n::tr(lang, "Внешний экран (Android)...", "External Display (Android)...")
+            i18n::tr(lang, "Внешний экран...", "External Display...")
         };
         add_item(TRAY_CMD_REMOTE_DISPLAY, remote_lbl, Some(remote_connected));
         let show_lbl = if user_hidden {
@@ -1947,7 +2006,9 @@ unsafe extern "system" fn radial_wnd_proc(
                                 app.companion.settings.sys_monitor_enabled =
                                     !app.companion.settings.sys_monitor_enabled;
                                 let _ = storage::save_settings(&app.companion.settings);
-                                *app.shared_settings.lock().unwrap() =
+                                *app.shared_settings
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
                                     app.companion.settings.clone();
                                 settings_ui::push_quick_toggles(
                                     app.companion.settings.sys_monitor_enabled,
@@ -1971,7 +2032,9 @@ unsafe extern "system" fn radial_wnd_proc(
                                     app.companion.save_position();
                                 }
                                 let _ = storage::save_settings(&app.companion.settings);
-                                *app.shared_settings.lock().unwrap() =
+                                *app.shared_settings
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()) =
                                     app.companion.settings.clone();
                                 settings_ui::push_quick_toggles(
                                     app.companion.settings.sys_monitor_enabled,
@@ -2148,10 +2211,12 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_APP_RADIAL_VSYNC => {
+            // Unconditionally clear queued flag BEFORE borrowing APP so re-entrant
+            // borrow failures can never leave the pacer deadlocked with queued=true.
+            RADIAL_FRAME_QUEUED.store(false, Ordering::Release);
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
-                        app.radial_vsync.frame_queued.store(false, Ordering::Release);
                         if screenshot_ui::is_open() {
                             app.radial_vsync.set_active(app.main_hwnd, false);
                             return;
@@ -2296,13 +2361,20 @@ unsafe extern "system" fn main_wnd_proc(
                             app.last_prtsc_retry = Instant::now();
                             screenshot::retry_missing(
                                 app.main_hwnd,
-                                &app.shared_settings.lock().unwrap(),
+                                &app.shared_settings
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()),
                             );
                         }
                         // Fullscreen & remote system volume check every 1.2s
                         if app.last_fs_check.elapsed() >= Duration::from_millis(1200) {
                             app.last_fs_check = Instant::now();
-                            screenshot::retry_missing(app.main_hwnd, &app.shared_settings.lock().unwrap());
+                            screenshot::retry_missing(
+                                app.main_hwnd,
+                                &app.shared_settings
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner()),
+                            );
                             if app.remote_active() {
                                 app.companion.refresh_system_volume();
                             }
@@ -2332,7 +2404,11 @@ unsafe extern "system" fn main_wnd_proc(
                         c.update_radial_bridge(&app.radial, cursor);
                         let moved = c.tick(wa, cursor, idle_ms);
                         if invite_pending && c.settings.memory.consent == Some(false) {
-                            app.shared_settings.lock().unwrap().memory.consent = Some(false);
+                            app.shared_settings
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .memory
+                                .consent = Some(false);
                             settings_ui::invitation_shown();
                             let _ = storage::save_settings(&c.settings);
                         }
@@ -2477,7 +2553,6 @@ unsafe extern "system" fn main_wnd_proc(
                         app.companion.hub_resize_start_size = (sw, sh);
                         want_capture = true;
                         app.present_main();
-                        return;
                     }
                     Some(HitAction::PetBody) => {
                         // Start potential drag/poke (do not reset rest timer on a stationary click)
@@ -2503,7 +2578,6 @@ unsafe extern "system" fn main_wnd_proc(
                         app.companion.handle_hit_action(action);
                         app.present_main();
                         app.update_hud();
-                        return;
                     }
                     None => {}
                 }
@@ -2683,7 +2757,8 @@ unsafe extern "system" fn main_wnd_proc(
                 if app.companion.hub_resizing.take().is_some() {
                     app.companion.note_companion_click_up(Instant::now());
                     let _ = storage::save_settings(&app.companion.settings);
-                    *app.shared_settings.lock().unwrap() = app.companion.settings.clone();
+                    *app.shared_settings.lock().unwrap_or_else(|e| e.into_inner()) =
+                        app.companion.settings.clone();
                     app.present_main();
                     return;
                 }
@@ -2733,6 +2808,9 @@ unsafe extern "system" fn main_wnd_proc(
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
+                        if app.companion.swipe_out_active {
+                            return;
+                        }
                         app.companion.note_companion_right_click_up(Instant::now());
                         app.companion.hub_open = !app.companion.hub_open;
                         if app.companion.hub_open {
@@ -2782,7 +2860,8 @@ unsafe extern "system" fn main_wnd_proc(
                         app.companion.settings.pos_x = Some(app.companion.win_x);
                         app.companion.settings.pos_y = Some(app.companion.win_y);
                         let _ = storage::save_settings(&app.companion.settings);
-                        *app.shared_settings.lock().unwrap() = app.companion.settings.clone();
+                        *app.shared_settings.lock().unwrap_or_else(|e| e.into_inner()) =
+                        app.companion.settings.clone();
                         app.present_main();
                         app.update_hud();
                     }
@@ -2826,7 +2905,10 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
+            let _ = RevokeDragDrop(hwnd);
+            remove_tray_icon(hwnd);
             let _ = RemoveClipboardFormatListener(hwnd);
+            screenshot::unregister_prtsc_ll_hook();
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
@@ -2841,6 +2923,25 @@ unsafe extern "system" fn main_wnd_proc(
         _ => {}
     }
     DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+#[cfg(test)]
+mod win_resource_tests {
+    use super::{GetModuleHandleW, LoadIconW, HINSTANCE};
+
+    #[test]
+    fn app_icon_resource_id_is_one() {
+        let res = windows::core::PCWSTR(std::ptr::without_provenance::<u16>(1));
+        assert_eq!(
+            res.0 as usize, 1,
+            "MAKEINTRESOURCEW(1) must resolve to address 1, not align_of::<u16>()"
+        );
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None).unwrap().into();
+            let hicon = LoadIconW(hinst, res).unwrap_or_default();
+            assert!(!hicon.is_invalid(), "embedded app icon resource #1 must load");
+        }
+    }
 }
 
 }

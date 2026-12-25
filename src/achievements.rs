@@ -301,7 +301,7 @@ impl BranchDef {
         let val = match next.unit {
             MetricUnit::Seconds => {
                 // Round up to at least 1 minute if seconds remain
-                let rounded = ((rem + 59) / 60) * 60;
+                let rounded = rem.div_ceil(60) * 60;
                 Self::format_value(rounded, MetricUnit::Seconds, lang)
             }
             _ => Self::format_value(rem, next.unit, lang),

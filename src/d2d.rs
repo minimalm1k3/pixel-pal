@@ -41,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 include!("draw_types.rs");
 
 const TEXT_FORMAT_CACHE_CAP: usize = 64;
+const DASHED_STROKE_CACHE_CAP: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct TextFormatKey {
@@ -58,6 +59,7 @@ pub struct D2dContext {
     dwrite: RefCell<Option<IDWriteFactory>>,
     text_formats: RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>,
     round_stroke: RefCell<Option<ID2D1StrokeStyle>>,
+    dashed_strokes: RefCell<HashMap<(u32, u32), ID2D1StrokeStyle>>,
 }
 
 impl D2dContext {
@@ -71,6 +73,7 @@ impl D2dContext {
             dwrite: RefCell::new(None),
             text_formats: RefCell::new(HashMap::new()),
             round_stroke: RefCell::new(None),
+            dashed_strokes: RefCell::new(HashMap::new()),
         })
     }
 
@@ -91,6 +94,7 @@ impl D2dContext {
     /// `D3D10Warp.dll`'s internal `ID3D11Device` texture/command caches).
     pub fn release_d2d_factory(&self) {
         *self.round_stroke.borrow_mut() = None;
+        self.dashed_strokes.borrow_mut().clear();
         *self.d2d.borrow_mut() = None;
         {
             let mut cache = self.text_formats.borrow_mut();
@@ -142,6 +146,26 @@ impl D2dContext {
         };
         let style = unsafe { d2d.CreateStrokeStyle(&round_props, None).ok()? };
         *self.round_stroke.borrow_mut() = Some(style.clone());
+        Some(style)
+    }
+
+    fn dashed_stroke(&self, dash_ratio: f32, gap_ratio: f32) -> Option<ID2D1StrokeStyle> {
+        let key = (dash_ratio.to_bits(), gap_ratio.to_bits());
+        if let Some(s) = self.dashed_strokes.borrow().get(&key) {
+            return Some(s.clone());
+        }
+        let d2d = self.d2d_factory().ok()?;
+        let props = D2D1_STROKE_STYLE_PROPERTIES {
+            dashStyle: D2D1_DASH_STYLE_CUSTOM,
+            ..Default::default()
+        };
+        let dashes = [dash_ratio, gap_ratio];
+        let style = unsafe { d2d.CreateStrokeStyle(&props, Some(&dashes)).ok()? };
+        let mut cache = self.dashed_strokes.borrow_mut();
+        if cache.len() >= DASHED_STROKE_CACHE_CAP {
+            cache.clear();
+        }
+        cache.insert(key, style.clone());
         Some(style)
     }
 
@@ -256,6 +280,13 @@ struct GdiDib {
 
 impl GdiDib {
     fn new(w: i32, h: i32) -> Result<Self, String> {
+        if w <= 0 || h <= 0 {
+            return Err("Invalid DIB dimensions".into());
+        }
+        let dib_byte_len = (w as usize)
+            .checked_mul(h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "DIB size overflow".to_string())?;
         unsafe {
             let mem_dc = CreateCompatibleDC(HDC::default());
             if mem_dc.is_invalid() {
@@ -280,13 +311,23 @@ impl GdiDib {
                     let _ = DeleteDC(mem_dc);
                     format!("CreateDIBSection failed: {e}")
                 })?;
+            if bits_ptr.is_null() {
+                let _ = DeleteObject(dib);
+                let _ = DeleteDC(mem_dc);
+                return Err("CreateDIBSection returned null pixel buffer".into());
+            }
             let old_obj = SelectObject(mem_dc, dib);
+            if old_obj.is_invalid() {
+                let _ = DeleteObject(dib);
+                let _ = DeleteDC(mem_dc);
+                return Err("SelectObject failed for DIB".into());
+            }
             Ok(Self {
                 mem_dc,
                 dib,
                 old_obj,
                 dib_bits: bits_ptr as *mut u8,
-                dib_byte_len: (w as usize) * (h as usize) * 4,
+                dib_byte_len,
             })
         }
     }
@@ -541,6 +582,18 @@ impl LayeredSurface {
             }
             self.d2d_active.set(true);
             self.d2d_draw_count.set(self.d2d_draw_count.get().saturating_add(1));
+        }
+    }
+
+    fn resume_draw_no_clear(&self) {
+        if self.ensure_d2d_target().is_err() {
+            return;
+        }
+        if let Some(ref t) = *self.target.borrow() {
+            unsafe {
+                t.rt.BeginDraw();
+            }
+            self.d2d_active.set(true);
         }
     }
 
@@ -953,25 +1006,18 @@ impl LayeredSurface {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let Ok(d2d) = ctx.d2d_factory() else { return; };
-        unsafe {
-            let props = D2D1_STROKE_STYLE_PROPERTIES {
-                dashStyle: D2D1_DASH_STYLE_CUSTOM,
-                ..Default::default()
-            };
-            let dashes = [dash / stroke.max(1.0), gap / stroke.max(1.0)];
-            let style = d2d.CreateStrokeStyle(&props, Some(&dashes)).ok();
-            let half = stroke * 0.5;
-            let rect = D2D_RECT_F {
-                left: x + half,
-                top: y + half,
-                right: x + w - half,
-                bottom: y + h - half,
-            };
-            self.with_brush(col, |rt, brush| {
-                rt.DrawRectangle(&rect, brush, stroke, style.as_ref());
-            });
-        }
+        let denom = stroke.max(1.0);
+        let style = ctx.dashed_stroke(dash / denom, gap / denom);
+        let half = stroke * 0.5;
+        let rect = D2D_RECT_F {
+            left: x + half,
+            top: y + half,
+            right: x + w - half,
+            bottom: y + h - half,
+        };
+        self.with_brush(col, |rt, brush| unsafe {
+            rt.DrawRectangle(&rect, brush, stroke, style.as_ref());
+        });
     }
 
     pub fn fill_triangle(&self, ctx: &D2dContext, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), col: ColorF) {
@@ -1131,12 +1177,14 @@ impl LayeredSurface {
         opacity: f32,
     ) {
         let was_active = self.d2d_active.get();
-        if was_active {
-            let _ = self.end_draw_to_dib();
-        }
+        let resumed_ok = if was_active {
+            self.end_draw_to_dib().is_ok()
+        } else {
+            false
+        };
         self.blit_pbgra_nearest(src_w, src_h, pbgra, dst_x, dst_y, dst_w, dst_h, opacity);
-        if was_active {
-            self.begin_draw_no_clear();
+        if resumed_ok {
+            self.resume_draw_no_clear();
         }
     }
 
@@ -1154,12 +1202,14 @@ impl LayeredSurface {
         opacity: f32,
     ) {
         let was_active = self.d2d_active.get();
-        if was_active {
-            let _ = self.end_draw_to_dib();
-        }
+        let resumed_ok = if was_active {
+            self.end_draw_to_dib().is_ok()
+        } else {
+            false
+        };
         self.blit_pbgra_linear(src_w, src_h, pbgra, dst_x, dst_y, dst_w, dst_h, opacity);
-        if was_active {
-            self.begin_draw_no_clear();
+        if resumed_ok {
+            self.resume_draw_no_clear();
         }
     }
 

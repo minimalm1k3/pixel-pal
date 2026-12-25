@@ -32,7 +32,7 @@ pub fn encode_bgra_to_png(bgra: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String
         let mut row_rgba = vec![0u8; row_bytes];
         for y in 0..hi {
             let src = &bgra[y * row_bytes..(y + 1) * row_bytes];
-            for (spx, dpx) in src.chunks_exact(4).zip(row_rgba.chunks_exact_mut(4)) {
+            for (spx, dpx) in src.as_chunks::<4>().0.iter().zip(row_rgba.as_chunks_mut::<4>().0) {
                 dpx[0] = spx[2];
                 dpx[1] = spx[1];
                 dpx[2] = spx[0];

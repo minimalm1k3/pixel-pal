@@ -341,6 +341,7 @@ struct SettingsWindow {
     wardrobe_stage: PixelStage,
     studio_json: String,
     studio_skin_name: String,
+    studio_name_edited: bool,
     studio_mood: CompanionMood,
     studio_event: usize,
     studio_variant: usize,
@@ -643,8 +644,11 @@ pub fn open_or_focus(
 
         SETTINGS_CLASS_REG.with(|reg| {
             if !*reg.borrow() {
-                let hicon =
-                    LoadIconW(hinst, windows::core::PCWSTR(1 as *const u16)).unwrap_or_default();
+                let hicon = LoadIconW(
+                    hinst,
+                    windows::core::PCWSTR(std::ptr::without_provenance::<u16>(1)),
+                )
+                .unwrap_or_default();
                 let wc = WNDCLASSW {
                     style: CS_DBLCLKS,
                     lpfnWndProc: Some(settings_wnd_proc),
@@ -717,12 +721,12 @@ pub fn open_or_focus(
         let def_h = (680.0 * dpi_scale).round() as i32;
         let init_w = settings
             .settings_win_w
-            .filter(|&w| w >= 480 && w <= 7680)
+            .filter(|&w| (480..=7680).contains(&w))
             .map(|w| w as i32)
             .unwrap_or(def_w);
         let init_h = settings
             .settings_win_h
-            .filter(|&h| h >= 360 && h <= 4320)
+            .filter(|&h| (360..=4320).contains(&h))
             .map(|h| h as i32)
             .unwrap_or(def_h);
         let mut popup = popup::Panel::new(files);
@@ -853,6 +857,7 @@ pub fn open_or_focus(
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
             studio_skin_name: String::new(),
+            studio_name_edited: false,
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -1021,7 +1026,7 @@ fn install_fonts(ctx: &Context, minimal_popup: bool) {
 // ============================================================================
 fn draw_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
     let c = rect.center();
-    let s = Stroke::new(1.5, color);
+    let s = Stroke::new(1.5_f32, color);
     match icon {
         NavIcon::Memory => {
             p.rect_stroke(Rect::from_center_size(c, Vec2::new(11.,13.)), 2., s, StrokeKind::Inside);
@@ -1114,9 +1119,9 @@ fn draw_nav_icon(p: &egui::Painter, rect: Rect, icon: NavIcon, color: Color32) {
         NavIcon::Stats => {
             // 3-bar chart icon
             let base = c.y + 5.8;
-            p.line_segment([Pos2::new(c.x - 5.0, base), Pos2::new(c.x - 5.0, c.y + 0.5)], Stroke::new(2.0, color));
-            p.line_segment([Pos2::new(c.x, base), Pos2::new(c.x, c.y - 5.2)], Stroke::new(2.0, color));
-            p.line_segment([Pos2::new(c.x + 5.0, base), Pos2::new(c.x + 5.0, c.y - 2.0)], Stroke::new(2.0, color));
+            p.line_segment([Pos2::new(c.x - 5.0, base), Pos2::new(c.x - 5.0, c.y + 0.5)], Stroke::new(2.0_f32, color));
+            p.line_segment([Pos2::new(c.x, base), Pos2::new(c.x, c.y - 5.2)], Stroke::new(2.0_f32, color));
+            p.line_segment([Pos2::new(c.x + 5.0, base), Pos2::new(c.x + 5.0, c.y - 2.0)], Stroke::new(2.0_f32, color));
         }
         NavIcon::Achievements => {
             // Medal / star
@@ -1181,7 +1186,7 @@ fn tg_switch(ui: &mut egui::Ui, pal: Palette, on: &mut bool) -> bool {
     p.rect_stroke(
         rect,
         CornerRadius::same(12),
-        Stroke::new(1.5, track_border),
+        Stroke::new(1.5_f32, track_border),
         StrokeKind::Inside,
     );
 
@@ -1274,7 +1279,7 @@ fn tg_capsule_btn(
         p.rect_stroke(
             rect,
             CornerRadius::same(17),
-            Stroke::new(1.0, pal.danger.gamma_multiply(0.35)),
+            Stroke::new(1.0_f32, pal.danger.gamma_multiply(0.35)),
             StrokeKind::Inside,
         );
     }
@@ -1320,13 +1325,13 @@ fn tg_text_input(
         pal.field_bg
     };
     let stroke = if invalid {
-        Stroke::new(1.5, pal.danger)
+        Stroke::new(1.5_f32, pal.danger)
     } else if focused {
-        Stroke::new(1.5, pal.accent)
+        Stroke::new(1.5_f32, pal.accent)
     } else if hovered {
-        Stroke::new(1.0, pal.border_control.gamma_multiply(0.6))
+        Stroke::new(1.0_f32, pal.border_control.gamma_multiply(0.6))
     } else {
-        Stroke::new(1.0, pal.border)
+        Stroke::new(1.0_f32, pal.border)
     };
 
     let row_h = ui.fonts_mut(|f| f.row_height(&font_id));
@@ -1394,11 +1399,11 @@ fn tg_multiline_input(
         pal.field_bg
     };
     let stroke = if focused {
-        Stroke::new(1.5, pal.accent)
+        Stroke::new(1.5_f32, pal.accent)
     } else if hovered {
-        Stroke::new(1.0, pal.border_control.gamma_multiply(0.6))
+        Stroke::new(1.0_f32, pal.border_control.gamma_multiply(0.6))
     } else {
-        Stroke::new(1.0, pal.border)
+        Stroke::new(1.0_f32, pal.border)
     };
 
     let pad_l: i8 = 12;
@@ -1560,7 +1565,7 @@ fn tg_slider_f64(
         Pos2::new(thumb_x, cy),
         cur_r,
         Stroke::new(
-            1.0,
+            1.0_f32,
             if pal.dark {
                 Color32::from_rgba_unmultiplied(255, 255, 255, 55)
             } else {
@@ -1607,7 +1612,7 @@ fn tg_toggle_chip(
         p.rect_stroke(
             rect,
             CornerRadius::same(16),
-            Stroke::new(1.0, pal.border),
+            Stroke::new(1.0_f32, pal.border),
             StrokeKind::Inside,
         );
     }
@@ -1615,7 +1620,7 @@ fn tg_toggle_chip(
     let start_x = rect.center().x - content_w * 0.5;
     let cy = rect.center().y;
     if selected {
-        let ks = Stroke::new(1.8, Color32::WHITE);
+        let ks = Stroke::new(1.8_f32, Color32::WHITE);
         let kx = start_x + 5.0;
         p.line_segment([Pos2::new(kx - 4.0, cy), Pos2::new(kx - 1.0, cy + 3.0)], ks);
         p.line_segment([Pos2::new(kx - 1.0, cy + 3.0), Pos2::new(kx + 4.5, cy - 3.5)], ks);
@@ -1659,11 +1664,11 @@ fn tg_select(
         pal.field_bg
     };
     let border_stroke = if *open {
-        Stroke::new(1.5, pal.accent)
+        Stroke::new(1.5_f32, pal.accent)
     } else if resp.hovered() {
-        Stroke::new(1.0, pal.border_control.gamma_multiply(0.6))
+        Stroke::new(1.0_f32, pal.border_control.gamma_multiply(0.6))
     } else {
-        Stroke::new(1.0, pal.border)
+        Stroke::new(1.0_f32, pal.border)
     };
 
     let p = ui.painter();
@@ -1687,7 +1692,7 @@ fn tg_select(
     // Crisp vector chevron (flips upward when open)
     let cx = rect.right() - 16.0;
     let cy = rect.center().y;
-    let chev = Stroke::new(1.5, if *open { pal.accent } else { pal.ink_secondary });
+    let chev = Stroke::new(1.5_f32, if *open { pal.accent } else { pal.ink_secondary });
     if *open {
         p.line_segment([Pos2::new(cx - 4.0, cy + 2.0), Pos2::new(cx, cy - 2.0)], chev);
         p.line_segment([Pos2::new(cx, cy - 2.0), Pos2::new(cx + 4.0, cy + 2.0)], chev);
@@ -1711,7 +1716,7 @@ fn tg_select(
             .show(ui.ctx(), |ui| {
                 egui::Frame::NONE
                     .fill(pal.surface)
-                    .stroke(Stroke::new(1.0, pal.border))
+                    .stroke(Stroke::new(1.0_f32, pal.border))
                     .corner_radius(CornerRadius::same(10))
                     .inner_margin(Margin::same(4))
                     .shadow(egui::Shadow {
@@ -1750,7 +1755,7 @@ fn tg_select(
                                 // Crisp vector checkmark
                                 let kx = item_r.right() - 14.0;
                                 let ky = item_r.center().y;
-                                let ks = Stroke::new(1.6, pal.accent);
+                                let ks = Stroke::new(1.6_f32, pal.accent);
                                 ip.line_segment([Pos2::new(kx - 4.0, ky), Pos2::new(kx - 1.0, ky + 3.0)], ks);
                                 ip.line_segment([Pos2::new(kx - 1.0, ky + 3.0), Pos2::new(kx + 4.5, ky - 3.0)], ks);
                             }
@@ -2093,16 +2098,18 @@ impl SettingsWindow {
         }
         self.ensure_wardrobe_compiled();
         let mut stage = PixelStage::new();
-        let mut st = RenderState::default();
-        st.equipped = EquippedSlots::single_item(acc_id);
-        st.mood = CompanionMood::Happy;
+        let st = RenderState {
+            equipped: EquippedSlots::single_item(acc_id),
+            mood: CompanionMood::Happy,
+            ..Default::default()
+        };
         if let Some((_, ref compiled)) = self.wardrobe_compiled {
             render_skin(&mut stage, compiled, &st);
         }
         let mut rgba = stage.to_rgba_scaled(62, 56);
         if !unlocked {
             // Subtle grayscale + dimmed alpha matching `.ach-card:not(.unlocked) .ach-preview`
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 let lum = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as u8;
                 px[0] = ((px[0] as u16 + lum as u16 * 3) / 4) as u8;
                 px[1] = ((px[1] as u16 + lum as u16 * 3) / 4) as u8;
@@ -2124,17 +2131,19 @@ impl SettingsWindow {
         };
         let t = self.start_time.elapsed().as_secs_f32();
         let now_ms = (t * 1000.0) as u64;
-        let mut st = RenderState::default();
-        st.mood = self.studio_mood;
-        st.vfx_time = t;
+        let mut st = RenderState {
+            mood: self.studio_mood,
+            vfx_time: t,
+            ..Default::default()
+        };
 
         // 3-stage natural blink cycle (~3.4s period, matching settings.ts)
         let blink_mod = now_ms % 3400;
         st.blink_stage = if self.studio_mood == CompanionMood::Sleepy {
             0
-        } else if blink_mod < 55 || (blink_mod >= 155 && blink_mod < 210) {
+        } else if blink_mod < 55 || (155..210).contains(&blink_mod) {
             1
-        } else if blink_mod >= 55 && blink_mod < 155 {
+        } else if (55..155).contains(&blink_mod) {
             2
         } else {
             0
@@ -2144,7 +2153,7 @@ impl SettingsWindow {
         let mut gy = (t * 0.85).cos() * 0.35;
         let mut bob_y = ((t * if self.studio_mood == CompanionMood::Sleepy { 1.8 } else { 2.8 }).sin() * 2.0).round();
         let mut shake_x = 0.0f32;
-        let mut body_frame: &'static str = if (now_ms / 520) % 2 == 0 { "base" } else { "idle2" };
+        let mut body_frame: &'static str = if (now_ms / 520).is_multiple_of(2) { "base" } else { "idle2" };
         let mut pupil_size: &'static str = "M";
         let mut blush_alpha = 0.0f32;
         let mut idle_scene = crate::skin_engine::IdleSceneKind::None;
@@ -2153,14 +2162,14 @@ impl SettingsWindow {
         match self.studio_mood {
             CompanionMood::Happy => {
                 bob_y = -((t * 4.8).sin().abs() * 3.0).round();
-                body_frame = if (now_ms / 340) % 2 == 0 { "happy" } else { "base" };
+                body_frame = if (now_ms / 340).is_multiple_of(2) { "happy" } else { "base" };
                 pupil_size = "L";
                 blush_alpha = 0.45;
                 idle_scene = crate::skin_engine::IdleSceneKind::WaveHello;
             }
             CompanionMood::Excited => {
                 bob_y = -((t * 6.0).sin().abs() * 5.0).round();
-                body_frame = if (now_ms / 260) % 2 == 0 { "bounce" } else { "happy" };
+                body_frame = if (now_ms / 260).is_multiple_of(2) { "bounce" } else { "happy" };
                 pupil_size = "L";
                 idle_scene = crate::skin_engine::IdleSceneKind::Juggling;
                 gx = (t * 4.5).sin() * 0.65;
@@ -2175,12 +2184,12 @@ impl SettingsWindow {
                 butterfly_pos = Some([bx, by]);
                 gx = ((bx - 90) as f32 / 48.0).clamp(-1.0, 1.0);
                 gy = ((by - 78) as f32 / 48.0).clamp(-1.0, 1.0);
-                body_frame = if (now_ms / 320) % 2 == 0 { "base" } else { "idle2" };
+                body_frame = if (now_ms / 320).is_multiple_of(2) { "base" } else { "idle2" };
             }
             CompanionMood::Angry => {
                 shake_x = ((t * 32.0).sin() * 2.0).round();
                 bob_y = -((t * 5.5).sin().abs() * 3.0).round();
-                body_frame = if (now_ms / 200) % 2 == 0 { "angry" } else { "bounce" };
+                body_frame = if (now_ms / 200).is_multiple_of(2) { "angry" } else { "bounce" };
                 pupil_size = "S";
             }
             CompanionMood::Sleepy => {
@@ -2230,21 +2239,28 @@ impl SettingsWindow {
         };
         let t = self.start_time.elapsed().as_secs_f32();
         let now_ms = (t * 1000.0) as u64;
-        let mut st = RenderState::default();
-        st.mood = CompanionMood::Happy;
-        st.vfx_time = t;
-        st.bob_y = ((t * 2.6).sin() * 2.0).round();
-        st.equipped = EquippedSlots::from_map(&self.achievements.equipped);
-        st.is_anniversary = achievements::is_anniversary_today(
-            &self.achievements,
-            &crate::daily_stats::local_date_key(),
-        );
-        let aura_is = |id: &str| st.equipped.aura.as_deref() == Some(id);
-        st.typing_intensity = if aura_is("aura_fire") { 0.8 } else { 0.0 };
-        st.audio_bands = if aura_is("aura_notes") { [0.25, 0.55, 0.4, 0.6, 0.3] } else { [0.0; 5] };
-        st.is_watching_task = false;
-        st.moon_phase = achievements::current_moon_phase();
-        st.activity = "idle".to_string();
+        let equipped = EquippedSlots::from_map(&self.achievements.equipped);
+        let aura_is = |id: &str| equipped.aura.as_deref() == Some(id);
+        let mut st = RenderState {
+            mood: CompanionMood::Happy,
+            vfx_time: t,
+            bob_y: ((t * 2.6).sin() * 2.0).round(),
+            is_anniversary: achievements::is_anniversary_today(
+                &self.achievements,
+                &crate::daily_stats::local_date_key(),
+            ),
+            typing_intensity: if aura_is("aura_fire") { 0.8 } else { 0.0 },
+            audio_bands: if aura_is("aura_notes") {
+                [0.25, 0.55, 0.4, 0.6, 0.3]
+            } else {
+                [0.0; 5]
+            },
+            is_watching_task: false,
+            moon_phase: achievements::current_moon_phase(),
+            activity: "idle".to_string(),
+            equipped,
+            ..Default::default()
+        };
         let blink_mod = now_ms % 3600;
         st.blink_stage = if (3380..3435).contains(&blink_mod) || (3505..3560).contains(&blink_mod) {
             1
@@ -2320,14 +2336,14 @@ impl SettingsWindow {
             vis.override_text_color = Some(pal.ink);
             vis.weak_text_color = Some(pal.ink_muted);
             vis.selection.bg_fill = pal.accent;
-            vis.selection.stroke = Stroke::new(1.0, pal.accent);
+            vis.selection.stroke = Stroke::new(1.0_f32, pal.accent);
             vis.widgets.noninteractive.bg_fill = pal.surface;
             vis.widgets.noninteractive.bg_stroke = Stroke::NONE;
             vis.widgets.inactive.bg_fill = pal.field_bg;
             vis.widgets.inactive.bg_stroke = Stroke::NONE;
             vis.widgets.inactive.corner_radius = CornerRadius::same(10);
             vis.widgets.hovered.bg_fill = pal.field_bg_hover;
-            vis.widgets.hovered.bg_stroke = Stroke::new(1.0, pal.accent);
+            vis.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, pal.accent);
             vis.widgets.hovered.corner_radius = CornerRadius::same(10);
             vis.widgets.active.bg_fill = pal.accent;
             vis.widgets.active.bg_stroke = Stroke::NONE;
@@ -2576,7 +2592,7 @@ impl SettingsWindow {
                         p.rect_stroke(
                             r,
                             CornerRadius::same(18),
-                            Stroke::new(1.0, pal.border),
+                            Stroke::new(1.0_f32, pal.border),
                             StrokeKind::Inside,
                         );
                         p.text(
@@ -2953,6 +2969,7 @@ impl SettingsWindow {
                     );
                     if name_resp.changed() {
                         name_changed = true;
+                        self.studio_name_edited = !self.studio_skin_name.trim().is_empty();
                     }
                 });
                 ui.add_space(10.0);
@@ -3134,7 +3151,7 @@ impl SettingsWindow {
                                             p.circle_stroke(
                                                 r.center(),
                                                 14.25,
-                                                Stroke::new(1.5, pal.accent),
+                                                Stroke::new(1.5_f32, pal.accent),
                                             );
                                         }
                                         draw_mood_emoji(p, r.center(), m);
@@ -3222,15 +3239,14 @@ impl SettingsWindow {
             },
         );
 
-        if do_copy_prompt {
-            if crate::watcher::set_clipboard_text(&SKIN_PROMPT).is_ok() {
+        if do_copy_prompt
+            && crate::watcher::set_clipboard_text(&SKIN_PROMPT).is_ok() {
                 self.set_toast(i18n::tr(
                     lang,
                     "Промпт скопирован в буфер обмена",
                     "Prompt copied to clipboard",
                 ));
             }
-        }
         if do_load_file {
             self.pending_dialog = Some(PendingFileDialog::ImportSkin);
         }
@@ -3238,8 +3254,13 @@ impl SettingsWindow {
             self.apply_studio_skin_name_to_json();
         }
         if json_changed {
-            self.revalidate_studio();
-            self.sync_studio_name_from_json();
+            if self.studio_name_edited && !self.studio_skin_name.trim().is_empty() {
+                self.apply_studio_skin_name_to_json();
+                self.revalidate_studio();
+            } else {
+                self.revalidate_studio();
+                self.sync_studio_name_from_json();
+            }
         }
         if do_save_skin {
             let res = validate_skin_json(&self.studio_json);
@@ -3252,6 +3273,7 @@ impl SettingsWindow {
                         self.skin_thumbs.clear();
                         self.studio_json.clear();
                         self.studio_skin_name.clear();
+                        self.studio_name_edited = false;
                         self.commit_settings();
                         self.bus.send(AppEvent::SkinsUpdated);
                         self.set_toast(i18n::tr(
@@ -4213,12 +4235,48 @@ impl SettingsWindow {
                         } else {
                             match crate::win_monitor::set_system_prtsc_disabled(false) {
                                 Ok(()) => {
+                                    use windows::Win32::UI::Input::KeyboardAndMouse::{
+                                        MOD_CONTROL, MOD_NOREPEAT,
+                                    };
+                                    let main_hwnd = self.bus.main_hwnd();
+                                    let mut reverted = false;
+                                    if crate::screenshot::parse_hotkey(&self.settings.screenshot_hotkey)
+                                        == Some((MOD_NOREPEAT, 0x2C))
+                                    {
+                                        self.settings.screenshot_hotkey = "Alt+Shift+S".to_string();
+                                        let _ = crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_REGION,
+                                            "Alt+Shift+S",
+                                        );
+                                        reverted = true;
+                                    }
+                                    if crate::screenshot::parse_hotkey(
+                                        &self.settings.screenshot_full_hotkey,
+                                    ) == Some((MOD_NOREPEAT | MOD_CONTROL, 0x2C))
+                                    {
+                                        self.settings.screenshot_full_hotkey.clear();
+                                        let _ = crate::screenshot::bind_shortcut(
+                                            main_hwnd,
+                                            crate::screenshot::HOTKEY_ID_FULL,
+                                            "",
+                                        );
+                                        reverted = true;
+                                    }
                                     self.commit_settings();
-                                    self.set_toast(i18n::tr(
-                                        lang,
-                                        "Системное срабатывание PrtSc восстановлено",
-                                        "System PrtSc behavior restored",
-                                    ));
+                                    self.set_toast(if reverted {
+                                        i18n::tr(
+                                            lang,
+                                            "Системный PrtSc восстановлен; хоткей области сброшен на Alt + Shift + S",
+                                            "System PrtSc restored; area hotkey reset to Alt + Shift + S",
+                                        )
+                                    } else {
+                                        i18n::tr(
+                                            lang,
+                                            "Системное срабатывание PrtSc восстановлено",
+                                            "System PrtSc behavior restored",
+                                        )
+                                    });
                                 }
                                 Err(err) => {
                                     self.settings.disable_system_prtsc =
@@ -4813,7 +4871,7 @@ impl SettingsWindow {
                                 p.rect_stroke(
                                     card_r,
                                     0.0,
-                                    Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                                    Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
                                     StrokeKind::Inside,
                                 );
                                 // Crisp 45° diamond pixel tail matching .monitor-preview-hud::after
@@ -4831,11 +4889,11 @@ impl SettingsWindow {
                                 ));
                                 p.line_segment(
                                     [Pos2::new(cx - 6.0, by), Pos2::new(cx, by + 6.0)],
-                                    Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                                    Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
                                 );
                                 p.line_segment(
                                     [Pos2::new(cx, by + 6.0), Pos2::new(cx + 6.0, by)],
-                                    Stroke::new(2.0, Color32::from_rgb(56, 189, 248)),
+                                    Stroke::new(2.0_f32, Color32::from_rgb(56, 189, 248)),
                                 );
 
                                 if rows.is_empty() {
@@ -5074,8 +5132,8 @@ impl SettingsWindow {
                             }
                         }
                     }
-                    if available_drives.len() > 1 && selected_disks.len() < available_drives.len() {
-                        if tg_capsule_btn(
+                    if available_drives.len() > 1 && selected_disks.len() < available_drives.len()
+                        && tg_capsule_btn(
                             ui,
                             pal,
                             i18n::tr(lang, "Выбрать все", "Select all"),
@@ -5087,7 +5145,6 @@ impl SettingsWindow {
                             selected_disks = available_drives.clone();
                             disks_changed = true;
                         }
-                    }
                 });
                 if disks_changed {
                     let ordered: Vec<String> = available_drives
@@ -5723,11 +5780,11 @@ impl SettingsWindow {
                             let is_expanded = self.expanded_branch == Some(def.id);
 
                             let border = if is_expanded {
-                                Stroke::new(1.5, pal.primary)
+                                Stroke::new(1.5_f32, pal.primary)
                             } else if lvl > 0 {
-                                Stroke::new(1.5, pal.primary.gamma_multiply(0.45))
+                                Stroke::new(1.5_f32, pal.primary.gamma_multiply(0.45))
                             } else {
-                                Stroke::new(1.5, pal.border)
+                                Stroke::new(1.5_f32, pal.border)
                             };
 
                             let frame_resp = egui::Frame::NONE
@@ -5924,7 +5981,7 @@ impl SettingsWindow {
                         let lvl = achievements::branch_level(&self.achievements, exp_def.id);
                         egui::Frame::NONE
                             .fill(pal.surface_sunken)
-                            .stroke(Stroke::new(1.0, pal.primary.gamma_multiply(0.5)))
+                            .stroke(Stroke::new(1.0_f32, pal.primary.gamma_multiply(0.5)))
                             .corner_radius(CornerRadius::same(12))
                             .inner_margin(Margin::same(12))
                             .show(ui, |ui| {
@@ -6081,7 +6138,7 @@ impl SettingsWindow {
                             egui::Frame::NONE
                                 .fill(if equipped { pal.accent_soft } else { pal.field_bg })
                                 .stroke(Stroke::new(
-                                    1.2,
+                                    1.2_f32,
                                     if equipped {
                                         pal.primary
                                     } else if unlocked {
@@ -6290,7 +6347,7 @@ impl SettingsWindow {
                             ui.painter().rect_stroke(
                                 pr,
                                 CornerRadius::same(14),
-                                Stroke::new(1.0, pal.border),
+                                Stroke::new(1.0_f32, pal.border),
                                 StrokeKind::Inside,
                             );
                             if let Some(ref tex) = self.wardrobe_tex {
@@ -6364,7 +6421,7 @@ impl SettingsWindow {
 
                             egui::Frame::NONE
                                 .fill(pal.field_bg)
-                                .stroke(Stroke::new(1.0, pal.border))
+                                .stroke(Stroke::new(1.0_f32, pal.border))
                                 .corner_radius(CornerRadius::same(12))
                                 .inner_margin(Margin::same(10))
                                 .show(ui, |ui| {
@@ -6666,8 +6723,8 @@ impl SettingsWindow {
                     }
 
                     if let Some(ref info) = status.info {
-                        if info.has_update {
-                            if info.download_url.is_some() {
+                        if info.has_update
+                            && info.download_url.is_some() {
                                 let release = info.clone();
                                 let inst_lbl = if status.installing {
                                     i18n::tr(lang, "Скачиваю обновление...", "Downloading update...")
@@ -6697,7 +6754,6 @@ impl SettingsWindow {
                                     });
                                 }
                             }
-                        }
                     }
                 });
 
@@ -7045,15 +7101,13 @@ impl SettingsWindow {
                                                     true,
                                                 )
                                                 .clicked()
-                                                {
-                                                    if crate::watcher::set_clipboard_text(url).is_ok() {
+                                                    && crate::watcher::set_clipboard_text(url).is_ok() {
                                                         self.set_toast(i18n::tr(
                                                             lang,
                                                             "Ссылка для iOS скопирована",
                                                             "iOS link copied",
                                                         ));
                                                     }
-                                                }
                                             }
                                             if tg_capsule_btn(
                                                 ui,
@@ -7170,7 +7224,7 @@ impl SettingsWindow {
                                     };
                                     egui::Frame::NONE
                                         .fill(pal.surface_sunken)
-                                        .stroke(Stroke::new(1.0, pal.border))
+                                        .stroke(Stroke::new(1.0_f32, pal.border))
                                         .corner_radius(CornerRadius::same(10))
                                         .inner_margin(Margin::symmetric(14, 8))
                                         .show(ui, |ui| {
@@ -7431,23 +7485,23 @@ fn draw_mood_emoji(p: &egui::Painter, c: Pos2, mood: CompanionMood) {
         CompanionMood::Neutral => {
             p.circle_filled(Pos2::new(c.x - 3.0, c.y - 1.8), 1.3, ink);
             p.circle_filled(Pos2::new(c.x + 3.0, c.y - 1.8), 1.3, ink);
-            p.line_segment([Pos2::new(c.x - 3.2, c.y + 3.0), Pos2::new(c.x + 3.2, c.y + 3.0)], Stroke::new(1.5, ink));
+            p.line_segment([Pos2::new(c.x - 3.2, c.y + 3.0), Pos2::new(c.x + 3.2, c.y + 3.0)], Stroke::new(1.5_f32, ink));
         }
         CompanionMood::Happy => {
             p.circle_filled(Pos2::new(c.x - 3.0, c.y - 2.0), 1.3, ink);
             p.circle_filled(Pos2::new(c.x + 3.0, c.y - 2.0), 1.3, ink);
             p.circle_filled(Pos2::new(c.x - 5.2, c.y + 0.5), 1.6, Color32::from_rgba_unmultiplied(244, 114, 182, 160));
             p.circle_filled(Pos2::new(c.x + 5.2, c.y + 0.5), 1.6, Color32::from_rgba_unmultiplied(244, 114, 182, 160));
-            p.line_segment([Pos2::new(c.x - 3.5, c.y + 1.8), Pos2::new(c.x, c.y + 3.8)], Stroke::new(1.5, ink));
-            p.line_segment([Pos2::new(c.x, c.y + 3.8), Pos2::new(c.x + 3.5, c.y + 1.8)], Stroke::new(1.5, ink));
+            p.line_segment([Pos2::new(c.x - 3.5, c.y + 1.8), Pos2::new(c.x, c.y + 3.8)], Stroke::new(1.5_f32, ink));
+            p.line_segment([Pos2::new(c.x, c.y + 3.8), Pos2::new(c.x + 3.5, c.y + 1.8)], Stroke::new(1.5_f32, ink));
         }
         CompanionMood::Excited => {
             // Star eyes
             let star = Color32::from_rgb(234, 88, 12);
             for dx in [-3.2f32, 3.2] {
                 let ec = Pos2::new(c.x + dx, c.y - 2.0);
-                p.line_segment([Pos2::new(ec.x - 2.2, ec.y), Pos2::new(ec.x + 2.2, ec.y)], Stroke::new(1.4, star));
-                p.line_segment([Pos2::new(ec.x, ec.y - 2.2), Pos2::new(ec.x, ec.y + 2.2)], Stroke::new(1.4, star));
+                p.line_segment([Pos2::new(ec.x - 2.2, ec.y), Pos2::new(ec.x + 2.2, ec.y)], Stroke::new(1.4_f32, star));
+                p.line_segment([Pos2::new(ec.x, ec.y - 2.2), Pos2::new(ec.x, ec.y + 2.2)], Stroke::new(1.4_f32, star));
             }
             p.rect_filled(Rect::from_center_size(Pos2::new(c.x, c.y + 3.2), Vec2::new(6.4, 3.4)), CornerRadius::same(2), ink);
         }
@@ -7457,16 +7511,16 @@ fn draw_mood_emoji(p: &egui::Painter, c: Pos2, mood: CompanionMood) {
             p.circle_filled(Pos2::new(c.x, c.y + 3.0), 2.3, ink);
         }
         CompanionMood::Angry => {
-            p.line_segment([Pos2::new(c.x - 4.6, c.y - 4.0), Pos2::new(c.x - 1.2, c.y - 2.4)], Stroke::new(1.4, ink));
-            p.line_segment([Pos2::new(c.x + 4.6, c.y - 4.0), Pos2::new(c.x + 1.2, c.y - 2.4)], Stroke::new(1.4, ink));
+            p.line_segment([Pos2::new(c.x - 4.6, c.y - 4.0), Pos2::new(c.x - 1.2, c.y - 2.4)], Stroke::new(1.4_f32, ink));
+            p.line_segment([Pos2::new(c.x + 4.6, c.y - 4.0), Pos2::new(c.x + 1.2, c.y - 2.4)], Stroke::new(1.4_f32, ink));
             p.circle_filled(Pos2::new(c.x - 2.8, c.y - 1.2), 1.2, ink);
             p.circle_filled(Pos2::new(c.x + 2.8, c.y - 1.2), 1.2, ink);
-            p.line_segment([Pos2::new(c.x - 3.2, c.y + 3.5), Pos2::new(c.x, c.y + 2.0)], Stroke::new(1.5, ink));
-            p.line_segment([Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.2, c.y + 3.5)], Stroke::new(1.5, ink));
+            p.line_segment([Pos2::new(c.x - 3.2, c.y + 3.5), Pos2::new(c.x, c.y + 2.0)], Stroke::new(1.5_f32, ink));
+            p.line_segment([Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.2, c.y + 3.5)], Stroke::new(1.5_f32, ink));
         }
         CompanionMood::Sleepy => {
-            p.line_segment([Pos2::new(c.x - 4.5, c.y - 1.0), Pos2::new(c.x - 1.3, c.y - 1.0)], Stroke::new(1.4, ink));
-            p.line_segment([Pos2::new(c.x + 1.3, c.y - 1.0), Pos2::new(c.x + 4.5, c.y - 1.0)], Stroke::new(1.4, ink));
+            p.line_segment([Pos2::new(c.x - 4.5, c.y - 1.0), Pos2::new(c.x - 1.3, c.y - 1.0)], Stroke::new(1.4_f32, ink));
+            p.line_segment([Pos2::new(c.x + 1.3, c.y - 1.0), Pos2::new(c.x + 4.5, c.y - 1.0)], Stroke::new(1.4_f32, ink));
             p.circle_filled(Pos2::new(c.x, c.y + 2.8), 1.6, ink);
             p.text(
                 Pos2::new(c.x + 6.5, c.y - 6.0),
@@ -7618,7 +7672,7 @@ fn vk_to_hotkey_name(vk: u32) -> Option<String> {
 
 fn run_pending_file_dialog(
     slot: &'static std::thread::LocalKey<RefCell<Option<Box<SettingsWindow>>>>,
-) {
+) -> bool {
     let task = slot.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return None;
@@ -7628,7 +7682,7 @@ fn run_pending_file_dialog(
         Some((dlg, win.lang(), win.settings.notification_volume))
     });
     let Some((dlg, lang, notif_vol)) = task else {
-        return;
+        return false;
     };
 
     match dlg {
@@ -7637,7 +7691,7 @@ fn run_pending_file_dialog(
                 .add_filter("Pixel Pal Skin (JSON)", &["json"])
                 .pick_file();
             let Some(path) = picked else {
-                return;
+                return false;
             };
             let meta_ok = std::fs::metadata(&path)
                 .map(|m| m.is_file() && m.len() <= 32 * 1024 * 1024);
@@ -7659,7 +7713,7 @@ fn run_pending_file_dialog(
                             }
                         }
                     });
-                    return;
+                    return true;
                 }
                 Err(_) => {
                     slot.with(|cell| {
@@ -7678,7 +7732,7 @@ fn run_pending_file_dialog(
                             }
                         }
                     });
-                    return;
+                    return true;
                 }
                 Ok(true) => {}
             }
@@ -7699,7 +7753,7 @@ fn run_pending_file_dialog(
                         }
                     }
                 });
-                return;
+                return true;
             };
 
             let imported = String::from_utf8(bytes).map_err(|_| {
@@ -7717,6 +7771,7 @@ fn run_pending_file_dialog(
                         match imported {
                             Ok(txt) => {
                                 win.studio_json = txt;
+                                win.studio_name_edited = false;
                                 win.revalidate_studio();
                                 win.sync_studio_name_from_json();
                                 if win.tab != SettingsTab::Studio {
@@ -7735,48 +7790,74 @@ fn run_pending_file_dialog(
                     }
                 }
             });
+            true
         }
         PendingFileDialog::ExportSkinJson { name, id, raw } => {
             let fname = format!("{id}.json");
-            if let Some(path) = rfd::FileDialog::new()
+            let Some(path) = rfd::FileDialog::new()
                 .set_file_name(&fname)
                 .add_filter("Pixel Pal Skin (JSON)", &["json"])
                 .save_file()
-            {
-                let ok = std::fs::write(&path, &raw).is_ok();
-                slot.with(|cell| {
-                    if let Ok(mut guard) = cell.try_borrow_mut() {
-                        if let Some(win) = guard.as_mut() {
-                            if ok {
-                                win.set_toast(match lang {
-                                    Lang::Ru => format!("Скин «{name}» выгружен в .json"),
-                                    Lang::En => format!("Exported «{name}» as .json"),
-                                });
+            else {
+                return false;
+            };
+            let write_res = std::fs::write(&path, &raw);
+            slot.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(win) = guard.as_mut() {
+                        match write_res {
+                            Ok(()) => {
+                                win.set_toast(
+                                    i18n::tr(
+                                        lang,
+                                        "Скин «{name}» выгружен в .json",
+                                        "Exported «{name}» as .json",
+                                    )
+                                    .replace("{name}", &name),
+                                );
                             }
-                            win.dirty = true;
-                            #[cfg(windows)]
-                            unsafe {
-                                let _ = InvalidateRect(win.hwnd, None, false);
+                            Err(err) => {
+                                win.set_toast(
+                                    i18n::tr(
+                                        lang,
+                                        "Не удалось сохранить скин: {err}",
+                                        "Failed to export skin: {err}",
+                                    )
+                                    .replace("{err}", &err.to_string()),
+                                );
                             }
                         }
+                        win.dirty = true;
+                        #[cfg(windows)]
+                        unsafe {
+                            let _ = InvalidateRect(win.hwnd, None, false);
+                        }
                     }
-                });
-            }
+                }
+            });
+            true
         }
         PendingFileDialog::PickNotificationSound => {
+            #[cfg(target_os = "macos")]
+            let (filter_label, filter_exts): (&str, &[&str]) = (
+                "Audio (WAV / MP3 / M4A / FLAC)",
+                &["wav", "mp3", "m4a", "flac", "aiff", "caf"],
+            );
+            #[cfg(not(target_os = "macos"))]
+            let (filter_label, filter_exts): (&str, &[&str]) = (
+                "Audio (WAV / MP3 / M4A / FLAC / WMA)",
+                &["wav", "mp3", "m4a", "flac", "wma", "aiff", "caf"],
+            );
             let picked = rfd::FileDialog::new()
-                .add_filter(
-                    "Audio (WAV / MP3 / M4A / FLAC / WMA)",
-                    &["wav", "mp3", "m4a", "flac", "wma", "aiff", "caf"],
-                )
+                .add_filter(filter_label, filter_exts)
                 .pick_file();
             let Some(path) = picked else {
-                return;
+                return false;
             };
             let path_str = path.to_string_lossy().to_string();
             let res = crate::sound::validate_or_preview_custom_sound(
                 &path_str,
-                notif_vol.max(40).min(100) as u8,
+                notif_vol.clamp(40, 100) as u8,
             );
             slot.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -7807,6 +7888,7 @@ fn run_pending_file_dialog(
                     }
                 }
             });
+            true
         }
     }
 }
@@ -8099,6 +8181,7 @@ unsafe fn panel_proc(
                             }
                         }
                     });
+                    let _ = run_pending_file_dialog(slot);
                 }
             }
             return LRESULT(0);
@@ -8162,6 +8245,9 @@ unsafe fn panel_proc(
                     }
                 }
             });
+            if handled {
+                let _ = run_pending_file_dialog(slot);
+            }
             if handled || (!is_sys && vk != 0x2C) {
                 return LRESULT(0);
             }
@@ -8316,7 +8402,7 @@ fn truncate_text_to_width(
     let mut lo = 0usize;
     let mut hi = chars.len();
     while lo < hi {
-        let mid = (lo + hi + 1) / 2;
+        let mid = (lo + hi).div_ceil(2);
         let candidate = format!("{}…", chars[..mid].iter().collect::<String>());
         if p.layout_no_wrap(candidate, font.clone(), Color32::WHITE)
             .size()
@@ -8354,7 +8440,7 @@ fn markdown_inline_job(text: &str, pal: Palette, size: f32, default_color: Color
     let link_fmt = TextFormat {
         font_id: FontId::proportional(size),
         color: pal.primary,
-        underline: Stroke::new(1.0, pal.primary),
+        underline: Stroke::new(1.0_f32, pal.primary),
         ..Default::default()
     };
 
@@ -8599,6 +8685,7 @@ mod tests {
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
             studio_skin_name: String::new(),
+            studio_name_edited: false,
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -8966,6 +9053,7 @@ mod tests {
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
             studio_skin_name: String::new(),
+            studio_name_edited: false,
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -9111,6 +9199,7 @@ mod tests {
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
             studio_skin_name: String::new(),
+            studio_name_edited: false,
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -9267,6 +9356,7 @@ mod tests {
             wardrobe_stage: PixelStage::new(),
             studio_json: String::new(),
             studio_skin_name: String::new(),
+            studio_name_edited: false,
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,
@@ -9403,6 +9493,7 @@ mod tests {
             wardrobe_stage: PixelStage::new(),
             studio_json: sample_json,
             studio_skin_name: String::new(),
+            studio_name_edited: false,
             studio_mood: CompanionMood::Neutral,
             studio_event: 0,
             studio_variant: 0,

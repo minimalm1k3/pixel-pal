@@ -3994,7 +3994,7 @@ button svg *,
           dismissedBefore++;
           continue;
         }
-        const origIndex = Math.max(0, rawIdx - dismissedBefore);
+        const origIndex = Math.max(0, (typeof b.index === "number" ? b.index : rawIdx) - dismissedBefore);
         const isCopied = !!(b.copied || ((optimisticCopied.get(sig) || 0) > now));
         visibleBubbles.push({ b, origIndex, isCopied });
       }

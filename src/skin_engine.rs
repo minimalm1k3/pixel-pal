@@ -356,8 +356,11 @@ fn compile_sprite_def(
     def: &SpriteDef,
     palette: &HashMap<String, Rgba>,
     mirror_src: Option<&CompiledSprite>,
-) -> Option<CompiledSprite> {
+) -> Result<CompiledSprite, String> {
     if let Some(base) = mirror_src {
+        if base.width <= 0 || base.height <= 0 {
+            return Err("mirrored base sprite has empty dimensions".into());
+        }
         // Share underlying palette and frame buffers via Arc with zero pixel duplication!
         let anchor = [base.width - 1 - base.anchor[0], base.anchor[1]];
         let bounds = SpriteBounds {
@@ -366,7 +369,7 @@ fn compile_sprite_def(
             min_y: base.bounds.min_y,
             max_y: base.bounds.max_y,
         };
-        return Some(CompiledSprite {
+        return Ok(CompiledSprite {
             anchor,
             width: base.width,
             height: base.height,
@@ -378,28 +381,51 @@ fn compile_sprite_def(
         });
     }
 
-    let frames_raw = def.frames.as_ref()?;
+    let frames_raw = def
+        .frames
+        .as_ref()
+        .ok_or_else(|| "sprite is missing frames".to_string())?;
     if frames_raw.is_empty() {
-        return None;
+        return Err("sprite has no frames".into());
     }
     let keys = def.keys.as_ref();
     let first_key = if frames_raw.contains_key("base") {
         "base".to_string()
     } else {
-        frames_raw.keys().next()?.clone()
+        frames_raw
+            .keys()
+            .next()
+            .ok_or_else(|| "sprite has no frames".to_string())?
+            .clone()
     };
-    let first_rows = frames_raw.get(&first_key)?;
+    let first_rows = frames_raw
+        .get(&first_key)
+        .ok_or_else(|| format!("sprite is missing primary frame \"{first_key}\""))?;
+    if first_rows.is_empty() {
+        return Err(format!("sprite frame \"{first_key}\" has no rows"));
+    }
     let height = first_rows.len() as i32;
     let width = first_rows.first().map(|r| r.chars().count()).unwrap_or(0) as i32;
+    if width <= 0 || height <= 0 {
+        return Err(format!(
+            "sprite frame \"{first_key}\" has empty dimensions {width}x{height}"
+        ));
+    }
     let anchor = def.anchor.unwrap_or([width / 2, height / 2]);
 
     let mut local_palette: Vec<Rgba> = vec![Rgba::TRANSPARENT];
     let mut color_to_idx: HashMap<Rgba, u8> = HashMap::new();
     let mut compiled_frames = HashMap::new();
     for (fk, rows) in frames_raw {
+        if rows.is_empty() {
+            return Err(format!("sprite frame \"{fk}\" has no rows"));
+        }
         let fh = rows.len() as i32;
         let fw = rows.first().map(|r| r.chars().count()).unwrap_or(0) as i32;
-        let mut indices = vec![0u8; (fw.max(0) as usize) * (fh.max(0) as usize)];
+        if fw <= 0 || fh <= 0 {
+            return Err(format!("sprite frame \"{fk}\" has empty dimensions {fw}x{fh}"));
+        }
+        let mut indices = vec![0u8; (fw as usize) * (fh as usize)];
         for (y, row) in rows.iter().enumerate() {
             for (x, ch) in row.chars().enumerate() {
                 if (x as i32) >= fw || ch == '.' || ch == ' ' {
@@ -461,7 +487,7 @@ fn compile_sprite_def(
             max_y: (height - 1).max(0),
         });
 
-    Some(CompiledSprite {
+    Ok(CompiledSprite {
         anchor,
         width,
         height,
@@ -517,14 +543,28 @@ fn compute_bounds(frame: &CompiledFrame) -> SpriteBounds {
 
 impl CompiledSkin {
     pub fn compile(skin: Arc<SkinJson>) -> Self {
+        Self::compile_inner(skin, false).expect("non-strict CompiledSkin::compile never fails")
+    }
+
+    pub fn try_compile(skin: Arc<SkinJson>) -> Result<Self, String> {
+        Self::compile_inner(skin, true)
+    }
+
+    fn compile_inner(skin: Arc<SkinJson>, strict: bool) -> Result<Self, String> {
         let palette = build_palette(&skin);
         let mut sprites = HashMap::new();
 
         // First pass: non-mirror sprites
         for (name, def) in &skin.sprites {
             if def.mirror.is_none() {
-                if let Some(cs) = compile_sprite_def(def, &palette, None) {
-                    sprites.insert(name.clone(), cs);
+                match compile_sprite_def(def, &palette, None) {
+                    Ok(cs) => {
+                        sprites.insert(name.clone(), cs);
+                    }
+                    Err(e) if strict => {
+                        return Err(format!("Failed to compile sprite \"{name}\": {e}"));
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -532,9 +572,19 @@ impl CompiledSkin {
         for (name, def) in &skin.sprites {
             if let Some(ref target) = def.mirror {
                 if let Some(base) = sprites.get(target) {
-                    if let Some(cs) = compile_sprite_def(def, &palette, Some(base)) {
-                        sprites.insert(name.clone(), cs);
+                    match compile_sprite_def(def, &palette, Some(base)) {
+                        Ok(cs) => {
+                            sprites.insert(name.clone(), cs);
+                        }
+                        Err(e) if strict => {
+                            return Err(format!("Failed to compile mirrored sprite \"{name}\": {e}"));
+                        }
+                        Err(_) => {}
                     }
+                } else if strict {
+                    return Err(format!(
+                        "Mirrored sprite \"{name}\" references missing sprite \"{target}\""
+                    ));
                 }
             }
         }
@@ -542,7 +592,7 @@ impl CompiledSkin {
         // Compile fallback activity props & accessory sprites tinted with this skin's palette
         let mut props = HashMap::new();
         for (&pname, def) in DEFAULT_ACTIVITY_SPRITES.iter().chain(ACCESSORY_SPRITES.iter()) {
-            if let Some(cs) = compile_sprite_def(def, &palette, None) {
+            if let Ok(cs) = compile_sprite_def(def, &palette, None) {
                 props.insert(pname.to_string(), cs);
             }
         }
@@ -551,6 +601,20 @@ impl CompiledSkin {
             .face_base
             .clone()
             .unwrap_or_else(|| "faceBase".to_string());
+        if strict {
+            let fb = sprites.get(&face_base_name).ok_or_else(|| {
+                format!("Missing or empty faceBase sprite \"{face_base_name}\"")
+            })?;
+            let frame = fb.frame("base").ok_or_else(|| {
+                format!("faceBase sprite \"{face_base_name}\" is missing a valid \"base\" frame")
+            })?;
+            if frame.width <= 0 || frame.height <= 0 {
+                return Err(format!(
+                    "faceBase sprite \"{face_base_name}\" has empty \"base\" frame ({}x{})",
+                    frame.width, frame.height
+                ));
+            }
+        }
         let mouth_name = skin.mouth.clone().unwrap_or_else(|| "mouth".to_string());
         let eye_offset = skin
             .layout
@@ -588,6 +652,9 @@ impl CompiledSkin {
             .get(&face_base_name)
             .and_then(|fb| {
                 let frame = fb.frame("base")?;
+                if frame.height <= 0 || frame.width <= 0 {
+                    return None;
+                }
                 let y0 = (fb.bounds.min_y + (fb.bounds.max_y - fb.bounds.min_y) * 58 / 100)
                     .clamp(0, frame.height - 1);
                 let y1 = (fb.bounds.min_y + (fb.bounds.max_y - fb.bounds.min_y) * 85 / 100)
@@ -634,7 +701,7 @@ impl CompiledSkin {
         let mut motion = skin.motion.clone().unwrap_or_default();
         motion.check(&skin);
         let skin_meta = Arc::new(SkinMeta::from_skin(&skin));
-        Self {
+        Ok(Self {
             motion,
             skin: skin_meta,
             sprites,
@@ -651,7 +718,7 @@ impl CompiledSkin {
             attach_hand_right,
             attach_hand_left,
             attach_back,
-        }
+        })
     }
 
     pub fn get_prop(&self, name: &str) -> Option<&CompiledSprite> {
@@ -777,7 +844,7 @@ impl PixelStage {
             let mut slice_shift = 0;
             if use_glitch {
                 let band = (r / 6) as f32;
-                let hash = (band * 12.9898 + glitch_tick * 78.233).sin() * 43758.5453;
+                let hash = (band * 12.9898 + glitch_tick * 78.233).sin() * 43_758.547;
                 let frac = hash - hash.floor();
                 if frac > 0.72 {
                     slice_shift = ((frac - 0.86) * 24.0 * glitch_level).round() as i32;
@@ -1494,7 +1561,11 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         0.0
     };
 
-    if state.docked_floor {
+    let pose_angle = state.animation.map_or(0.0, |a| a.pose.angle);
+    let is_upright = pose_angle.abs() < 0.01 && state.trick_flip_progress.abs() < 0.01;
+    let clamp_docked_floor = state.docked_floor && is_upright;
+
+    if clamp_docked_floor {
         stage.clip_max_y = foot_floor_y.clamp(0, STAGE_H as i32);
     }
 
@@ -1821,8 +1892,10 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         };
 
         if show_pl {
-            let (plx, ply) = compute_pos(eye_l.unwrap(), eye_lx, false, spec_l);
-            stage.draw_sprite(pupil_l, pupil_size, plx, ply, None, body_alpha, 0.0, vfx_time);
+            if let Some(el) = eye_l {
+                let (plx, ply) = compute_pos(el, eye_lx, false, spec_l);
+                stage.draw_sprite(pupil_l, pupil_size, plx, ply, None, body_alpha, 0.0, vfx_time);
+            }
         }
         if show_pr {
             if let (Some(er), Some(pr)) = (eye_r, pupil_r) {
@@ -1873,7 +1946,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     stage.draw_sprite(mouth, mouth_frame, mouth_x, mouth_y, None, body_alpha, 0.0, vfx_time);
 
     // 4. Reactive eyewear (activity glasses override Eyes slot)
-    let frame_key = if state.anim_frame % 2 == 0 { "a" } else { "b" };
+    let frame_key = if state.anim_frame.is_multiple_of(2) { "a" } else { "b" };
     if !state.is_cleaning {
         if let (Some(el), Some(er)) = (eye_l, eye_r) {
             if act == "watching" || state.is_watching {
@@ -2497,7 +2570,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     if state.mood == CompanionMood::Heart || state.petting_level > 0.25 {
         for i in 0..3 {
             let th = (vfx_time * 0.95 + i as f32 * 0.33).fract();
-            let hx = (cx as f32 + (i as i32 - 1) as f32 * 32.0 + (th * std::f32::consts::TAU + i as f32).sin() * 5.0).round() as i32;
+            let hx = (cx as f32 + (i - 1) as f32 * 32.0 + (th * std::f32::consts::TAU + i as f32).sin() * 5.0).round() as i32;
             let hy = ((body_top + 4) as f32 - th * 24.0).round() as i32;
             let ha = (th * std::f32::consts::PI).sin() * state.petting_level.max(0.75);
             if i == 1 {
@@ -2583,22 +2656,13 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
 
     if use_char_layer {
         if flip_upside_down {
-            // Invert the entire character layer vertically around `cy` so eyes, mouth, hats & glasses flip together!
-            let mut flipped = vec![Rgba::TRANSPARENT; STAGE_W * STAGE_H];
-            for y in 0..STAGE_H as i32 {
-                let dy = 2 * cy - y;
-                if !(0..STAGE_H as i32).contains(&dy) {
-                    continue;
-                }
-                let src_row = y as usize * STAGE_W;
-                let dst_row = dy as usize * STAGE_W;
-                flipped[dst_row..dst_row + STAGE_W].copy_from_slice(&stage.pixels[src_row..src_row + STAGE_W]);
-            }
-            stage.pixels.copy_from_slice(&flipped);
+            // Invert the entire character layer vertically around `cy` in-place (zero allocation)
+            // so eyes, mouth, hats & glasses flip together!
+            flip_rows_vertical_in_place(&mut stage.pixels, STAGE_W, STAGE_H, cy);
         }
         std::mem::swap(&mut stage.layer, &mut stage.pixels);
         if let Some(anim) = state.animation {
-            anim.composite(stage, compiled, cx, cy, vfx_time, state.docked_floor);
+            anim.composite(stage, compiled, cx, cy, vfx_time, clamp_docked_floor);
         } else {
             for y in 0..STAGE_H as i32 {
                 let row_off = y as usize * STAGE_W;
@@ -2628,7 +2692,7 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
     let (anim_ox, anim_oy) = state.animation.map_or((0, 0), |anim| {
         let ox = (anim.pose.dx + anim.pose.tilt * 8.0).round() as i32;
         let raw_oy = (anim.pose.dy + anim.pose.squash * 4.0).round() as i32;
-        let oy = if state.docked_floor { raw_oy.min(0) } else { raw_oy };
+        let oy = if clamp_docked_floor { raw_oy.min(0) } else { raw_oy };
         (ox, oy)
     });
 
@@ -2658,20 +2722,74 @@ pub fn render_skin(stage: &mut PixelStage, compiled: &CompiledSkin, state: &Rend
         }
     }
 
-    // 8. Front part of aura (in front of pet & props, tracking motion offset cohesively)
+    // 8. Front part of aura (in front of pet & props, tracking motion offset & rotation cohesively)
     if let Some(ref aura_id) = state.equipped.aura {
-        draw_aura_front(
-            stage,
-            compiled,
-            state,
-            aura_id,
-            cx + anim_ox,
-            cy + anim_oy,
-            body_left + anim_ox,
-            body_top + anim_oy,
-            body_right + anim_ox,
-            body_bottom + anim_oy,
-        );
+        if pose_angle.abs() >= 0.5_f32.to_radians() {
+            stage.layer.resize(STAGE_W * STAGE_H, Rgba::TRANSPARENT);
+            std::mem::swap(&mut stage.layer, &mut stage.pixels);
+            stage.pixels.fill(Rgba::TRANSPARENT);
+            draw_aura_front(
+                stage,
+                compiled,
+                state,
+                aura_id,
+                cx,
+                cy,
+                body_left,
+                body_top,
+                body_right,
+                body_bottom,
+            );
+            std::mem::swap(&mut stage.layer, &mut stage.pixels);
+            let (sin_a, cos_a) = pose_angle.sin_cos();
+            let pcx = cx as f32;
+            let pcy = cy as f32;
+            for y in 0..STAGE_H as i32 {
+                let dy_rot = (y - anim_oy) as f32 - pcy;
+                for x in 0..STAGE_W as i32 {
+                    let dx_rot = (x - anim_ox) as f32 - pcx;
+                    let ix = (pcx + dx_rot * cos_a + dy_rot * sin_a).round() as i32;
+                    let iy = (pcy - dx_rot * sin_a + dy_rot * cos_a).round() as i32;
+                    if !(0..STAGE_W as i32).contains(&ix) || !(0..STAGE_H as i32).contains(&iy) {
+                        continue;
+                    }
+                    let col = stage.layer[iy as usize * STAGE_W + ix as usize];
+                    if col.3 != 0 {
+                        stage.blend_px(x, y, col);
+                    }
+                }
+            }
+        } else {
+            draw_aura_front(
+                stage,
+                compiled,
+                state,
+                aura_id,
+                cx + anim_ox,
+                cy + anim_oy,
+                body_left + anim_ox,
+                body_top + anim_oy,
+                body_right + anim_ox,
+                body_bottom + anim_oy,
+            );
+        }
+    }
+}
+
+/// Flips `pixels` vertically around row `cy` in-place (mapping row `y` <-> `2 * cy - y`,
+/// clearing rows whose reflection falls outside `0..height`) with zero heap allocations.
+fn flip_rows_vertical_in_place(pixels: &mut [Rgba], width: usize, height: usize, cy: i32) {
+    let h = height as i32;
+    for y in 0..h {
+        let dy = 2 * cy - y;
+        if !(0..h).contains(&dy) {
+            let row = y as usize * width;
+            pixels[row..row + width].fill(Rgba::TRANSPARENT);
+        } else if y < dy {
+            let (first, second) = pixels.split_at_mut(dy as usize * width);
+            let row_y = y as usize * width;
+            first[row_y..row_y + width].swap_with_slice(&mut second[..width]);
+        }
     }
 }
 
@@ -2910,7 +3028,7 @@ fn draw_aura_back(
                         let fade = (1.0 - k as f32 / tail as f32) * (if is_ai { 0.95 } else { 0.78 }) * alpha;
                         let col = if k == 0 {
                             Rgba(0x86, 0xef, 0xac, 255).with_alpha(fade)
-                        } else if (i + k as usize) % 3 == 0 {
+                        } else if (i + k as usize).is_multiple_of(3) {
                             Rgba(0x22, 0xd3, 0xee, 255).with_alpha(fade)
                         } else {
                             Rgba(0x22, 0xc5, 0x5e, 255).with_alpha(fade)
@@ -3131,7 +3249,7 @@ fn draw_aura_front(
             let mut idx = 0usize;
             let wave = (t * 3.5) as usize;
             let mut draw_bulb = |bx: i32, by: i32, i: usize| {
-                let bright = (i + wave) % 2 == 0;
+                let bright = (i + wave).is_multiple_of(2);
                 let base = bulbs[i % bulbs.len()];
                 let a = if bright { 0.98 } else { 0.45 } * alpha;
                 if bright {
@@ -3414,7 +3532,7 @@ mod tests {
             let sheet_h = rows * STAGE_H;
             let mut rgba = vec![0u8; sheet_w * sheet_h * 4];
             // Dark slate background for easy visual inspection
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px[0] = 24; px[1] = 32; px[2] = 46; px[3] = 255;
             }
             for (r, (_sid, comp)) in skins.iter().enumerate() {
@@ -3498,7 +3616,7 @@ mod tests {
                 let sw = cols * STAGE_W;
                 let sh = rows * STAGE_H;
                 let mut rgba = vec![0u8; sw * sh * 4];
-                for px in rgba.chunks_exact_mut(4) {
+                for px in rgba.as_chunks_mut::<4>().0 {
                     px[0] = 24; px[1] = 32; px[2] = 46; px[3] = 255;
                 }
                 let mut stg = PixelStage::new();
@@ -3634,7 +3752,7 @@ mod tests {
             let sw = cols * STAGE_W;
             let sh = rows * STAGE_H;
             let mut rgba = vec![0u8; sw * sh * 4];
-            for px in rgba.chunks_exact_mut(4) {
+            for px in rgba.as_chunks_mut::<4>().0 {
                 px[0] = 20; px[1] = 27; px[2] = 40; px[3] = 255;
             }
             for (r, comp) in demo_skins.iter().enumerate() {
@@ -3689,7 +3807,7 @@ mod tests {
         custom.fill_rect(10, 10, 20, 20, Rgba(255, 80, 40, 255));
         let scaled = custom.to_rgba_scaled(128, 96);
         assert_eq!(scaled.len(), 128 * 96 * 4);
-        assert!(scaled.chunks_exact(4).any(|px| px[0] == 255 && px[3] == 255));
+        assert!(scaled.as_chunks::<4>().0.iter().any(|px| px[0] == 255 && px[3] == 255));
     }
 
     #[test]
@@ -3762,5 +3880,56 @@ mod tests {
             max_alpha < 80,
             "vanish trick must fade eyewear, headphones & props too (got max_alpha={max_alpha})"
         );
+    }
+
+    #[test]
+    fn empty_face_base_frame_returns_err_without_panicking() {
+        let bad_json = r##"{
+            "id": "corrupt-empty",
+            "name": "Corrupt Empty",
+            "colors": { "body": "#7dd3fc" },
+            "sprites": {
+                "faceBase": {
+                    "keys": { "b": "body" },
+                    "frames": { "base": [] }
+                }
+            }
+        }"##;
+        let skin: SkinJson = serde_json::from_str(bad_json).expect("JSON syntax parses");
+        let res = CompiledSkin::try_compile(Arc::new(skin.clone()));
+        assert!(res.is_err(), "try_compile must reject empty base frame without panicking");
+
+        // Non-strict compile must also never panic on corrupt empty frames.
+        let _compiled = CompiledSkin::compile(Arc::new(skin));
+
+        // validate_skin_json must also reject empty base frame cleanly.
+        let val = crate::skins::validate_skin_json(bad_json);
+        assert!(!val.valid, "validate_skin_json must reject empty base frame");
+    }
+
+    #[test]
+    fn in_place_vertical_flip_matches_out_of_place_reference() {
+        let w = 16usize;
+        let h = 24usize;
+        let mut src = vec![Rgba::TRANSPARENT; w * h];
+        for y in 0..h {
+            for x in 0..w {
+                src[y * w + x] = Rgba(x as u8 * 10, y as u8 * 10, 128, 255);
+            }
+        }
+        for cy in [-5, 0, 7, 12, 18, 23, 30] {
+            let mut expected = vec![Rgba::TRANSPARENT; w * h];
+            for y in 0..h as i32 {
+                let dy = 2 * cy - y;
+                if (0..h as i32).contains(&dy) {
+                    let s = y as usize * w;
+                    let d = dy as usize * w;
+                    expected[d..d + w].copy_from_slice(&src[s..s + w]);
+                }
+            }
+            let mut actual = src.clone();
+            flip_rows_vertical_in_place(&mut actual, w, h, cy);
+            assert_eq!(actual, expected, "in-place flip mismatch for cy={cy}");
+        }
     }
 }
