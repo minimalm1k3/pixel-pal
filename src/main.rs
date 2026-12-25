@@ -9,6 +9,7 @@ mod activity_sprites;
 mod audio_beat;
 mod companion;
 mod clip_slots;
+mod clip_spool;
 mod motion;
 mod parachute;
 mod cursor_finder;

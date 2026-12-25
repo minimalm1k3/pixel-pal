@@ -43,12 +43,19 @@ use crate::storage::AppSettings;
 
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const CF_DIBV5: u32 = 17;
+const MAX_CLIP_UTF16_UNITS: usize = 65_536;
 
 static SELF_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
 
 /// Lets other modules mark a clipboard write as ours so the clipboard helper ignores it.
 pub fn mark_self_clipboard_change(seq: u32) {
     SELF_CLIP_SEQ.store(seq, Ordering::Relaxed);
+}
+
+/// Marks the current OS clipboard sequence number as written by Pixel Pal itself.
+pub fn mark_current_clipboard_as_self() {
+    SELF_CLIP_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::Relaxed);
 }
 
 /// Copy UTF-8 text to the Windows clipboard reliably without triggering our own clipboard watcher.
@@ -124,10 +131,14 @@ pub struct ClipboardReactionPayload {
     pub detail: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ClipboardHistoryPayload {
-    pub text: String,
+#[derive(Clone, Debug)]
+pub enum ClipboardHistoryPayload {
+    Text(String),
+    Image {
+        width: u32,
+        height: u32,
+        bgra: Vec<u8>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -244,8 +255,239 @@ fn scan_watched_processes() -> HashSet<String> {
 }
 
 enum ClipboardSnapshot {
-    Text { text: String, total_chars: usize, word_count: usize },
-    Image { width: u32, height: u32 },
+    Text {
+        text: String,
+        total_chars: usize,
+        word_count: usize,
+    },
+    Image {
+        width: u32,
+        height: u32,
+        bgra: Option<Vec<u8>>,
+    },
+}
+
+fn extract_masked_channel(word: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let max_val = mask >> shift;
+    if max_val == 0 {
+        return 0;
+    }
+    let raw = (word & mask) >> shift;
+    if max_val == 255 {
+        raw as u8
+    } else {
+        ((raw as u64 * 255 + (max_val as u64) / 2) / (max_val as u64)).min(255) as u8
+    }
+}
+
+/// Safely parses a Windows `CF_DIB` or `CF_DIBV5` byte buffer into top-down 32-bit BGRA pixels.
+/// Handles 32-bit (`BI_RGB` & `BI_BITFIELDS`, 40-byte / V4 108-byte / V5 124-byte headers),
+/// 24-bit (`BI_RGB` with 4-byte row padding), bottom-up & top-down orientation, and opaque
+/// zero-alpha fixup. Never reads outside `dib`.
+pub fn parse_dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if dib.len() < 40 {
+        return None;
+    }
+    let bi_size = u32::from_le_bytes(dib[0..4].try_into().ok()?) as usize;
+    if bi_size < 40 || bi_size > dib.len() {
+        return None;
+    }
+    let bi_width = i32::from_le_bytes(dib[4..8].try_into().ok()?);
+    let bi_height = i32::from_le_bytes(dib[8..12].try_into().ok()?);
+    if bi_width <= 0 || bi_height == 0 {
+        return None;
+    }
+    let w = bi_width as u32;
+    let h = bi_height.unsigned_abs();
+    let top_down = bi_height < 0;
+    if !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
+        return None;
+    }
+    let total_pixels = (w as u64).checked_mul(h as u64)?;
+    if total_pixels > 36_000_000 {
+        return None;
+    }
+
+    let bi_bit_count = u16::from_le_bytes(dib[14..16].try_into().ok()?);
+    let bi_compression = u32::from_le_bytes(dib[16..20].try_into().ok()?);
+    let bi_clr_used = u32::from_le_bytes(dib[32..36].try_into().ok()?) as usize;
+    let palette_bytes = bi_clr_used.checked_mul(4)?;
+
+    let wi = w as usize;
+    let hi = h as usize;
+    let dst_stride = wi.checked_mul(4)?;
+    let out_len = dst_stride.checked_mul(hi)?;
+
+    match bi_bit_count {
+        32 => {
+            if bi_compression != 0 && bi_compression != 3 {
+                return None;
+            }
+            let (pixel_offset, r_mask, g_mask, b_mask, a_mask, has_alpha_mask) =
+                if bi_compression == 3 {
+                    // BI_BITFIELDS: for 40-byte BITMAPINFOHEADER, 3 DWORD masks follow header.
+                    // For V2/V3/V4/V5 headers (biSize >= 52), masks live inside the header at 40..56.
+                    if dib.len() < 52 {
+                        return None;
+                    }
+                    let rm = u32::from_le_bytes(dib[40..44].try_into().ok()?);
+                    let gm = u32::from_le_bytes(dib[44..48].try_into().ok()?);
+                    let bm = u32::from_le_bytes(dib[48..52].try_into().ok()?);
+                    let (off, am) = if bi_size == 40 {
+                        (52usize.checked_add(palette_bytes)?, 0u32)
+                    } else {
+                        let am = if bi_size >= 56 && dib.len() >= 56 {
+                            u32::from_le_bytes(dib[52..56].try_into().ok()?)
+                        } else {
+                            0
+                        };
+                        (bi_size.checked_add(palette_bytes)?, am)
+                    };
+                    (off, rm, gm, bm, am, am != 0)
+                } else {
+                    (
+                        bi_size.checked_add(palette_bytes)?,
+                        0x00FF_0000,
+                        0x0000_FF00,
+                        0x0000_00FF,
+                        0xFF00_0000,
+                        true,
+                    )
+                };
+
+            let src_end = pixel_offset.checked_add(out_len)?;
+            if src_end > dib.len() {
+                return None;
+            }
+            let pixels = &dib[pixel_offset..src_end];
+            let mut bgra = vec![0u8; out_len];
+
+            let standard_bgra =
+                r_mask == 0x00FF_0000 && g_mask == 0x0000_FF00 && b_mask == 0x0000_00FF
+                    && (!has_alpha_mask || a_mask == 0xFF00_0000);
+
+            let mut any_nonzero_alpha = false;
+            for y in 0..hi {
+                let dst_y = if top_down { y } else { hi - 1 - y };
+                let src_row = &pixels[y * dst_stride..(y + 1) * dst_stride];
+                let dst_row = &mut bgra[dst_y * dst_stride..(dst_y + 1) * dst_stride];
+                if standard_bgra {
+                    dst_row.copy_from_slice(src_row);
+                    if !has_alpha_mask {
+                        for px in dst_row.chunks_exact_mut(4) {
+                            px[3] = 255;
+                        }
+                        any_nonzero_alpha = true;
+                    } else if !any_nonzero_alpha {
+                        any_nonzero_alpha = dst_row.chunks_exact(4).any(|p| p[3] != 0);
+                    }
+                } else {
+                    for (spx, dpx) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                        let word = u32::from_le_bytes([spx[0], spx[1], spx[2], spx[3]]);
+                        dpx[0] = extract_masked_channel(word, b_mask);
+                        dpx[1] = extract_masked_channel(word, g_mask);
+                        dpx[2] = extract_masked_channel(word, r_mask);
+                        let a = if has_alpha_mask {
+                            extract_masked_channel(word, a_mask)
+                        } else {
+                            255
+                        };
+                        dpx[3] = a;
+                        if a != 0 {
+                            any_nonzero_alpha = true;
+                        }
+                    }
+                }
+            }
+            if !any_nonzero_alpha {
+                for px in bgra.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            }
+            Some((w, h, bgra))
+        }
+        24 => {
+            if bi_compression != 0 {
+                return None;
+            }
+            let pixel_offset = bi_size.checked_add(palette_bytes)?;
+            let src_stride = wi.checked_mul(3)?.checked_add(3)? & !3;
+            let src_len = src_stride.checked_mul(hi)?;
+            let src_end = pixel_offset.checked_add(src_len)?;
+            if src_end > dib.len() {
+                return None;
+            }
+            let pixels = &dib[pixel_offset..src_end];
+            let mut bgra = vec![0u8; out_len];
+            for y in 0..hi {
+                let dst_y = if top_down { y } else { hi - 1 - y };
+                let src_row = &pixels[y * src_stride..y * src_stride + wi * 3];
+                let dst_row = &mut bgra[dst_y * dst_stride..(dst_y + 1) * dst_stride];
+                for (spx, dpx) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                    dpx[0] = spx[0];
+                    dpx[1] = spx[1];
+                    dpx[2] = spx[2];
+                    dpx[3] = 255;
+                }
+            }
+            Some((w, h, bgra))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn read_dib_format_from_clipboard(format: u32) -> Option<ClipboardSnapshot> {
+    unsafe {
+        if IsClipboardFormatAvailable(format).is_err() {
+            return None;
+        }
+        let handle = GetClipboardData(format).ok()?;
+        let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+        let byte_size = GlobalSize(hmem);
+        if byte_size < 40 {
+            return None;
+        }
+        let ptr = GlobalLock(hmem) as *const u8;
+        if ptr.is_null() {
+            return None;
+        }
+        let slice = std::slice::from_raw_parts(ptr, byte_size);
+        let parsed = parse_dib_to_bgra(slice);
+        let fallback_dims = if parsed.is_none() {
+            let bi_size = u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]);
+            let bi_width = i32::from_le_bytes([slice[4], slice[5], slice[6], slice[7]]);
+            let bi_height = i32::from_le_bytes([slice[8], slice[9], slice[10], slice[11]]);
+            let w = bi_width.unsigned_abs();
+            let h = bi_height.unsigned_abs();
+            if bi_size >= 40 && w >= 16 && h >= 16 && w <= 20_000 && h <= 20_000 {
+                Some((w, h))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = GlobalUnlock(hmem);
+
+        if let Some((width, height, bgra)) = parsed {
+            Some(ClipboardSnapshot::Image {
+                width,
+                height,
+                bgra: Some(bgra),
+            })
+        } else {
+            fallback_dims.map(|(width, height)| ClipboardSnapshot::Image {
+                width,
+                height,
+                bgra: None,
+            })
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -255,14 +497,14 @@ fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
             return None;
         }
         let result = (|| -> Option<ClipboardSnapshot> {
-            // 1. Text content (prefer text when present)
+            // 1. Text content (prefer text when present; read up to 64K UTF-16 code units = 128 KB)
             if IsClipboardFormatAvailable(CF_UNICODETEXT).is_ok() {
                 if let Ok(handle) = GetClipboardData(CF_UNICODETEXT) {
                     let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
                     let byte_size = GlobalSize(hmem);
                     let ptr = GlobalLock(hmem) as *const u16;
                     if !ptr.is_null() {
-                        let max_units = (byte_size / 2).min(32_768);
+                        let max_units = (byte_size / 2).min(MAX_CLIP_UTF16_UNITS);
                         let mut sample = Vec::with_capacity(max_units.min(4096));
                         let mut total_chars = 0usize;
                         let mut word_count = 0usize;
@@ -273,9 +515,7 @@ fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
                                 break;
                             }
                             total_chars += 1;
-                            if sample.len() < 4096 {
-                                sample.push(ch);
-                            }
+                            sample.push(ch);
                             let is_ws = ch == 0x20 || ch == 0x09 || ch == 0x0A || ch == 0x0D;
                             if is_ws {
                                 in_word = false;
@@ -286,8 +526,8 @@ fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
                         }
                         let _ = GlobalUnlock(hmem);
                         if total_chars > 0 {
-                            let text = String::from_utf16_lossy(&sample).trim().to_string();
-                            if !text.is_empty() {
+                            let text = String::from_utf16_lossy(&sample);
+                            if !text.trim().is_empty() {
                                 return Some(ClipboardSnapshot::Text {
                                     text,
                                     total_chars,
@@ -299,25 +539,14 @@ fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
                 }
             }
 
-            // 2. Screenshot / Bitmap image in clipboard (read only 40-byte BITMAPINFOHEADER)
-            if IsClipboardFormatAvailable(CF_DIB).is_ok() {
-                if let Ok(handle) = GetClipboardData(CF_DIB) {
-                    let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
-                    if GlobalSize(hmem) >= 40 {
-                        let ptr = GlobalLock(hmem) as *const u8;
-                        if !ptr.is_null() {
-                            let bi_size = u32::from_le_bytes(std::ptr::read_unaligned(ptr as *const [u8; 4]));
-                            let bi_width = i32::from_le_bytes(std::ptr::read_unaligned(ptr.add(4) as *const [u8; 4]));
-                            let bi_height = i32::from_le_bytes(std::ptr::read_unaligned(ptr.add(8) as *const [u8; 4]));
-                            let _ = GlobalUnlock(hmem);
-                            let w = bi_width.unsigned_abs();
-                            let h = bi_height.unsigned_abs();
-                            if bi_size >= 40 && w >= 16 && h >= 16 && w <= 20_000 && h <= 20_000 {
-                                return Some(ClipboardSnapshot::Image { width: w, height: h });
-                            }
-                        }
-                    }
+            // 2. Screenshot / Bitmap image in clipboard (prefer CF_DIBV5 for alpha, fall back to CF_DIB)
+            if let Some(img) = read_dib_format_from_clipboard(CF_DIBV5) {
+                if matches!(img, ClipboardSnapshot::Image { bgra: Some(_), .. }) {
+                    return Some(img);
                 }
+            }
+            if let Some(img) = read_dib_format_from_clipboard(CF_DIB) {
+                return Some(img);
             }
 
             None
@@ -951,7 +1180,7 @@ fn parse_base64(trimmed: &str) -> Option<ClipboardReactionPayload> {
 
 fn parse_clipboard_reaction(snapshot: ClipboardSnapshot) -> Option<ClipboardReactionPayload> {
     match snapshot {
-        ClipboardSnapshot::Image { width, height } => Some(make_clip(
+        ClipboardSnapshot::Image { width, height, .. } => Some(make_clip(
             "image",
             "",
             format!("{width} × {height} px"),
@@ -1235,14 +1464,30 @@ pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
                 last_clip_seq = seq;
                 if seq == SELF_CLIP_SEQ.load(Ordering::Relaxed) {
                     // Ignore our own Copy button writes
-                } else if let Some(snap) = read_clipboard_snapshot() {
-                    if let ClipboardSnapshot::Text { ref text, .. } = snap {
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() && detect_secret(trimmed).is_none() {
-                            let entry: String = trimmed.chars().take(400).collect();
-                            bus.send(AppEvent::ClipboardHistoryAdd(ClipboardHistoryPayload {
-                                text: entry,
-                            }));
+                } else if let Some(mut snap) = read_clipboard_snapshot() {
+                    match &mut snap {
+                        ClipboardSnapshot::Text { ref text, .. } => {
+                            let trimmed = text.trim();
+                            if !trimmed.is_empty() && detect_secret(trimmed).is_none() {
+                                bus.send(AppEvent::ClipboardHistoryAdd(
+                                    ClipboardHistoryPayload::Text(text.clone()),
+                                ));
+                            }
+                        }
+                        ClipboardSnapshot::Image {
+                            width,
+                            height,
+                            ref mut bgra,
+                        } => {
+                            if let Some(pixels) = bgra.take() {
+                                bus.send(AppEvent::ClipboardHistoryAdd(
+                                    ClipboardHistoryPayload::Image {
+                                        width: *width,
+                                        height: *height,
+                                        bgra: pixels,
+                                    },
+                                ));
+                            }
                         }
                     }
                     if clipboard_enabled && !dnd {
@@ -1417,3 +1662,110 @@ pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
 
 #[cfg(target_os = "macos")]
 include!("macos/watcher.rs");
+
+#[cfg(test)]
+mod dib_tests {
+    use super::*;
+
+    fn build_header(bi_size: u32, w: i32, h: i32, bpp: u16, comp: u32) -> Vec<u8> {
+        let mut buf = vec![0u8; bi_size as usize];
+        buf[0..4].copy_from_slice(&bi_size.to_le_bytes());
+        buf[4..8].copy_from_slice(&w.to_le_bytes());
+        buf[8..12].copy_from_slice(&h.to_le_bytes());
+        buf[12..14].copy_from_slice(&1u16.to_le_bytes());
+        buf[14..16].copy_from_slice(&bpp.to_le_bytes());
+        buf[16..20].copy_from_slice(&comp.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn parse_dib_32bit_bottom_up_and_opaque_zero_alpha_fixup() {
+        let w = 16u32;
+        let h = 16u32;
+        let mut dib = build_header(40, w as i32, h as i32, 32, 0); // BI_RGB bottom-up
+        // Bottom row (y_dib = 0 -> dst y = 15): blue=10, green=20, red=30, alpha=0
+        // Top row (y_dib = 15 -> dst y = 0): blue=200, green=100, red=50, alpha=0
+        for dib_y in 0..h {
+            for x in 0..w {
+                if dib_y == 0 {
+                    dib.extend_from_slice(&[10, 20, 30, 0]);
+                } else if dib_y == h - 1 {
+                    dib.extend_from_slice(&[200, 100, 50, 0]);
+                } else {
+                    dib.extend_from_slice(&[x as u8, dib_y as u8, 42, 0]);
+                }
+            }
+        }
+        let (pw, ph, bgra) = parse_dib_to_bgra(&dib).expect("must parse 32-bit bottom-up DIB");
+        assert_eq!((pw, ph), (w, h));
+        // Top row in output (dst y = 0) came from dib_y = 15, alpha fixed to 255
+        assert_eq!(&bgra[0..4], &[200, 100, 50, 255]);
+        // Bottom row in output (dst y = 15) came from dib_y = 0, alpha fixed to 255
+        let bot_off = ((h - 1) * w * 4) as usize;
+        assert_eq!(&bgra[bot_off..bot_off + 4], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn parse_dib_32bit_bitfields_v1_and_v5() {
+        let w = 16u32;
+        let h = 16u32;
+        // 1) 40-byte BITMAPINFOHEADER + BI_BITFIELDS (12 bytes of RGB masks after header, RGBA order)
+        let mut dib = build_header(40, w as i32, -(h as i32), 32, 3); // top-down
+        dib.extend_from_slice(&0x0000_00FFu32.to_le_bytes()); // R in byte 0
+        dib.extend_from_slice(&0x0000_FF00u32.to_le_bytes()); // G in byte 1
+        dib.extend_from_slice(&0x00FF_0000u32.to_le_bytes()); // B in byte 2
+        for _ in 0..(w * h) {
+            dib.extend_from_slice(&[11, 22, 33, 0]); // R=11, G=22, B=33
+        }
+        let (pw, ph, bgra) = parse_dib_to_bgra(&dib).expect("must parse V1 BI_BITFIELDS");
+        assert_eq!((pw, ph), (w, h));
+        assert_eq!(&bgra[0..4], &[33, 22, 11, 255]); // BGRA!
+
+        // 2) 124-byte BITMAPV5HEADER + BI_BITFIELDS (masks embedded inside header at 40..56)
+        let mut dib5 = build_header(124, w as i32, -(h as i32), 32, 3);
+        dib5[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib5[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib5[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib5[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        for _ in 0..(w * h) {
+            dib5.extend_from_slice(&[9, 8, 7, 128]);
+        }
+        let (pw5, ph5, bgra5) = parse_dib_to_bgra(&dib5).expect("must parse V5 BI_BITFIELDS");
+        assert_eq!((pw5, ph5), (w, h));
+        assert_eq!(&bgra5[0..4], &[9, 8, 7, 128]); // preserves real non-zero alpha!
+    }
+
+    #[test]
+    fn parse_dib_24bit_bottom_up_with_dword_row_padding() {
+        // Width 17 -> 17*3 = 51 bytes -> padded to 52 bytes per row!
+        let w = 17u32;
+        let h = 16u32;
+        let stride = ((w as usize) * 3 + 3) & !3;
+        assert_eq!(stride, 52);
+        let mut dib = build_header(40, w as i32, h as i32, 24, 0);
+        for dib_y in 0..h {
+            for x in 0..w {
+                dib.extend_from_slice(&[
+                    (x as u8).wrapping_add(1),
+                    (dib_y as u8).wrapping_add(2),
+                    99,
+                ]);
+            }
+            dib.push(0xAA); // 1 padding byte
+        }
+        let (pw, ph, bgra) = parse_dib_to_bgra(&dib).expect("must parse 24-bit padded DIB");
+        assert_eq!((pw, ph), (w, h));
+        // Top-left (dst y=0, x=0) came from dib_y=15, x=0
+        assert_eq!(&bgra[0..4], &[1, 17, 99, 255]);
+        // Bottom-right (dst y=15, x=16) came from dib_y=0, x=16
+        let off = (((h - 1) * w + (w - 1)) * 4) as usize;
+        assert_eq!(&bgra[off..off + 4], &[17, 2, 99, 255]);
+    }
+
+    #[test]
+    fn parse_dib_rejects_truncated_buffer() {
+        let mut dib = build_header(40, 64, 64, 32, 0);
+        dib.extend_from_slice(&[0u8; 100]); // far too short
+        assert!(parse_dib_to_bgra(&dib).is_none());
+    }
+}

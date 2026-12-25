@@ -22,6 +22,7 @@ fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
         return unsafe { pal_clip_image(size.as_mut_ptr()) }.then_some(ClipboardSnapshot::Image {
             width: size[0],
             height: size[1],
+            bgra: None,
         });
     }
     Some(ClipboardSnapshot::Text {

@@ -386,12 +386,6 @@ pub struct NotifClickTarget {
 }
 
 #[derive(Clone, Debug)]
-pub struct ClipHistoryItem {
-    pub text: String,
-    pub time_str: String,
-}
-
-#[derive(Clone, Debug)]
 pub struct BubbleActionBtn {
     pub id: String,
     pub label: String,
@@ -663,7 +657,7 @@ pub struct CompanionState {
     pub copied_notif: Option<(usize, Instant)>,
     pub copied_clip: Option<(usize, Instant)>,
     pub notif_history: VecDeque<NotifHistoryItem>,
-    pub clip_history: VecDeque<ClipHistoryItem>,
+    pub clip_history: crate::clip_spool::ClipSpool,
     pub hit_zones: Vec<HitZone>,
     pub needs_redraw: bool,
     pub hud_needs_redraw: bool,
@@ -880,7 +874,11 @@ impl CompanionState {
             copied_notif: None,
             copied_clip: None,
             notif_history: VecDeque::new(),
-            clip_history: VecDeque::new(),
+            clip_history: if cfg!(test) {
+                crate::clip_spool::ClipSpool::new_for_tests()
+            } else {
+                crate::clip_spool::ClipSpool::new()
+            },
             hit_zones: Vec::new(),
             needs_redraw: true,
             hud_needs_redraw: true,
@@ -1720,22 +1718,20 @@ impl CompanionState {
                 }
             }
             AppEvent::ClipboardHistoryAdd(ch) => {
-                let text = ch.text.trim().to_string();
-                if !text.is_empty() {
-                    if let Some(pos) = self.clip_history.iter().position(|c| c.text == text) {
-                        self.clip_history.remove(pos);
+                let (hh, mm) = local_hour_min();
+                let time_str = format!("{hh:02}:{mm:02}");
+                let changed = match ch {
+                    crate::watcher::ClipboardHistoryPayload::Text(text) => {
+                        self.clip_history.push_text(text, time_str)
                     }
-                    let (hh, mm) = local_hour_min();
-                    self.clip_history.push_front(ClipHistoryItem {
-                        text,
-                        time_str: format!("{hh:02}:{mm:02}"),
-                    });
-                    while self.clip_history.len() > 40 {
-                        self.clip_history.pop_back();
-                    }
-                    if self.hub_open && self.hub_tab == HubTab::Clip {
-                        self.needs_redraw = true;
-                    }
+                    crate::watcher::ClipboardHistoryPayload::Image {
+                        width,
+                        height,
+                        bgra,
+                    } => self.clip_history.push_image(width, height, bgra, time_str),
+                };
+                if changed && self.hub_open && self.hub_tab == HubTab::Clip {
+                    self.needs_redraw = true;
                 }
             }
             AppEvent::ClipboardReaction(cr) => {
@@ -4807,9 +4803,32 @@ impl CompanionState {
             }
             HitAction::HubClipClick(idx) => {
                 if let Some(item) = self.clip_history.get(idx) {
-                    let _ = crate::watcher::set_clipboard_text(&item.text);
-                    self.copied_clip = Some((idx, now + Duration::from_millis(420)));
-                    self.needs_redraw = true;
+                    let ok = match &item.data {
+                        crate::clip_spool::ClipData::Text { .. } => {
+                            if let Ok(full_text) = self.clip_history.get_text(idx) {
+                                crate::watcher::set_clipboard_text(&full_text).is_ok()
+                            } else {
+                                false
+                            }
+                        }
+                        crate::clip_spool::ClipData::Image { .. } => {
+                            if let Ok((bgra, w, h)) = self.clip_history.get_image_bgra(idx) {
+                                let copied =
+                                    crate::viral_cards::copy_bgra_card_to_clipboard(&bgra, w, h)
+                                        .is_ok();
+                                if copied {
+                                    crate::watcher::mark_current_clipboard_as_self();
+                                }
+                                copied
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                    if ok {
+                        self.copied_clip = Some((idx, now + Duration::from_millis(1400)));
+                        self.needs_redraw = true;
+                    }
                 }
             }
             HitAction::MiniPlayerPrev => {
@@ -5264,6 +5283,7 @@ impl CompanionState {
             })
             .collect();
 
+        let lang = Lang::from_str(lang_str);
         let clips: Vec<serde_json::Value> = self
             .clip_history
             .iter()
@@ -5273,9 +5293,22 @@ impl CompanionState {
                     .copied_clip
                     .map(|(ci, u)| ci == idx && now < u)
                     .unwrap_or(false);
+                let (kind, text) = match &c.data {
+                    crate::clip_spool::ClipData::Text { .. } => ("text", c.preview.clone()),
+                    crate::clip_spool::ClipData::Image { width, height, .. } => (
+                        "image",
+                        format!(
+                            "🖼 {} ({}×{})",
+                            i18n::tr(lang, "Изображение", "Image"),
+                            width,
+                            height
+                        ),
+                    ),
+                };
                 serde_json::json!({
                     "index": idx,
-                    "text": c.text,
+                    "kind": kind,
+                    "text": text,
                     "timeStr": c.time_str,
                     "copied": copied,
                 })
@@ -6573,10 +6606,23 @@ impl CompanionState {
                     0.0
                 } else {
                     let body_w = (measure_list_w - item_pad_x * 2.0 - b2 * 2.0).max(40.0);
+                    let img_thumb_h = 34.0 * d;
+                    let img_content_h = (meta_h + 2.0 * d + fs_text * 1.2 + 1.0 * d + meta_h).max(img_thumb_h);
                     let mut h = 0.0f32;
                     for (i, item) in self.clip_history.iter().enumerate() {
-                        let th = ctx.measure_text(&item.text, &fmt_text, body_w, two_line_max).1.min(two_line_max).max(fs_text * 1.2);
-                        let ch = (item_pad_y * 2.0 + meta_h + 2.0 * d + th + b2 * 2.0).ceil();
+                        let ch = match &item.data {
+                            crate::clip_spool::ClipData::Text { .. } => {
+                                let th = ctx
+                                    .measure_text(&item.preview, &fmt_text, body_w, two_line_max)
+                                    .1
+                                    .min(two_line_max)
+                                    .max(fs_text * 1.2);
+                                (item_pad_y * 2.0 + meta_h + 2.0 * d + th + b2 * 2.0).ceil()
+                            }
+                            crate::clip_spool::ClipData::Image { .. } => {
+                                (item_pad_y * 2.0 + img_content_h + b2 * 2.0).ceil()
+                            }
+                        };
                         h += ch + if i > 0 { item_gap } else { 0.0 };
                     }
                     h
@@ -6776,10 +6822,25 @@ impl CompanionState {
                     let body_w = (item_w - item_pad_x * 2.0 - b2 * 2.0).max(40.0);
                     let time_w = (ctx.measure_text("00:00", &fmt_meta_r, 80.0 * d, meta_h).0 + 4.0 * d).ceil();
                     let clip_label = i18n::tr(lang, "Буфер", "Clipboard");
+                    let clip_disk_label = i18n::tr(lang, "Буфер • ДИСК", "Clipboard • DISK");
+                    let img_thumb_w = 48.0 * d;
+                    let img_thumb_h = 34.0 * d;
+                    let img_content_h = (meta_h + 2.0 * d + fs_text * 1.2 + 1.0 * d + meta_h).max(img_thumb_h);
                     for idx in 0..self.clip_history.len() {
                         let item = &self.clip_history[idx];
-                        let th = ctx.measure_text(&item.text, &fmt_text, body_w, two_line_max).1.min(two_line_max).max(fs_text * 1.2);
-                        let ch = (item_pad_y * 2.0 + meta_h + 2.0 * d + th + b2 * 2.0).ceil();
+                        let (ch, text_th) = match &item.data {
+                            crate::clip_spool::ClipData::Text { .. } => {
+                                let th = ctx
+                                    .measure_text(&item.preview, &fmt_text, body_w, two_line_max)
+                                    .1
+                                    .min(two_line_max)
+                                    .max(fs_text * 1.2);
+                                ((item_pad_y * 2.0 + meta_h + 2.0 * d + th + b2 * 2.0).ceil(), th)
+                            }
+                            crate::clip_spool::ClipData::Image { .. } => {
+                                ((item_pad_y * 2.0 + img_content_h + b2 * 2.0).ceil(), 0.0)
+                            }
+                        };
 
                         if cy + ch >= list_y && cy <= list_bottom {
                             let vis_top = cy.max(list_y);
@@ -6815,33 +6876,157 @@ impl CompanionState {
 
                             let bx = inner_x + b2 + item_pad_x;
                             let by = cy + b2 + item_pad_y;
-                            surf.draw_text(
-                                clip_label,
-                                &fmt_meta_l,
-                                bx,
-                                by,
-                                (body_w - time_w - 6.0 * d).max(24.0),
-                                meta_h,
-                                accent,
-                            );
-                            surf.draw_text(
-                                &item.time_str,
-                                &fmt_meta_r,
-                                bx + body_w - time_w,
-                                by,
-                                time_w,
-                                meta_h,
-                                ColorF::rgb(100, 116, 139),
-                            );
-                            surf.draw_text(
-                                &item.text,
-                                &fmt_text,
-                                bx,
-                                by + meta_h + 2.0 * d,
-                                body_w,
-                                th + 2.0,
-                                ColorF::rgb(226, 232, 240),
-                            );
+
+                            match &item.data {
+                                crate::clip_spool::ClipData::Text { .. } => {
+                                    let hdr = if item.is_on_disk() {
+                                        clip_disk_label
+                                    } else {
+                                        clip_label
+                                    };
+                                    surf.draw_text(
+                                        hdr,
+                                        &fmt_meta_l,
+                                        bx,
+                                        by,
+                                        (body_w - time_w - 6.0 * d).max(24.0),
+                                        meta_h,
+                                        accent,
+                                    );
+                                    surf.draw_text(
+                                        &item.time_str,
+                                        &fmt_meta_r,
+                                        bx + body_w - time_w,
+                                        by,
+                                        time_w,
+                                        meta_h,
+                                        ColorF::rgb(100, 116, 139),
+                                    );
+                                    surf.draw_text(
+                                        &item.preview,
+                                        &fmt_text,
+                                        bx,
+                                        by + meta_h + 2.0 * d,
+                                        body_w,
+                                        text_th + 2.0,
+                                        ColorF::rgb(226, 232, 240),
+                                    );
+                                }
+                                crate::clip_spool::ClipData::Image {
+                                    width,
+                                    height,
+                                    thumb_pbgra,
+                                    thumb_w,
+                                    thumb_h,
+                                    ..
+                                } => {
+                                    // Crisp framed thumbnail on the left
+                                    let tx = bx;
+                                    let ty = by + ((img_content_h - img_thumb_h) * 0.5).max(0.0);
+                                    surf.fill_rect(
+                                        tx,
+                                        ty,
+                                        img_thumb_w,
+                                        img_thumb_h,
+                                        ColorF::rgb(15, 23, 42),
+                                    );
+                                    if *thumb_w > 0 && *thumb_h > 0 && !thumb_pbgra.is_empty() {
+                                        let pad = (1.5 * d).max(1.0);
+                                        let avail_w = (img_thumb_w - pad * 2.0).max(4.0);
+                                        let avail_h = (img_thumb_h - pad * 2.0).max(4.0);
+                                        let scale = (avail_w / (*thumb_w as f32))
+                                            .min(avail_h / (*thumb_h as f32));
+                                        let dw = (*thumb_w as f32 * scale).max(1.0);
+                                        let dh = (*thumb_h as f32 * scale).max(1.0);
+                                        let ox = tx + (img_thumb_w - dw) * 0.5;
+                                        let oy = ty + (img_thumb_h - dh) * 0.5;
+                                        surf.draw_pbgra_linear(
+                                            *thumb_w,
+                                            *thumb_h,
+                                            thumb_pbgra,
+                                            ox,
+                                            oy,
+                                            dw,
+                                            dh,
+                                            1.0,
+                                        );
+                                    }
+                                    surf.stroke_rect(
+                                        tx,
+                                        ty,
+                                        img_thumb_w,
+                                        img_thumb_h,
+                                        (1.0 * d).max(1.0),
+                                        ColorF::rgb(51, 65, 85),
+                                    );
+
+                                    let rx = bx + img_thumb_w + 7.0 * d;
+                                    let rw = (body_w - img_thumb_w - 7.0 * d).max(40.0);
+                                    let img_title = format!(
+                                        "🖼 {} {}×{}",
+                                        i18n::tr(lang, "Изображение", "Image"),
+                                        width,
+                                        height
+                                    );
+                                    let hdr = if item.is_on_disk() {
+                                        i18n::tr(lang, "Картинка • ДИСК", "Image • DISK")
+                                    } else {
+                                        i18n::tr(lang, "Картинка • RAM", "Image • RAM")
+                                    };
+                                    surf.draw_text(
+                                        hdr,
+                                        &fmt_meta_l,
+                                        rx,
+                                        by,
+                                        (rw - time_w - 4.0 * d).max(24.0),
+                                        meta_h,
+                                        accent,
+                                    );
+                                    surf.draw_text(
+                                        &item.time_str,
+                                        &fmt_meta_r,
+                                        rx + rw - time_w,
+                                        by,
+                                        time_w,
+                                        meta_h,
+                                        ColorF::rgb(100, 116, 139),
+                                    );
+                                    surf.draw_text(
+                                        &img_title,
+                                        &fmt_text,
+                                        rx,
+                                        by + meta_h + 2.0 * d,
+                                        rw,
+                                        fs_text * 1.25,
+                                        ColorF::rgb(226, 232, 240),
+                                    );
+                                    let (sub_lbl, sub_col) = if is_copied {
+                                        (
+                                            i18n::tr(lang, "Скопировано!", "Copied!"),
+                                            ColorF::rgb(74, 222, 128),
+                                        )
+                                    } else if item.is_on_disk() {
+                                        (
+                                            i18n::tr(lang, "На диске • нажми", "On disk • click"),
+                                            ColorF::rgb(148, 163, 184),
+                                        )
+                                    } else {
+                                        (
+                                            i18n::tr(lang, "В памяти (RAM)", "In memory (RAM)"),
+                                            ColorF::rgb(148, 163, 184),
+                                        )
+                                    };
+                                    surf.draw_text(
+                                        sub_lbl,
+                                        &fmt_meta_l,
+                                        rx,
+                                        by + meta_h + 2.0 * d + fs_text * 1.2 + 1.0 * d,
+                                        rw,
+                                        meta_h,
+                                        sub_col,
+                                    );
+                                }
+                            }
                             if vis_rect.h > 1.0 {
                                 self.hit_zones.push(HitZone {
                                     rect: vis_rect,
@@ -9359,10 +9544,7 @@ fn hub_stats_tab_does_not_panic_at_small_scale_top_edge_hidpi() {
                 });
             }
             for i in 0..16 {
-                comp.clip_history.push_back(ClipHistoryItem {
-                    text: format!("Clip {i}"),
-                    time_str: "12:00".into(),
-                });
+                comp.clip_history.push_text(format!("Clip {i}"), "12:00".into());
             }
             comp.daily_stats.data.today.work_sec = 17000;
             comp.daily_stats.data.today.rest_sec = 11316;
