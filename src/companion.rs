@@ -5447,15 +5447,23 @@ impl CompanionState {
             (pet_y + head_top_v * px_scale).round()
         };
 
-        surf.begin_draw();
+        // Pure-CPU DIB clear + pet blit (ZERO Direct2D / ID2D1Bitmap::CopyFromMemory / WARP churn!)
+        surf.clear_dib();
 
         // 1. Draw pet sprite (+ exact v1.8.2 `.pet-wrap.drop-target` cyan Gaussian glow & scale(1.05) on file hover!)
         if let Some(layer) = chute {
             let pad_x = (PAD_X as f32 * px_scale).round();
             let pad_y = (PAD_Y as f32 * px_scale).round();
-            surf.draw_pbgra_nearest(layer.width as u32, layer.height as u32,
-                &self.pbgra_buf, pet_x - pad_x, pet_y - pad_y,
-                draw_w + 2. * pad_x, draw_h + pad_y, 1.);
+            surf.blit_pbgra_nearest(
+                layer.width as u32,
+                layer.height as u32,
+                &self.pbgra_buf,
+                pet_x - pad_x,
+                pet_y - pad_y,
+                draw_w + 2. * pad_x,
+                draw_h + pad_y,
+                1.,
+            );
         } else if self.drop_glow > 0.001 {
             let gt = self.drop_glow * self.drop_glow * (3.0 - 2.0 * self.drop_glow);
             let scale_mul = 1.0 + 0.05 * gt;
@@ -5466,7 +5474,7 @@ impl CompanionState {
 
             let (gw, gh, pad, glow_buf) = build_drop_target_glow(&self.pbgra_buf, STAGE_W, STAGE_H, gt);
             let pad_px = (pad * 2) as f32 * (eff_w / STAGE_W as f32);
-            surf.draw_pbgra_linear(
+            surf.blit_pbgra_linear(
                 gw as u32,
                 gh as u32,
                 &glow_buf,
@@ -5476,7 +5484,7 @@ impl CompanionState {
                 eff_h + pad_px * 2.0,
                 1.0,
             );
-            surf.draw_pbgra_nearest(
+            surf.blit_pbgra_nearest(
                 STAGE_W as u32,
                 STAGE_H as u32,
                 &self.pbgra_buf,
@@ -5487,7 +5495,7 @@ impl CompanionState {
                 1.0,
             );
         } else {
-            surf.draw_pbgra_nearest(
+            surf.blit_pbgra_nearest(
                 STAGE_W as u32,
                 STAGE_H as u32,
                 &self.pbgra_buf,
@@ -5498,6 +5506,61 @@ impl CompanionState {
                 1.0,
             );
         }
+
+        // Pet hit box (tight around actual sprite body)
+        let body_l = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_left as f32 - 8.0) * px_scale;
+        let body_r = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_right as f32 + 8.0) * px_scale;
+        let body_t = ((pet_y + head_top_v * px_scale).round() - 8.0).max(0.0);
+        let body_b = (pet_y + draw_h).min(h);
+        self.hit_zones.push(HitZone {
+            rect: UiRect {
+                x: body_l.max(0.0),
+                y: body_t,
+                w: (body_r - body_l).max(40.0),
+                h: (body_b - body_t).max(40.0),
+            },
+            action: HitAction::PetBody,
+        });
+
+        self.hub_rect = None;
+
+        // Check whether any Direct2D vector/text overlay is actually visible on this frame.
+        // On 95%+ of frames (idle/typing/coding/gaming/sleep/walk/parachute/drop-glow),
+        // skip Direct2D completely so d2d1/d3d11/D3D10Warp stay untouched!
+        let radial_active = self.is_radial_active();
+        let visible_bubbles: Vec<(usize, BubbleState)> = if self.hub_open {
+            Vec::new()
+        } else {
+            self.bubbles
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| !radial_active || b.is_persistent_prompt())
+                .map(|(i, b)| (i, b.clone()))
+                .collect()
+        };
+        let rest = if self.hub_open {
+            None
+        } else {
+            self.rest_timer_seconds(now)
+        };
+        let show_mini_player = !self.hub_open
+            && rest.is_none()
+            && visible_bubbles.is_empty()
+            && self.is_mini_player_visible();
+
+        let has_d2d_overlay = !self.particles.is_empty()
+            || self.hub_open
+            || rest.is_some()
+            || !visible_bubbles.is_empty()
+            || show_mini_player;
+
+        if !has_d2d_overlay {
+            self.needs_redraw = false;
+            return;
+        }
+
+        // Composite D2D overlays on top of the CPU-blitted pet DIB without clearing it.
+        surf.begin_draw_no_clear();
 
         // 1b. Draw floating particles above pet (exact .particle @keyframes floatUp 1.3s from companion.css!)
         if !self.particles.is_empty() {
@@ -5517,21 +5580,6 @@ impl CompanionState {
             }
         }
 
-        // Pet hit box (tight around actual sprite body)
-        let body_l = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_left as f32 - 8.0) * px_scale;
-        let body_r = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_right as f32 + 8.0) * px_scale;
-        let body_t = ((pet_y + head_top_v * px_scale).round() - 8.0).max(0.0);
-        let body_b = (pet_y + draw_h).min(h);
-        self.hit_zones.push(HitZone {
-            rect: UiRect {
-                x: body_l.max(0.0),
-                y: body_t,
-                w: (body_r - body_l).max(40.0),
-                h: (body_b - body_t).max(40.0),
-            },
-            action: HitAction::PetBody,
-        });
-
         // Exact companion.css pixel-art palette (#101624 bg, #38bdf8 cyan border, #070b13 outline)
         let card_bg = ColorF::rgb(16, 22, 36);
         let card_border = ColorF::rgb(56, 189, 248);
@@ -5540,16 +5588,15 @@ impl CompanionState {
         let text_muted = ColorF::rgb(148, 163, 184);
         let accent = ColorF::rgb(125, 211, 252);
 
-        self.hub_rect = None;
-
         // 2. Draw Pixel Hub, stacked speech bubbles or the hover mini-player.
+        let feet = (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round();
         if self.hub_open {
             self.draw_pixel_hub(
                 ctx,
                 surf,
                 w,
                 head_top_px,
-                (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round(),
+                feet,
                 card_bg,
                 card_border,
                 card_shadow,
@@ -5557,60 +5604,47 @@ impl CompanionState {
                 text_muted,
                 accent,
             );
-        } else {
-            let radial_active = self.is_radial_active();
-            let visible_bubbles: Vec<(usize, BubbleState)> = self
-                .bubbles
-                .iter()
-                .enumerate()
-                .filter(|(_, b)| !radial_active || b.is_persistent_prompt())
-                .map(|(i, b)| (i, b.clone()))
-                .collect();
-
-            let rest = self.rest_timer_seconds(now);
-            let feet = (pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * px_scale).round();
-            if rest.is_some() || !visible_bubbles.is_empty() {
-                let mut anchor = BubbleAnchor::Pet { head: head_top_px, feet };
-                if let Some(sec) = rest {
-                    if let Some(next) = self.draw_rest_timer(ctx, surf, head_top_px, feet, sec) {
-                        self.overlay_below_pet |= matches!(next, BubbleAnchor::Below(_));
-                        anchor = next;
-                    }
+        } else if rest.is_some() || !visible_bubbles.is_empty() {
+            let mut anchor = BubbleAnchor::Pet { head: head_top_px, feet };
+            if let Some(sec) = rest {
+                if let Some(next) = self.draw_rest_timer(ctx, surf, head_top_px, feet, sec) {
+                    self.overlay_below_pet |= matches!(next, BubbleAnchor::Below(_));
+                    anchor = next;
                 }
-                for (orig_idx, b) in &visible_bubbles {
-                    if let Some(next) = self.draw_speech_bubble(
-                        ctx,
-                        surf,
-                        *orig_idx,
-                        b,
-                        w,
-                        anchor,
-                        card_bg,
-                        b.accent_border.unwrap_or(card_border),
-                        text_primary,
-                        text_muted,
-                        accent,
-                    ) {
-                        self.overlay_below_pet |= matches!(next, BubbleAnchor::Below(_));
-                        anchor = next;
-                    } else {
-                        break;
-                    }
-                }
-            } else if self.is_mini_player_visible() {
-                // Hover Mini-Player stays visible even when hovering pet (permanent media control!)
-                self.draw_mini_player(
+            }
+            for (orig_idx, b) in &visible_bubbles {
+                if let Some(next) = self.draw_speech_bubble(
                     ctx,
                     surf,
+                    *orig_idx,
+                    b,
                     w,
-                    head_top_px,
-                    feet,
+                    anchor,
                     card_bg,
-                    card_border,
-                    card_shadow,
+                    b.accent_border.unwrap_or(card_border),
                     text_primary,
-                );
+                    text_muted,
+                    accent,
+                ) {
+                    self.overlay_below_pet |= matches!(next, BubbleAnchor::Below(_));
+                    anchor = next;
+                } else {
+                    break;
+                }
             }
+        } else if show_mini_player {
+            // Hover Mini-Player stays visible even when hovering pet (permanent media control!)
+            self.draw_mini_player(
+                ctx,
+                surf,
+                w,
+                head_top_px,
+                feet,
+                card_bg,
+                card_border,
+                card_shadow,
+                text_primary,
+            );
         }
 
         self.needs_redraw = false;
@@ -6680,6 +6714,7 @@ impl CompanionState {
         surf.push_clip(inner_x, list_y, item_w, list_h);
         let mut cy = list_y - self.hub_scroll;
         let list_bottom = list_y + list_h;
+        let mut pending_thumbs: Vec<(usize, f32, f32, f32, f32)> = Vec::new();
 
         match self.hub_tab {
             HubTab::Notifs => {
@@ -6955,16 +6990,7 @@ impl CompanionState {
                                         let dh = (*thumb_h as f32 * scale).max(1.0);
                                         let ox = tx + (img_thumb_w - dw) * 0.5;
                                         let oy = ty + (img_thumb_h - dh) * 0.5;
-                                        surf.draw_pbgra_linear(
-                                            *thumb_w,
-                                            *thumb_h,
-                                            thumb_pbgra,
-                                            ox,
-                                            oy,
-                                            dw,
-                                            dh,
-                                            1.0,
-                                        );
+                                        pending_thumbs.push((idx, ox, oy, dw, dh));
                                     }
                                     surf.stroke_rect(
                                         tx,
@@ -7263,6 +7289,35 @@ impl CompanionState {
             rect: grip_rect,
             action: HitAction::HubResize(grip_dir),
         });
+
+        // Blit visible clipboard thumbnails directly into DIB after flushing D2D (zero CopyFromMemory!)
+        if !pending_thumbs.is_empty() {
+            let _ = surf.end_draw_to_dib();
+            let clip = Some([inner_x, list_y, inner_x + item_w, list_bottom]);
+            for (clip_idx, ox, oy, dw, dh) in pending_thumbs {
+                if let Some(item) = self.clip_history.get(clip_idx) {
+                    if let crate::clip_spool::ClipData::Image {
+                        thumb_pbgra,
+                        thumb_w,
+                        thumb_h,
+                        ..
+                    } = &item.data
+                    {
+                        surf.blit_pbgra_linear_clipped(
+                            *thumb_w,
+                            *thumb_h,
+                            thumb_pbgra,
+                            ox,
+                            oy,
+                            dw,
+                            dh,
+                            1.0,
+                            clip,
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

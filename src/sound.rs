@@ -480,6 +480,9 @@ fn play_pcm_buffer(sample_rate: u32, channels: u16, pcm_i16: &[i16], volume: u8)
             let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
         }
         write_pcm_wav(&mut slot, sample_rate, channels, pcm_i16, volume);
+        if slot.capacity() > 64 * 1024 && slot.capacity() > slot.len().saturating_mul(2) {
+            slot.shrink_to_fit();
+        }
         let ptr = slot.as_ptr() as *const u16;
         unsafe {
             let _ = PlaySoundW(PCWSTR(ptr), None, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
@@ -590,12 +593,14 @@ fn play_tones(volume: u32, tones: &[Tone]) {
     if volume == 0 {
         return;
     }
-    let wav = build_wav(tones, volume);
+    let mut wav = build_wav(tones, volume);
+    wav.shrink_to_fit();
     if let Ok(mut slot) = LAST_WAV.lock() {
         // Stop any previous async memory sound before dropping its buffer.
         unsafe {
             let _ = PlaySoundW(PCWSTR::null(), None, SND_ASYNC);
         }
+        // Replacing *slot drops any previously retained oversized custom-WAV capacity.
         *slot = wav;
         let ptr = slot.as_ptr() as *const u16;
         unsafe {

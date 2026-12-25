@@ -19,6 +19,11 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
 #[cfg(windows)]
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_EXPAND_SZ,
+    REG_SZ,
+};
+#[cfg(windows)]
 use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
 #[cfg(windows)]
 use windows::Win32::System::DataExchange::{
@@ -164,7 +169,116 @@ const WATCHED_PROCESSES: &[(&str, &str)] = &[
     ("resolve.exe", "DaVinci Resolve"),
 ];
 
+#[cfg(windows)]
+fn expand_env_vars(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var = &after[..end];
+            if !var.is_empty() {
+                if let Ok(val) = std::env::var(var) {
+                    out.push_str(&val);
+                } else {
+                    out.push('%');
+                    out.push_str(var);
+                    out.push('%');
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            out.push('%');
+            rest = after;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[cfg(windows)]
+fn downloads_dir_from_registry() -> Option<PathBuf> {
+    let subkey: Vec<u16> =
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders\0"
+            .encode_utf16()
+            .collect();
+    let value_name: Vec<u16> = "{374DE290-123F-4565-9164-39C4925E467B}\0"
+        .encode_utf16()
+        .collect();
+    unsafe {
+        let mut hkey = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+        .is_err()
+        {
+            return None;
+        }
+        let mut reg_type = windows::Win32::System::Registry::REG_VALUE_TYPE(0);
+        let mut bytes_len: u32 = 0;
+        let query_sz = RegQueryValueExW(
+            hkey,
+            PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut reg_type),
+            None,
+            Some(&mut bytes_len),
+        );
+        let result = if query_sz.is_ok()
+            && bytes_len >= 2
+            && bytes_len <= 8192
+            && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ)
+        {
+            let mut buf = vec![0u16; (bytes_len as usize + 1) / 2];
+            if RegQueryValueExW(
+                hkey,
+                PCWSTR(value_name.as_ptr()),
+                None,
+                Some(&mut reg_type),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut bytes_len),
+            )
+            .is_ok()
+            {
+                let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+                let raw = String::from_utf16_lossy(&buf[..len]);
+                let expanded = expand_env_vars(raw.trim());
+                let p = PathBuf::from(expanded);
+                if p.is_dir() {
+                    Some(p)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _ = RegCloseKey(hkey);
+        result
+    }
+}
+
 fn downloads_dir() -> Option<PathBuf> {
+    // Check Registry User Shell Folders and %USERPROFILE%\Downloads FIRST so startup
+    // never loads windows.storage.dll (~8.8 MB) via SHGetKnownFolderPath.
+    #[cfg(windows)]
+    if let Some(p) = downloads_dir_from_registry() {
+        return Some(p);
+    }
+    if let Ok(profile) = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
+        let p = PathBuf::from(profile).join("Downloads");
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
     #[cfg(windows)]
     unsafe {
         if let Ok(pwstr) = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) {
@@ -176,12 +290,6 @@ fn downloads_dir() -> Option<PathBuf> {
                     return Some(p);
                 }
             }
-        }
-    }
-    if let Ok(profile) = std::env::var(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) {
-        let p = PathBuf::from(profile).join("Downloads");
-        if p.is_dir() {
-            return Some(p);
         }
     }
     None

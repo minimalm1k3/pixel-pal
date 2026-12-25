@@ -401,7 +401,9 @@ fn run_deferred_actions(actions: DeferredActions) {
                             app.hud_visible = true;
                         } else if ds.was_hud_visible {
                             app.hud_visible = false;
-                            app.hud_surf = None;
+                            if app.should_drop_hud_surf() {
+                                app.hud_surf = None;
+                            }
                         }
                     }
                 }
@@ -443,6 +445,8 @@ struct AppRuntime {
     sys_force_flag: Arc<AtomicBool>,
     remote: RemoteServerHandle,
     last_remote_hub_push: Instant,
+    last_remote_hub_hash: u64,
+    remote_state_pushed: bool,
     last_fs_check: Instant,
     last_prtsc_retry: Instant,
     started_at: Instant,
@@ -843,6 +847,8 @@ pub(super) fn run() {
             sys_force_flag: sys_force_flag.clone(),
             remote: remote.clone(),
             last_remote_hub_push: now_init - Duration::from_secs(10),
+            last_remote_hub_hash: 0,
+            remote_state_pushed: false,
             last_fs_check: now_init - Duration::from_secs(2),
             last_prtsc_retry: now_init - Duration::from_secs(1),
             started_at: now_init,
@@ -910,6 +916,7 @@ pub(super) fn run() {
         });
         let _ = win_monitor::set_windows_toasts_suppressed(false);
         win_monitor::set_windows_notification_sounds_suppressed(false);
+        sys_volume::clear_cache();
         OleUninitialize();
     }
 }
@@ -945,7 +952,21 @@ fn remove_tray_icon(hwnd: HWND) {
     }
 }
 
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 impl AppRuntime {
+    fn should_drop_hud_surf(&self) -> bool {
+        !self.companion.settings.sys_monitor_enabled
+            || self.companion.settings.remote_display_mode == "phone_only"
+    }
+
     fn remote_active(&self) -> bool {
         (self.companion.settings.remote_display_enabled || self.companion.settings.ios_pwa_enabled)
             && self.remote.is_connected()
@@ -978,6 +999,7 @@ impl AppRuntime {
                 );
                 self.remote
                     .push_state_json(self.companion.build_remote_state_json(), false);
+                self.remote_state_pushed = true;
             }
             self.companion.needs_redraw = false;
             return;
@@ -988,8 +1010,9 @@ impl AppRuntime {
                 let _ = ShowWindow(self.hud_hwnd, SW_HIDE);
             }
             self.hud_visible = false;
-            self.hud_surf = None;
-            win_monitor::trim_process_memory();
+            if self.should_drop_hud_surf() {
+                self.hud_surf = None;
+            }
             self.companion.hud_needs_redraw = false;
         }
         self.companion.last_wa = self.companion.pet_work_area();
@@ -1018,6 +1041,7 @@ impl AppRuntime {
             );
             self.remote
                 .push_state_json(self.companion.build_remote_state_json(), false);
+            self.remote_state_pushed = true;
         }
     }
 
@@ -1035,6 +1059,7 @@ impl AppRuntime {
 
     fn push_remote_snapshot(&mut self, force_state: bool, force_hub: bool) {
         if !self.remote_active() {
+            self.remote_state_pushed = false;
             return;
         }
         if force_state || self.companion.is_desktop_hidden() {
@@ -1046,12 +1071,19 @@ impl AppRuntime {
                 is_asleep,
             );
         }
-        self.remote
-            .push_state_json(self.companion.build_remote_state_json(), force_state);
+        if force_state || !self.remote_state_pushed {
+            self.remote
+                .push_state_json(self.companion.build_remote_state_json(), force_state);
+        }
+        self.remote_state_pushed = false;
         if force_hub || self.last_remote_hub_push.elapsed() >= Duration::from_secs(2) {
             self.last_remote_hub_push = Instant::now();
-            self.remote
-                .push_hub_json(self.companion.build_remote_hub_json());
+            let hub_json = self.companion.build_remote_hub_json();
+            let hub_hash = fnv1a_64(hub_json.as_bytes());
+            if force_hub || hub_hash != self.last_remote_hub_hash {
+                self.last_remote_hub_hash = hub_hash;
+                self.remote.push_hub_json(hub_json);
+            }
         }
     }
 
@@ -1063,8 +1095,8 @@ impl AppRuntime {
                     let _ = ShowWindow(self.hud_hwnd, SW_HIDE);
                 }
                 self.hud_visible = false;
-                self.hud_surf = None;
-            } else {
+            }
+            if self.should_drop_hud_surf() {
                 self.hud_surf = None;
             }
             self.companion.hud_needs_redraw = false;
@@ -1131,10 +1163,7 @@ impl AppRuntime {
             }
             self.radial_visible = false;
         }
-        if self.companion.is_desktop_hidden()
-            || self.companion.sleeping
-            || self.companion.settings.dnd
-        {
+        if self.companion.settings.remote_display_mode == "phone_only" {
             self.radial_surf = None;
         }
     }
@@ -1152,10 +1181,7 @@ impl AppRuntime {
                 }
                 self.radial_visible = false;
             }
-            if self.companion.is_desktop_hidden()
-                || self.companion.sleeping
-                || self.companion.settings.dnd
-            {
+            if self.companion.settings.remote_display_mode == "phone_only" {
                 self.radial_surf = None;
             }
             return;
@@ -1575,6 +1601,7 @@ impl AppRuntime {
         if let Some(full) = take_shot {
             deferred.screenshot = self.prepare_screenshot(full);
         }
+        self.remote_state_pushed = false;
         if self.companion.needs_redraw {
             self.present_main();
         }
@@ -2198,6 +2225,7 @@ unsafe extern "system" fn main_wnd_proc(
                             (false, false)
                         };
 
+                        app.remote_state_pushed = false;
                         if app.companion.needs_redraw || moved || radial_just_closed {
                             app.present_main();
                         }

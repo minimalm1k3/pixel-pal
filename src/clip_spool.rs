@@ -20,7 +20,7 @@ pub const MAX_ENTRIES: usize = 40;
 pub const MAX_SPOOL_BYTES: u64 = 128 * 1024 * 1024; // 128 MB disk spool cap
 pub const MAX_TEXT_IN_RAM: usize = 2;
 pub const MAX_IMAGE_IN_RAM: usize = 1;
-pub const MAX_RAM_IMAGE_PNG_BYTES: usize = 3 * 1024 * 1024; // 3 MB cap for the 1 in-RAM PNG image
+pub const MAX_RAM_IMAGE_PNG_BYTES: usize = 512 * 1024; // 512 KB cap for the 1 in-RAM PNG image; larger captures spill to disk with tiny thumb in RAM
 pub const THUMB_MAX_W: u32 = 52;
 pub const THUMB_MAX_H: u32 = 36;
 
@@ -340,6 +340,8 @@ impl ClipSpool {
         let id = self.alloc_id();
         let preview = make_text_preview(&text);
         let char_count = text.chars().count();
+        let mut text = text;
+        text.shrink_to_fit();
         self.entries.push_front(ClipEntry {
             id,
             time_str,
@@ -393,10 +395,11 @@ impl ClipSpool {
         let (thumb_pbgra, thumb_w, thumb_h) = make_thumb_pbgra(&bgra, width, height);
         // Immediately row-stream raw BGRA into compact fast PNG bytes (typically 0.4–1.5 MB
         // instead of 16.6–33.2 MB raw BGRA) and drop raw `bgra` right away!
-        let Ok(png_bytes) = crate::screenshot::encode_bgra_to_png(&bgra, width, height) else {
+        let Ok(mut png_bytes) = crate::screenshot::encode_bgra_to_png(&bgra, width, height) else {
             return false;
         };
         drop(bgra);
+        png_bytes.shrink_to_fit();
 
         let id = self.alloc_id();
         self.entries.push_front(ClipEntry {

@@ -51,6 +51,13 @@ pub fn spawn_activity_monitor(bus: EventBus) {
         .name("activity-mon".into())
         .stack_size(256 * 1024)
         .spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                let _ = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+            }
             let mut tracker = activity::ActivityTracker::new();
             let mut last_activity: Option<activity::ActivityPayload> = None;
             let mut tick = 0u32;

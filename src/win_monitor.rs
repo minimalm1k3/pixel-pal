@@ -32,9 +32,8 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
-    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
-    QueryFullProcessImageNameW, SetProcessWorkingSetSize, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    AttachThreadInput, GetCurrentProcessId, GetCurrentThreadId, OpenProcess,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, LASTINPUTINFO,
@@ -47,14 +46,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW,
 };
 
-/// Compacts the process heap and trims the Windows Working Set after large transient allocations
-/// (e.g. closing Settings/Skin Studio, Screenshot Editor, or disabling System Monitor).
+/// Compacts the process heap after large transient allocations (e.g. closing Settings/Skin Studio,
+/// Screenshot Editor, or disabling System Monitor) without forcibly evicting resident working set pages.
 pub fn trim_process_memory() {
     unsafe {
         if let Ok(heap) = GetProcessHeap() {
             let _ = HeapCompact(heap, HEAP_FLAGS(0));
         }
-        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
 

@@ -2360,6 +2360,13 @@ button svg *,
       if (activePid === e.pointerId) clearPress();
     });
 
+    el.addEventListener("pointerleave", (e) => {
+      if (activePid === e.pointerId) {
+        moved = true;
+        clearPress();
+      }
+    });
+
     el.addEventListener("lostpointercapture", clearPress);
 
     // Keyboard & VoiceOver fallback (deduped against immediate pointerup tap)

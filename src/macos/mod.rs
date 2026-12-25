@@ -104,6 +104,15 @@ use std::{
     sync::{atomic::AtomicBool, mpsc::Receiver, Arc, Mutex},
     time::{Duration, Instant},
 };
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 thread_local! {static APP:RefCell<Option<Desktop>>=const{RefCell::new(None)};}
 struct Desktop {
     pet: CompanionState,
@@ -116,6 +125,7 @@ struct Desktop {
     rx: Receiver<AppEvent>,
     shared: Arc<Mutex<AppSettings>>,
     remote: RemoteServerHandle,
+    last_remote_hub_hash: u64,
     preview: Arc<AtomicBool>,
     force: Arc<AtomicBool>,
     last: Instant,
@@ -210,6 +220,7 @@ impl Desktop {
             rx,
             shared,
             remote,
+            last_remote_hub_hash: 0,
             preview,
             force,
             radial: Default::default(),
@@ -224,6 +235,15 @@ impl Desktop {
     fn remote_active(&self) -> bool {
         (self.pet.settings.remote_display_enabled || self.pet.settings.ios_pwa_enabled)
             && self.remote.is_connected()
+    }
+
+    fn push_remote_hub_if_changed(&mut self, force: bool) {
+        let hub_json = self.pet.build_remote_hub_json();
+        let hash = fnv1a_64(hub_json.as_bytes());
+        if force || hash != self.last_remote_hub_hash {
+            self.last_remote_hub_hash = hash;
+            self.remote.push_hub_json(hub_json);
+        }
     }
 
     fn hide_radial(&mut self) {
@@ -380,7 +400,7 @@ impl Desktop {
         if self.remote_active() {
             self.remote
                 .push_state_json(self.pet.build_remote_state_json(), true);
-            self.remote.push_hub_json(self.pet.build_remote_hub_json())
+            self.push_remote_hub_if_changed(true);
         }
     }
     fn drain(&mut self) {
@@ -457,7 +477,7 @@ impl Desktop {
                     if push_remote && self.remote_active() {
                         self.remote
                             .push_state_json(self.pet.build_remote_state_json(), true);
-                        self.remote.push_hub_json(self.pet.build_remote_hub_json());
+                        self.push_remote_hub_if_changed(true);
                     }
                 }
             }
@@ -804,23 +824,20 @@ impl Desktop {
                 LayeredSurface::hide(2)
             }
         }
-        if (c.settings.remote_display_enabled || c.settings.ios_pwa_enabled)
-            && self.remote.is_connected()
-            && redraw
-        {
+        if self.remote_active() && redraw {
             if pulse {
-                c.refresh_system_volume();
+                self.pet.refresh_system_volume();
             }
             self.remote.push_frame(
-                &c.skin_stage.pixels,
+                &self.pet.skin_stage.pixels,
                 skin_engine::STAGE_W as u16,
                 skin_engine::STAGE_H as u16,
-                c.sleeping || c.settings.dnd,
+                self.pet.sleeping || self.pet.settings.dnd,
             );
             self.remote
-                .push_state_json(c.build_remote_state_json(), false);
+                .push_state_json(self.pet.build_remote_state_json(), false);
             if pulse {
-                self.remote.push_hub_json(c.build_remote_hub_json())
+                self.push_remote_hub_if_changed(false);
             }
         }
     }

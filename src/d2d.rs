@@ -2,9 +2,10 @@
 //! Zero GPU / VRAM usage in idle, zero IWICBitmap double-buffering, cached brushes & text formats,
 //! native Windows typography + color emoji, crisp nearest-neighbor pixel art.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::rc::Rc;
 use windows::core::{Interface, PCWSTR, w};
 use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::{
@@ -13,13 +14,12 @@ use windows::Win32::Graphics::Direct2D::Common::{
     D2D_POINT_2F, D2D_RECT_F,
 };
 use windows::Win32::Graphics::Direct2D::{
-    D2D1CreateFactory, ID2D1Bitmap, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
-    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED,
-    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-    D2D1_BITMAP_PROPERTIES, D2D1_CAP_STYLE_ROUND, D2D1_DASH_STYLE_CUSTOM,
-    D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, D2D1_ELLIPSE,
-    D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND, D2D1_RENDER_TARGET_PROPERTIES,
-    D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES,
+    D2D1CreateFactory, ID2D1DCRenderTarget, ID2D1Factory, ID2D1RenderTarget,
+    ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_ANTIALIAS_MODE_ALIASED, D2D1_CAP_STYLE_ROUND,
+    D2D1_DASH_STYLE_CUSTOM, D2D1_DRAW_TEXT_OPTIONS_CLIP, D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
+    D2D1_ELLIPSE, D2D1_FACTORY_TYPE_SINGLE_THREADED, D2D1_LINE_JOIN_ROUND,
+    D2D1_RENDER_TARGET_PROPERTIES, D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1_ROUNDED_RECT,
+    D2D1_STROKE_STYLE_PROPERTIES,
 };
 use windows::Foundation::Numerics::Matrix3x2;
 use windows::Win32::Graphics::DirectWrite::{
@@ -32,7 +32,7 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiAlphaBlend,
+    BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiAlphaBlend, GdiFlush,
     SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ, SRCCOPY,
 };
@@ -53,34 +53,67 @@ struct TextFormatKey {
 }
 
 pub struct D2dContext {
-    pub d2d: ID2D1Factory,
-    pub dwrite: IDWriteFactory,
+    d2d: Rc<RefCell<Option<ID2D1Factory>>>,
+    dwrite: RefCell<Option<IDWriteFactory>>,
     text_formats: RefCell<HashMap<TextFormatKey, IDWriteTextFormat>>,
-    round_stroke: Option<ID2D1StrokeStyle>,
+    round_stroke: RefCell<Option<ID2D1StrokeStyle>>,
 }
 
 impl D2dContext {
+    /// Creates a lazy Direct2D / DirectWrite context.
+    /// Neither `d2d1.dll`/`D3D10Warp.dll` nor `DWrite.dll` factories are created until
+    /// an actual vector or text draw occurs, keeping pure-CPU pet startup & idle zero-D2D!
     pub fn new() -> Result<Self, String> {
-        unsafe {
-            let d2d: ID2D1Factory =
-                D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
-                    .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?;
-            let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
-                .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
-            let round_props = D2D1_STROKE_STYLE_PROPERTIES {
-                startCap: D2D1_CAP_STYLE_ROUND,
-                endCap: D2D1_CAP_STYLE_ROUND,
-                lineJoin: D2D1_LINE_JOIN_ROUND,
-                ..Default::default()
-            };
-            let round_stroke = d2d.CreateStrokeStyle(&round_props, None).ok();
-            Ok(Self {
-                d2d,
-                dwrite,
-                text_formats: RefCell::new(HashMap::with_capacity(16)),
-                round_stroke,
-            })
+        Ok(Self {
+            d2d: Rc::new(RefCell::new(None)),
+            dwrite: RefCell::new(None),
+            text_formats: RefCell::new(HashMap::new()),
+            round_stroke: RefCell::new(None),
+        })
+    }
+
+    fn ensure_d2d_factory(cell: &RefCell<Option<ID2D1Factory>>) -> Result<ID2D1Factory, String> {
+        if let Some(ref f) = *cell.borrow() {
+            return Ok(f.clone());
         }
+        let d2d: ID2D1Factory = unsafe {
+            D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)
+                .map_err(|e| format!("D2D1CreateFactory failed: {e}"))?
+        };
+        *cell.borrow_mut() = Some(d2d.clone());
+        Ok(d2d)
+    }
+
+    fn d2d_factory(&self) -> Result<ID2D1Factory, String> {
+        Self::ensure_d2d_factory(&self.d2d)
+    }
+
+    fn dwrite_factory(&self) -> Result<IDWriteFactory, String> {
+        if let Some(ref dw) = *self.dwrite.borrow() {
+            return Ok(dw.clone());
+        }
+        let dwrite: IDWriteFactory = unsafe {
+            DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?
+        };
+        *self.dwrite.borrow_mut() = Some(dwrite.clone());
+        Ok(dwrite)
+    }
+
+    fn round_stroke(&self) -> Option<ID2D1StrokeStyle> {
+        if let Some(ref s) = *self.round_stroke.borrow() {
+            return Some(s.clone());
+        }
+        let d2d = self.d2d_factory().ok()?;
+        let round_props = D2D1_STROKE_STYLE_PROPERTIES {
+            startCap: D2D1_CAP_STYLE_ROUND,
+            endCap: D2D1_CAP_STYLE_ROUND,
+            lineJoin: D2D1_LINE_JOIN_ROUND,
+            ..Default::default()
+        };
+        let style = unsafe { d2d.CreateStrokeStyle(&round_props, None).ok()? };
+        *self.round_stroke.borrow_mut() = Some(style.clone());
+        Some(style)
     }
 
     pub fn make_text_format(
@@ -118,6 +151,7 @@ impl D2dContext {
             return Ok(cached.clone());
         }
 
+        let dwrite = self.dwrite_factory()?;
         let wfam: Vec<u16> = family.encode_utf16().chain(std::iter::once(0)).collect();
         let weight = if bold {
             DWRITE_FONT_WEIGHT_BOLD
@@ -127,8 +161,7 @@ impl D2dContext {
             DWRITE_FONT_WEIGHT_NORMAL
         };
         unsafe {
-            let fmt = self
-                .dwrite
+            let fmt = dwrite
                 .CreateTextFormat(
                     PCWSTR(wfam.as_ptr()),
                     None,
@@ -164,11 +197,13 @@ impl D2dContext {
     }
 
     pub fn measure_text(&self, text: &str, fmt: &IDWriteTextFormat, max_w: f32, max_h: f32) -> (f32, f32) {
+        let Ok(dwrite) = self.dwrite_factory() else {
+            return (0.0, 0.0);
+        };
         let wide: Vec<u16> = text.encode_utf16().collect();
         unsafe {
-            let Ok(layout): Result<IDWriteTextLayout, _> = self
-                .dwrite
-                .CreateTextLayout(&wide, fmt, max_w.max(1.0), max_h.max(1.0))
+            let Ok(layout): Result<IDWriteTextLayout, _> =
+                dwrite.CreateTextLayout(&wide, fmt, max_w.max(1.0), max_h.max(1.0))
             else {
                 return (0.0, 0.0);
             };
@@ -240,28 +275,74 @@ impl Drop for GdiDib {
     }
 }
 
+struct D2dTarget {
+    /// Cached single solid brush mutated via `SetColor` — zero COM brush allocs per frame.
+    brush: Option<ID2D1SolidColorBrush>,
+    rt: ID2D1RenderTarget,
+    dc_rt: ID2D1DCRenderTarget,
+}
+
 pub struct LayeredSurface {
     pub width: i32,
     pub height: i32,
-    /// Cached single solid brush mutated via `SetColor` — zero COM brush allocs per frame.
-    brush: RefCell<Option<ID2D1SolidColorBrush>>,
-    /// Optional cached D2D bitmap for nearest-neighbor blitting of a dynamic sprite buffer.
-    sprite_bmp: Option<(u32, u32, ID2D1Bitmap)>,
-    /// Optional cached D2D bitmap for linear-filtered overlays (e.g. drop-shadow glow).
-    linear_bmp: RefCell<Option<(u32, u32, ID2D1Bitmap)>>,
-    /// Optional immutable background bitmap (uploaded once, e.g. frozen desktop in screenshot editor).
-    static_bg: Option<(u32, u32, ID2D1Bitmap)>,
-    pub rt: ID2D1RenderTarget,
-    dc_rt: ID2D1DCRenderTarget,
-    /// Declared LAST so `dc_rt` and all D2D resources drop BEFORE `DeleteDC`/`DeleteObject`!
+    d2d_factory: Rc<RefCell<Option<ID2D1Factory>>>,
+    /// Lazily created on first `begin_draw()` / `begin_draw_no_clear()`.
+    /// Declared BEFORE `gdi` so `dc_rt` and all D2D resources drop BEFORE `DeleteDC`/`DeleteObject`!
+    target: RefCell<Option<D2dTarget>>,
+    d2d_active: Cell<bool>,
     gdi: GdiDib,
 }
 
+#[inline(always)]
+fn blend_pbgra_px(dst: &mut [u8], mut sb: u32, mut sg: u32, mut sr: u32, mut sa: u32, op: u32) {
+    if sa == 0 {
+        return;
+    }
+    if op < 255 {
+        sb = (sb * op + 127) / 255;
+        sg = (sg * op + 127) / 255;
+        sr = (sr * op + 127) / 255;
+        sa = (sa * op + 127) / 255;
+        if sa == 0 {
+            return;
+        }
+    }
+    if sa == 255 || dst[3] == 0 {
+        dst[0] = sb.min(255) as u8;
+        dst[1] = sg.min(255) as u8;
+        dst[2] = sr.min(255) as u8;
+        dst[3] = sa.min(255) as u8;
+        return;
+    }
+    let inv = 255 - sa;
+    dst[0] = (sb + (dst[0] as u32 * inv + 127) / 255).min(255) as u8;
+    dst[1] = (sg + (dst[1] as u32 * inv + 127) / 255).min(255) as u8;
+    dst[2] = (sr + (dst[2] as u32 * inv + 127) / 255).min(255) as u8;
+    dst[3] = (sa + (dst[3] as u32 * inv + 127) / 255).min(255) as u8;
+}
+
 impl LayeredSurface {
+    /// Allocates only the 32-bpp top-down GDI DIBSection; Direct2D/WARP is created lazily
+    /// on first vector/text `begin_draw*()` call (0 D2D/WARP cost for pure-CPU pet frames!).
     pub fn new(ctx: &D2dContext, width: i32, height: i32) -> Result<Self, String> {
         let w = width.max(1);
         let h = height.max(1);
         let gdi = GdiDib::new(w, h)?;
+        Ok(Self {
+            width: w,
+            height: h,
+            d2d_factory: Rc::clone(&ctx.d2d),
+            target: RefCell::new(None),
+            d2d_active: Cell::new(false),
+            gdi,
+        })
+    }
+
+    fn ensure_d2d_target(&self) -> Result<(), String> {
+        if self.target.borrow().is_some() {
+            return Ok(());
+        }
+        let d2d = D2dContext::ensure_d2d_factory(&self.d2d_factory)?;
         unsafe {
             let props = D2D1_RENDER_TARGET_PROPERTIES {
                 r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
@@ -273,65 +354,56 @@ impl LayeredSurface {
                 dpiY: 96.0,
                 ..Default::default()
             };
-            let dc_rt: ID2D1DCRenderTarget = ctx
-                .d2d
+            let dc_rt: ID2D1DCRenderTarget = d2d
                 .CreateDCRenderTarget(&props)
                 .map_err(|e| format!("CreateDCRenderTarget failed: {e}"))?;
             let subrect = RECT {
                 left: 0,
                 top: 0,
-                right: w,
-                bottom: h,
+                right: self.width,
+                bottom: self.height,
             };
             dc_rt
-                .BindDC(gdi.mem_dc, &subrect)
+                .BindDC(self.gdi.mem_dc, &subrect)
                 .map_err(|e| format!("DCRenderTarget BindDC failed: {e}"))?;
             let rt: ID2D1RenderTarget = dc_rt
                 .cast()
                 .map_err(|e| format!("cast ID2D1RenderTarget failed: {e}"))?;
-
-            Ok(Self {
-                width: w,
-                height: h,
-                brush: RefCell::new(None),
-                sprite_bmp: None,
-                linear_bmp: RefCell::new(None),
-                static_bg: None,
+            *self.target.borrow_mut() = Some(D2dTarget {
+                brush: None,
                 rt,
                 dc_rt,
-                gdi,
-            })
+            });
+            Ok(())
         }
     }
 
     #[inline]
-    fn with_brush(&self, col: ColorF, f: impl FnOnce(&ID2D1SolidColorBrush)) {
+    fn with_brush(&self, col: ColorF, f: impl FnOnce(&ID2D1RenderTarget, &ID2D1SolidColorBrush)) {
+        let mut guard = self.target.borrow_mut();
+        let Some(ref mut t) = *guard else {
+            return;
+        };
         let d2d_col = col.to_d2d();
-        let mut slot = self.brush.borrow_mut();
-        if let Some(ref b) = *slot {
+        if let Some(ref b) = t.brush {
             unsafe {
                 b.SetColor(&d2d_col);
             }
-            f(b);
+            f(&t.rt, b);
             return;
         }
-        if let Ok(b) = unsafe { self.rt.CreateSolidColorBrush(&d2d_col, None) } {
-            f(&b);
-            *slot = Some(b);
+        if let Ok(b) = unsafe { t.rt.CreateSolidColorBrush(&d2d_col, None) } {
+            f(&t.rt, &b);
+            t.brush = Some(b);
         }
     }
 
-    pub fn resize_if_needed(&mut self, ctx: &D2dContext, width: i32, height: i32) -> Result<(), String> {
+    pub fn resize_if_needed(&mut self, _ctx: &D2dContext, width: i32, height: i32) -> Result<(), String> {
         let w = width.max(1);
         let h = height.max(1);
         if self.width == w && self.height == h {
             return Ok(());
         }
-        // Drop cached bitmaps first so transient memory drops before allocating the new DIB.
-        self.static_bg = None;
-        self.sprite_bmp = None;
-        *self.linear_bmp.borrow_mut() = None;
-
         let new_gdi = GdiDib::new(w, h)?;
         let subrect = RECT {
             left: 0,
@@ -339,87 +411,289 @@ impl LayeredSurface {
             right: w,
             bottom: h,
         };
-        if unsafe { self.dc_rt.BindDC(new_gdi.mem_dc, &subrect) }.is_ok() {
-            // Reuses existing ID2D1DCRenderTarget & cached solid brush; immediately drops old DIB!
-            self.gdi = new_gdi;
-            self.width = w;
-            self.height = h;
-            Ok(())
-        } else {
-            drop(new_gdi);
-            *self = Self::new(ctx, w, h)?;
-            Ok(())
+        let mut drop_target = false;
+        if let Some(ref t) = *self.target.borrow() {
+            if unsafe { t.dc_rt.BindDC(new_gdi.mem_dc, &subrect) }.is_err() {
+                drop_target = true;
+            }
+        }
+        if drop_target {
+            // Drop old D2D target before replacing GdiDib; next begin_draw will lazily recreate it.
+            *self.target.borrow_mut() = None;
+            self.d2d_active.set(false);
+        }
+        self.gdi = new_gdi;
+        self.width = w;
+        self.height = h;
+        Ok(())
+    }
+
+    /// Zeroes the entire bound 32-bpp DIBSection to transparent black without touching Direct2D.
+    pub fn clear_dib(&self) {
+        if self.target.borrow().is_some() {
+            unsafe {
+                let _ = GdiFlush();
+            }
+        }
+        unsafe {
+            std::ptr::write_bytes(self.gdi.dib_bits, 0, self.gdi.dib_byte_len);
         }
     }
 
     pub fn begin_draw(&self) {
-        unsafe {
-            self.rt.BeginDraw();
-            self.rt.Clear(Some(&D2D1_COLOR_F {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.0,
-            }));
+        if self.ensure_d2d_target().is_err() {
+            return;
+        }
+        if let Some(ref t) = *self.target.borrow() {
+            unsafe {
+                t.rt.BeginDraw();
+                t.rt.Clear(Some(&D2D1_COLOR_F {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                }));
+            }
+            self.d2d_active.set(true);
         }
     }
 
     pub fn begin_draw_no_clear(&self) {
-        unsafe {
-            self.rt.BeginDraw();
+        if self.ensure_d2d_target().is_err() {
+            return;
+        }
+        if let Some(ref t) = *self.target.borrow() {
+            unsafe {
+                t.rt.BeginDraw();
+            }
+            self.d2d_active.set(true);
         }
     }
 
-    /// Uploads an immutable PBGRA32 image once into a cached D2D bitmap (0 copy per frame thereafter).
-    pub fn upload_static_bg(&mut self, src_w: u32, src_h: u32, pbgra: &[u8]) {
-        if src_w == 0 || src_h == 0 || pbgra.len() < (src_w as usize * src_h as usize * 4) {
+    /// Pure-CPU nearest-neighbor PBGRA32 blitter directly into `GdiDib` (`dib_bits`).
+    /// Zero `ID2D1Bitmap` / `CopyFromMemory` / `D3D10Warp` staging texture allocations!
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_pbgra_nearest(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        pbgra: &[u8],
+        dst_x: f32,
+        dst_y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        opacity: f32,
+    ) {
+        if src_w == 0
+            || src_h == 0
+            || dst_w <= 0.0
+            || dst_h <= 0.0
+            || opacity <= 0.0
+            || pbgra.len() < (src_w as usize) * (src_h as usize) * 4
+        {
             return;
         }
-        unsafe {
-            let props = D2D1_BITMAP_PROPERTIES {
-                pixelFormat: D2D1_PIXEL_FORMAT {
-                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                },
-                dpiX: 96.0,
-                dpiY: 96.0,
-            };
-            if let Ok(bmp) = self.rt.CreateBitmap(
-                windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
-                    width: src_w,
-                    height: src_h,
-                },
-                Some(pbgra.as_ptr() as *const _),
-                src_w * 4,
-                &props,
-            ) {
-                self.static_bg = Some((src_w, src_h, bmp));
+        let op = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if op == 0 {
+            return;
+        }
+        let ix0 = ((dst_x - 0.5).ceil() as i32).clamp(0, self.width);
+        let iy0 = ((dst_y - 0.5).ceil() as i32).clamp(0, self.height);
+        let ix1 = ((dst_x + dst_w - 0.5).ceil() as i32).clamp(ix0, self.width);
+        let iy1 = ((dst_y + dst_h - 0.5).ceil() as i32).clamp(iy0, self.height);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return;
+        }
+        if self.target.borrow().is_some() {
+            unsafe {
+                let _ = GdiFlush();
             }
         }
-    }
 
-    /// Blits only the sub-rectangle `(x, y, w, h)` of the cached static background (1:1 pixels).
-    pub fn draw_static_bg_rect(&self, x: f32, y: f32, w: f32, h: f32) {
-        if w <= 0.0 || h <= 0.0 {
-            return;
+        let sw = src_w as i32;
+        let sh = src_h as i32;
+        let sw_f = src_w as f32;
+        let sh_f = src_h as f32;
+        let inv_dw = sw_f / dst_w;
+        let inv_dh = sh_f / dst_h;
+        let src_stride = (src_w as usize) * 4;
+        let dst_stride = (self.width as usize) * 4;
+
+        let span_w = (ix1 - ix0) as usize;
+        let mut sx_lut = Vec::with_capacity(span_w);
+        for x in ix0..ix1 {
+            let sx = (((x as f32 + 0.5 - dst_x) * inv_dw).floor() as i32).clamp(0, sw - 1);
+            sx_lut.push((sx as usize) * 4);
         }
-        if let Some((_, _, ref bmp)) = self.static_bg {
-            let rc = D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + w,
-                bottom: y + h,
-            };
-            unsafe {
-                self.rt.DrawBitmap(
-                    bmp,
-                    Some(&rc),
-                    1.0,
-                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    Some(&rc),
+
+        let dst_buf =
+            unsafe { std::slice::from_raw_parts_mut(self.gdi.dib_bits, self.gdi.dib_byte_len) };
+        for y in iy0..iy1 {
+            let sy = (((y as f32 + 0.5 - dst_y) * inv_dh).floor() as i32).clamp(0, sh - 1);
+            let src_row = &pbgra[(sy as usize) * src_stride..(sy as usize + 1) * src_stride];
+            let dst_row_off = (y as usize) * dst_stride;
+            for (k, &s_off) in sx_lut.iter().enumerate() {
+                let sa = src_row[s_off + 3] as u32;
+                if sa == 0 {
+                    continue;
+                }
+                let d_off = dst_row_off + ((ix0 as usize) + k) * 4;
+                blend_pbgra_px(
+                    &mut dst_buf[d_off..d_off + 4],
+                    src_row[s_off] as u32,
+                    src_row[s_off + 1] as u32,
+                    src_row[s_off + 2] as u32,
+                    sa,
+                    op,
                 );
             }
         }
+    }
+
+    /// Pure-CPU bilinear-filtered PBGRA32 blitter directly into `GdiDib` (`dib_bits`),
+    /// with optional `[x0, y0, x1, y1]` destination clip rectangle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_pbgra_linear_clipped(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        pbgra: &[u8],
+        dst_x: f32,
+        dst_y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        opacity: f32,
+        clip: Option<[f32; 4]>,
+    ) {
+        if src_w == 0
+            || src_h == 0
+            || dst_w <= 0.0
+            || dst_h <= 0.0
+            || opacity <= 0.0
+            || pbgra.len() < (src_w as usize) * (src_h as usize) * 4
+        {
+            return;
+        }
+        let op = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if op == 0 {
+            return;
+        }
+        let mut ix0 = ((dst_x - 0.5).ceil() as i32).clamp(0, self.width);
+        let mut iy0 = ((dst_y - 0.5).ceil() as i32).clamp(0, self.height);
+        let mut ix1 = ((dst_x + dst_w - 0.5).ceil() as i32).clamp(ix0, self.width);
+        let mut iy1 = ((dst_y + dst_h - 0.5).ceil() as i32).clamp(iy0, self.height);
+        if let Some([cx0, cy0, cx1, cy1]) = clip {
+            ix0 = ix0.max((cx0.ceil() as i32).clamp(0, self.width));
+            iy0 = iy0.max((cy0.ceil() as i32).clamp(0, self.height));
+            ix1 = ix1.min((cx1.floor() as i32).clamp(0, self.width));
+            iy1 = iy1.min((cy1.floor() as i32).clamp(0, self.height));
+        }
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return;
+        }
+        if self.target.borrow().is_some() {
+            unsafe {
+                let _ = GdiFlush();
+            }
+        }
+
+        let sw = src_w as i32;
+        let sh = src_h as i32;
+        let inv_dw = (src_w as f32) / dst_w;
+        let inv_dh = (src_h as f32) / dst_h;
+        let src_stride = (src_w as usize) * 4;
+        let dst_stride = (self.width as usize) * 4;
+
+        let span_w = (ix1 - ix0) as usize;
+        let mut x_samples = Vec::with_capacity(span_w);
+        for x in ix0..ix1 {
+            let fx = (x as f32 + 0.5 - dst_x) * inv_dw - 0.5;
+            let (x0, x1, wx1) = if fx <= 0.0 {
+                (0usize, 0usize, 0u32)
+            } else if fx >= (sw - 1) as f32 {
+                let last = (sw - 1) as usize * 4;
+                (last, last, 0u32)
+            } else {
+                let xi = fx.floor() as i32;
+                let frac = ((fx - xi as f32) * 256.0).round() as u32;
+                ((xi as usize) * 4, ((xi + 1) as usize) * 4, frac.min(256))
+            };
+            x_samples.push((x0, x1, wx1));
+        }
+
+        let dst_buf =
+            unsafe { std::slice::from_raw_parts_mut(self.gdi.dib_bits, self.gdi.dib_byte_len) };
+        for y in iy0..iy1 {
+            let fy = (y as f32 + 0.5 - dst_y) * inv_dh - 0.5;
+            let (y0, y1, wy1) = if fy <= 0.0 {
+                (0usize, 0usize, 0u32)
+            } else if fy >= (sh - 1) as f32 {
+                let last = (sh - 1) as usize;
+                (last, last, 0u32)
+            } else {
+                let yi = fy.floor() as i32;
+                let frac = ((fy - yi as f32) * 256.0).round() as u32;
+                (yi as usize, (yi + 1) as usize, frac.min(256))
+            };
+            let wy0 = 256 - wy1;
+            let row0 = &pbgra[y0 * src_stride..(y0 + 1) * src_stride];
+            let row1 = &pbgra[y1 * src_stride..(y1 + 1) * src_stride];
+            let dst_row_off = (y as usize) * dst_stride;
+
+            for (k, &(x0, x1, wx1)) in x_samples.iter().enumerate() {
+                let wx0 = 256 - wx1;
+                let w00 = wx0 * wy0;
+                let w10 = wx1 * wy0;
+                let w01 = wx0 * wy1;
+                let w11 = wx1 * wy1;
+
+                let sa = (row0[x0 + 3] as u32 * w00
+                    + row0[x1 + 3] as u32 * w10
+                    + row1[x0 + 3] as u32 * w01
+                    + row1[x1 + 3] as u32 * w11
+                    + 32768)
+                    >> 16;
+                if sa == 0 {
+                    continue;
+                }
+                let sb = (row0[x0] as u32 * w00
+                    + row0[x1] as u32 * w10
+                    + row1[x0] as u32 * w01
+                    + row1[x1] as u32 * w11
+                    + 32768)
+                    >> 16;
+                let sg = (row0[x0 + 1] as u32 * w00
+                    + row0[x1 + 1] as u32 * w10
+                    + row1[x0 + 1] as u32 * w01
+                    + row1[x1 + 1] as u32 * w11
+                    + 32768)
+                    >> 16;
+                let sr = (row0[x0 + 2] as u32 * w00
+                    + row0[x1 + 2] as u32 * w10
+                    + row1[x0 + 2] as u32 * w01
+                    + row1[x1 + 2] as u32 * w11
+                    + 32768)
+                    >> 16;
+
+                let d_off = dst_row_off + ((ix0 as usize) + k) * 4;
+                blend_pbgra_px(&mut dst_buf[d_off..d_off + 4], sb, sg, sr, sa, op);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_pbgra_linear(
+        &self,
+        src_w: u32,
+        src_h: u32,
+        pbgra: &[u8],
+        dst_x: f32,
+        dst_y: f32,
+        dst_w: f32,
+        dst_h: f32,
+        opacity: f32,
+    ) {
+        self.blit_pbgra_linear_clipped(src_w, src_h, pbgra, dst_x, dst_y, dst_w, dst_h, opacity, None);
     }
 
     pub fn fill_rect(&self, x: f32, y: f32, w: f32, h: f32, col: ColorF) {
@@ -432,8 +706,8 @@ impl LayeredSurface {
             right: x + w,
             bottom: y + h,
         };
-        self.with_brush(col, |brush| unsafe {
-            self.rt.FillRectangle(&rect, brush);
+        self.with_brush(col, |rt, brush| unsafe {
+            rt.FillRectangle(&rect, brush);
         });
     }
 
@@ -448,8 +722,8 @@ impl LayeredSurface {
             right: x + w - half,
             bottom: y + h - half,
         };
-        self.with_brush(col, |brush| unsafe {
-            self.rt.DrawRectangle(&rect, brush, stroke, None);
+        self.with_brush(col, |rt, brush| unsafe {
+            rt.DrawRectangle(&rect, brush, stroke, None);
         });
     }
 
@@ -467,8 +741,8 @@ impl LayeredSurface {
             radiusX: r,
             radiusY: r,
         };
-        self.with_brush(col, |brush| unsafe {
-            self.rt.FillRoundedRectangle(&rr, brush);
+        self.with_brush(col, |rt, brush| unsafe {
+            rt.FillRoundedRectangle(&rr, brush);
         });
     }
 
@@ -487,14 +761,14 @@ impl LayeredSurface {
             radiusX: r,
             radiusY: r,
         };
-        self.with_brush(col, |brush| unsafe {
-            self.rt.DrawRoundedRectangle(&rr, brush, stroke, None);
+        self.with_brush(col, |rt, brush| unsafe {
+            rt.DrawRoundedRectangle(&rr, brush, stroke, None);
         });
     }
 
     pub fn draw_line(&self, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, col: ColorF) {
-        self.with_brush(col, |brush| unsafe {
-            self.rt.DrawLine(
+        self.with_brush(col, |rt, brush| unsafe {
+            rt.DrawLine(
                 D2D_POINT_2F { x: x0, y: y0 },
                 D2D_POINT_2F { x: x1, y: y1 },
                 brush,
@@ -505,13 +779,14 @@ impl LayeredSurface {
     }
 
     pub fn draw_line_round(&self, ctx: &D2dContext, x0: f32, y0: f32, x1: f32, y1: f32, width: f32, col: ColorF) {
-        self.with_brush(col, |brush| unsafe {
-            self.rt.DrawLine(
+        let stroke = ctx.round_stroke();
+        self.with_brush(col, |rt, brush| unsafe {
+            rt.DrawLine(
                 D2D_POINT_2F { x: x0, y: y0 },
                 D2D_POINT_2F { x: x1, y: y1 },
                 brush,
                 width,
-                ctx.round_stroke.as_ref(),
+                stroke.as_ref(),
             );
         });
     }
@@ -520,13 +795,14 @@ impl LayeredSurface {
         if w <= 0.0 || h <= 0.0 {
             return;
         }
+        let Ok(d2d) = ctx.d2d_factory() else { return; };
         unsafe {
             let props = D2D1_STROKE_STYLE_PROPERTIES {
                 dashStyle: D2D1_DASH_STYLE_CUSTOM,
                 ..Default::default()
             };
             let dashes = [dash / stroke.max(1.0), gap / stroke.max(1.0)];
-            let style = ctx.d2d.CreateStrokeStyle(&props, Some(&dashes)).ok();
+            let style = d2d.CreateStrokeStyle(&props, Some(&dashes)).ok();
             let half = stroke * 0.5;
             let rect = D2D_RECT_F {
                 left: x + half,
@@ -534,23 +810,24 @@ impl LayeredSurface {
                 right: x + w - half,
                 bottom: y + h - half,
             };
-            self.with_brush(col, |brush| {
-                self.rt.DrawRectangle(&rect, brush, stroke, style.as_ref());
+            self.with_brush(col, |rt, brush| {
+                rt.DrawRectangle(&rect, brush, stroke, style.as_ref());
             });
         }
     }
 
     pub fn fill_triangle(&self, ctx: &D2dContext, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), col: ColorF) {
+        let Ok(d2d) = ctx.d2d_factory() else { return; };
         unsafe {
-            let Ok(geo) = ctx.d2d.CreatePathGeometry() else { return; };
+            let Ok(geo) = d2d.CreatePathGeometry() else { return; };
             let Ok(sink) = geo.Open() else { return; };
             sink.BeginFigure(D2D_POINT_2F { x: p0.0, y: p0.1 }, D2D1_FIGURE_BEGIN_FILLED);
             sink.AddLine(D2D_POINT_2F { x: p1.0, y: p1.1 });
             sink.AddLine(D2D_POINT_2F { x: p2.0, y: p2.1 });
             sink.EndFigure(D2D1_FIGURE_END_CLOSED);
             let _ = sink.Close();
-            self.with_brush(col, |brush| {
-                self.rt.FillGeometry(&geo, brush, None);
+            self.with_brush(col, |rt, brush| {
+                rt.FillGeometry(&geo, brush, None);
             });
         }
     }
@@ -564,8 +841,8 @@ impl LayeredSurface {
             radiusX: r,
             radiusY: r,
         };
-        self.with_brush(col, |brush| unsafe {
-            self.rt.FillEllipse(&ell, brush);
+        self.with_brush(col, |rt, brush| unsafe {
+            rt.FillEllipse(&ell, brush);
         });
     }
 
@@ -578,8 +855,8 @@ impl LayeredSurface {
             radiusX: r,
             radiusY: r,
         };
-        self.with_brush(col, |brush| unsafe {
-            self.rt.DrawEllipse(&ell, brush, stroke, None);
+        self.with_brush(col, |rt, brush| unsafe {
+            rt.DrawEllipse(&ell, brush, stroke, None);
         });
     }
 
@@ -591,8 +868,10 @@ impl LayeredSurface {
             self.fill_circle(pts[0].0 - ox, pts[0].1 - oy, width * 0.5, col);
             return;
         }
+        let Ok(d2d) = ctx.d2d_factory() else { return; };
+        let stroke = ctx.round_stroke();
         unsafe {
-            let Ok(geo) = ctx.d2d.CreatePathGeometry() else { return; };
+            let Ok(geo) = d2d.CreatePathGeometry() else { return; };
             let Ok(sink) = geo.Open() else { return; };
             sink.BeginFigure(
                 D2D_POINT_2F { x: pts[0].0 - ox, y: pts[0].1 - oy },
@@ -603,8 +882,8 @@ impl LayeredSurface {
             }
             sink.EndFigure(D2D1_FIGURE_END_OPEN);
             let _ = sink.Close();
-            self.with_brush(col, |brush| {
-                self.rt.DrawGeometry(&geo, brush, width, ctx.round_stroke.as_ref());
+            self.with_brush(col, |rt, brush| {
+                rt.DrawGeometry(&geo, brush, width, stroke.as_ref());
             });
         }
     }
@@ -620,8 +899,8 @@ impl LayeredSurface {
             right: x + w,
             bottom: y + h,
         };
-        self.with_brush(col, |brush| unsafe {
-            self.rt.DrawText(
+        self.with_brush(col, |rt, brush| unsafe {
+            rt.DrawText(
                 &wide,
                 fmt,
                 &rect,
@@ -633,20 +912,24 @@ impl LayeredSurface {
     }
 
     pub fn push_clip(&self, x: f32, y: f32, w: f32, h: f32) {
-        unsafe {
-            let rect = D2D_RECT_F {
-                left: x,
-                top: y,
-                right: x + w.max(0.0),
-                bottom: y + h.max(0.0),
-            };
-            self.rt.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
+        if let Some(ref t) = *self.target.borrow() {
+            unsafe {
+                let rect = D2D_RECT_F {
+                    left: x,
+                    top: y,
+                    right: x + w.max(0.0),
+                    bottom: y + h.max(0.0),
+                };
+                t.rt.PushAxisAlignedClip(&rect, D2D1_ANTIALIAS_MODE_ALIASED);
+            }
         }
     }
 
     pub fn pop_clip(&self) {
-        unsafe {
-            self.rt.PopAxisAlignedClip();
+        if let Some(ref t) = *self.target.borrow() {
+            unsafe {
+                t.rt.PopAxisAlignedClip();
+            }
         }
     }
 
@@ -661,16 +944,23 @@ impl LayeredSurface {
             M31: cx,
             M32: cy,
         };
-        unsafe {
-            self.rt.SetTransform(&rot);
+        if let Some(ref t) = *self.target.borrow() {
+            unsafe {
+                t.rt.SetTransform(&rot);
+            }
         }
     }
 
     fn end_diamond(&self) {
-        unsafe { self.rt.SetTransform(&Matrix3x2::identity()); }
+        if let Some(ref t) = *self.target.borrow() {
+            unsafe {
+                t.rt.SetTransform(&Matrix3x2::identity());
+            }
+        }
     }
 
-    /// Uploads a PBGRA32 buffer (e.g. 180x158 pet stage) and draws it with crisp nearest-neighbor scaling.
+    /// Blits a PBGRA32 buffer with crisp nearest-neighbor scaling directly on CPU (no `ID2D1Bitmap::CopyFromMemory`).
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn draw_pbgra_nearest(
         &mut self,
         src_w: u32,
@@ -682,57 +972,18 @@ impl LayeredSurface {
         dst_h: f32,
         opacity: f32,
     ) {
-        if src_w == 0 || src_h == 0 || pbgra.len() < (src_w as usize * src_h as usize * 4) {
-            return;
+        let was_active = self.d2d_active.get();
+        if was_active {
+            let _ = self.end_draw_to_dib();
         }
-        unsafe {
-            let need_create = match &self.sprite_bmp {
-                Some((bw, bh, _)) => *bw != src_w || *bh != src_h,
-                None => true,
-            };
-            if need_create {
-                let props = D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                };
-                if let Ok(bmp) = self.rt.CreateBitmap(
-                    windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
-                        width: src_w,
-                        height: src_h,
-                    },
-                    Some(pbgra.as_ptr() as *const _),
-                    src_w * 4,
-                    &props,
-                ) {
-                    self.sprite_bmp = Some((src_w, src_h, bmp));
-                }
-            } else if let Some((_, _, ref bmp)) = self.sprite_bmp {
-                let _ = bmp.CopyFromMemory(None, pbgra.as_ptr() as *const _, src_w * 4);
-            }
-
-            if let Some((_, _, ref bmp)) = self.sprite_bmp {
-                let dest = D2D_RECT_F {
-                    left: dst_x,
-                    top: dst_y,
-                    right: dst_x + dst_w,
-                    bottom: dst_y + dst_h,
-                };
-                self.rt.DrawBitmap(
-                    bmp,
-                    Some(&dest),
-                    opacity.clamp(0.0, 1.0),
-                    D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
-                    None,
-                );
-            }
+        self.blit_pbgra_nearest(src_w, src_h, pbgra, dst_x, dst_y, dst_w, dst_h, opacity);
+        if was_active {
+            self.begin_draw_no_clear();
         }
     }
 
-    /// Uploads a PBGRA32 buffer (e.g. Gaussian drop-shadow glow) into a cached bitmap and draws it with smooth linear filtering.
+    /// Blits a PBGRA32 buffer with smooth bilinear filtering directly on CPU (no `ID2D1Bitmap::CopyFromMemory`).
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub fn draw_pbgra_linear(
         &self,
         src_w: u32,
@@ -744,65 +995,28 @@ impl LayeredSurface {
         dst_h: f32,
         opacity: f32,
     ) {
-        if src_w == 0 || src_h == 0 || pbgra.len() < (src_w as usize * src_h as usize * 4) {
-            return;
+        let was_active = self.d2d_active.get();
+        if was_active {
+            let _ = self.end_draw_to_dib();
         }
-        unsafe {
-            let mut slot = self.linear_bmp.borrow_mut();
-            let need_create = match &*slot {
-                Some((bw, bh, _)) => *bw != src_w || *bh != src_h,
-                None => true,
-            };
-            if need_create {
-                let props = D2D1_BITMAP_PROPERTIES {
-                    pixelFormat: D2D1_PIXEL_FORMAT {
-                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                        alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-                    },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                };
-                if let Ok(bmp) = self.rt.CreateBitmap(
-                    windows::Win32::Graphics::Direct2D::Common::D2D_SIZE_U {
-                        width: src_w,
-                        height: src_h,
-                    },
-                    Some(pbgra.as_ptr() as *const _),
-                    src_w * 4,
-                    &props,
-                ) {
-                    *slot = Some((src_w, src_h, bmp));
-                }
-            } else if let Some((_, _, ref bmp)) = *slot {
-                let _ = bmp.CopyFromMemory(None, pbgra.as_ptr() as *const _, src_w * 4);
-            }
-            if let Some((_, _, ref bmp)) = *slot {
-                let dest = D2D_RECT_F {
-                    left: dst_x,
-                    top: dst_y,
-                    right: dst_x + dst_w,
-                    bottom: dst_y + dst_h,
-                };
-                self.rt.DrawBitmap(
-                    bmp,
-                    Some(&dest),
-                    opacity.clamp(0.0, 1.0),
-                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                    None,
-                );
-            }
+        self.blit_pbgra_linear(src_w, src_h, pbgra, dst_x, dst_y, dst_w, dst_h, opacity);
+        if was_active {
+            self.begin_draw_no_clear();
         }
     }
 
-    /// Finishes drawing directly into the bound GDI DIBSection (zero WIC copy).
+    /// Finishes drawing into the bound GDI DIBSection (idempotent no-op for pure-CPU frames).
     pub fn end_draw_to_dib(&self) -> Result<(), String> {
-        unsafe {
-            self.rt
-                .EndDraw(None, None)
-                .map_err(|e| format!("D2D EndDraw failed: {e}"))?;
-            let _ = &self.dc_rt;
-            Ok(())
+        if !self.d2d_active.replace(false) {
+            return Ok(());
         }
+        if let Some(ref t) = *self.target.borrow() {
+            unsafe {
+                t.rt.EndDraw(None, None)
+                    .map_err(|e| format!("D2D EndDraw failed: {e}"))?;
+            }
+        }
+        Ok(())
     }
 
     /// Presents the finished surface to a WS_EX_LAYERED window with per-pixel alpha!
@@ -953,10 +1167,28 @@ mod tests {
     fn resize_if_needed_reuses_dc_render_target_and_draws_cleanly() {
         let ctx = D2dContext::new().expect("D2dContext::new");
         let mut surf = LayeredSurface::new(&ctx, 128, 64).expect("LayeredSurface::new");
+        assert!(surf.target.borrow().is_none(), "D2D target must stay lazy until first begin_draw");
+        assert!(ctx.d2d.borrow().is_none(), "D2D factory must stay lazy until first begin_draw");
+
+        // Pure-CPU blit must NOT initialize Direct2D/WARP!
+        let sprite = [40u8, 80, 255, 255].repeat(4 * 4);
+        surf.clear_dib();
+        surf.blit_pbgra_nearest(4, 4, &sprite, 8.0, 8.0, 16.0, 16.0, 1.0);
+        assert!(surf.target.borrow().is_none(), "pure-CPU blit must not create D2D target");
+        assert!(ctx.d2d.borrow().is_none(), "pure-CPU blit must not create D2D factory");
+        surf.end_draw_to_dib().expect("pure-CPU end_draw_to_dib no-op");
+        let cpu_bytes = surf.copy_bgra_bytes();
+        let cpu_off = (12 * 128 + 12) * 4;
+        assert_eq!(&cpu_bytes[cpu_off..cpu_off + 4], &[40, 80, 255, 255]);
+        assert_eq!(&cpu_bytes[0..4], &[0, 0, 0, 0]);
+
+        // First begin_draw lazily initializes D2D target, and subsequent resizes reuse it.
         let fmt = ctx
             .make_text_format("Segoe UI", 14.0, true, false, TextAlign::Left, true, false)
             .expect("make_text_format");
-        let rt_ptr_0 = surf.dc_rt.as_raw();
+        surf.begin_draw();
+        surf.end_draw_to_dib().expect("init end_draw");
+        let rt_ptr_0 = surf.target.borrow().as_ref().unwrap().dc_rt.as_raw();
 
         for (w, h, col, label) in [
             (128, 64, ColorF::rgb(255, 60, 40), "A1"),
@@ -967,7 +1199,7 @@ mod tests {
             assert_eq!(surf.width, w);
             assert_eq!(surf.height, h);
             assert_eq!(
-                surf.dc_rt.as_raw(),
+                surf.target.borrow().as_ref().unwrap().dc_rt.as_raw(),
                 rt_ptr_0,
                 "ID2D1DCRenderTarget must be reused across resize to {w}x{h}"
             );

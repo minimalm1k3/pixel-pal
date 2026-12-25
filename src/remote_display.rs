@@ -85,16 +85,17 @@ pub struct RemoteStatus {
 }
 
 struct Outbox {
-    pending_frame: Option<Vec<u8>>,
-    pending_state: Option<String>,
-    pending_hub: Option<String>,
+    pending_frame: Option<Arc<[u8]>>,
+    pending_state: Option<Arc<str>>,
+    pending_hub: Option<Arc<str>>,
     pending_sounds: VecDeque<String>,
-    cached_frame: Option<Vec<u8>>,
-    cached_state: Option<String>,
-    cached_hub: Option<String>,
+    cached_frame: Option<Arc<[u8]>>,
+    cached_state: Option<Arc<str>>,
+    cached_hub: Option<Arc<str>>,
     last_frame_hash: u64,
     last_frame_at: Option<Instant>,
     last_state_hash: u64,
+    last_hub_hash: u64,
     kick_active: bool,
 }
 
@@ -111,6 +112,7 @@ impl Outbox {
             last_frame_hash: 0,
             last_frame_at: Instant::now().checked_sub(Duration::from_secs(10)),
             last_state_hash: 0,
+            last_hub_hash: 0,
             kick_active: false,
         }
     }
@@ -842,10 +844,11 @@ impl RemoteServerHandle {
         };
         drop(comp_guard);
 
+        let packet: Arc<[u8]> = Arc::from(packet);
         let mut ob = lock_unpoison(&self.outbox);
         ob.last_frame_hash = hash;
         ob.last_frame_at = Some(now);
-        ob.cached_frame = Some(packet.clone());
+        ob.cached_frame = Some(Arc::clone(&packet));
         ob.pending_frame = Some(packet);
     }
 
@@ -856,17 +859,24 @@ impl RemoteServerHandle {
             return;
         }
         ob.last_state_hash = hash;
-        ob.cached_state = Some(json.clone());
+        let shared: Arc<str> = Arc::from(json);
+        ob.cached_state = Some(Arc::clone(&shared));
         if self.is_connected() {
-            ob.pending_state = Some(json);
+            ob.pending_state = Some(shared);
         }
     }
 
     pub fn push_hub_json(&self, json: String) {
+        let hash = fnv1a_bytes(json.as_bytes());
         let mut ob = lock_unpoison(&self.outbox);
-        ob.cached_hub = Some(json.clone());
+        if ob.last_hub_hash == hash && ob.cached_hub.as_deref() == Some(json.as_str()) {
+            return;
+        }
+        ob.last_hub_hash = hash;
+        let shared: Arc<str> = Arc::from(json);
+        ob.cached_hub = Some(Arc::clone(&shared));
         if self.is_connected() {
-            ob.pending_hub = Some(json);
+            ob.pending_hub = Some(shared);
         }
     }
 
@@ -992,7 +1002,8 @@ fn write_http_response(
     extra_headers: &[(&str, &str)],
     body: &[u8],
     send_body: bool,
-) {
+    keep_alive: bool,
+) -> bool {
     let mut resp = format!("HTTP/1.1 {status}\r\n");
     if let Some(ct) = content_type {
         resp.push_str(&format!("Content-Type: {ct}\r\n"));
@@ -1003,22 +1014,62 @@ fn write_http_response(
     for (k, v) in extra_headers {
         resp.push_str(&format!("{k}: {v}\r\n"));
     }
-    resp.push_str(&format!(
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    ));
-
-    if stream.write_all(resp.as_bytes()).is_ok() && send_body && !body.is_empty() {
-        let _ = stream.write_all(body);
+    if keep_alive {
+        resp.push_str(&format!(
+            "Content-Length: {}\r\nConnection: keep-alive\r\nKeep-Alive: timeout=2, max=6\r\n\r\n",
+            body.len()
+        ));
+    } else {
+        resp.push_str(&format!(
+            "Content-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        ));
     }
-    let _ = stream.flush();
+
+    let ok = stream.write_all(resp.as_bytes()).is_ok()
+        && (!send_body || body.is_empty() || stream.write_all(body).is_ok())
+        && stream.flush().is_ok();
+    ok
 }
 
-fn handle_http_request(handle: &RemoteServerHandle, stream: &mut TcpStream, header_text: &str) {
+fn client_wants_keep_alive(header_text: &str) -> bool {
+    let request_line = header_text.split("\r\n").next().unwrap_or("");
+    let is_http_10 = request_line.ends_with("HTTP/1.0");
+    let mut saw_close = false;
+    let mut saw_keep_alive = false;
+    for line in header_text.split("\r\n").skip(1) {
+        if let Some((name, val)) = line.split_once(':') {
+            if name.trim().eq_ignore_ascii_case("connection") {
+                for tok in val.split(',') {
+                    let t = tok.trim();
+                    if t.eq_ignore_ascii_case("close") {
+                        saw_close = true;
+                    } else if t.eq_ignore_ascii_case("keep-alive") {
+                        saw_keep_alive = true;
+                    }
+                }
+            }
+        }
+    }
+    if saw_close {
+        false
+    } else if is_http_10 {
+        saw_keep_alive
+    } else {
+        true
+    }
+}
+
+fn handle_http_request(
+    handle: &RemoteServerHandle,
+    stream: &mut TcpStream,
+    header_text: &str,
+    keep_alive: bool,
+) -> bool {
     let ios_enabled = lock_unpoison(&handle.shared).ios_pwa_enabled;
     if !ios_enabled {
-        write_http_response(stream, "403 Forbidden", None, None, &[], b"", false);
-        return;
+        let _ = write_http_response(stream, "403 Forbidden", None, None, &[], b"", false, false);
+        return false;
     }
 
     let request_line = header_text.split("\r\n").next().unwrap_or("");
@@ -1030,7 +1081,7 @@ fn handle_http_request(handle: &RemoteServerHandle, stream: &mut TcpStream, head
         "GET" => true,
         "HEAD" => false,
         _ => {
-            write_http_response(
+            let _ = write_http_response(
                 stream,
                 "405 Method Not Allowed",
                 None,
@@ -1038,8 +1089,9 @@ fn handle_http_request(handle: &RemoteServerHandle, stream: &mut TcpStream, head
                 &[("Allow", "GET, HEAD")],
                 b"",
                 false,
+                false,
             );
-            return;
+            return false;
         }
     };
 
@@ -1051,7 +1103,7 @@ fn handle_http_request(handle: &RemoteServerHandle, stream: &mut TcpStream, head
         .next()
         .unwrap_or(target);
 
-    match path {
+    let wrote = match path {
         "/" | "/index.html" => write_http_response(
             stream,
             "200 OK",
@@ -1060,6 +1112,7 @@ fn handle_http_request(handle: &RemoteServerHandle, stream: &mut TcpStream, head
             &[("X-Content-Type-Options", "nosniff")],
             ios_pwa::INDEX_HTML.as_bytes(),
             send_body,
+            keep_alive,
         ),
         "/manifest.webmanifest" | "/manifest.json" => write_http_response(
             stream,
@@ -1069,6 +1122,7 @@ fn handle_http_request(handle: &RemoteServerHandle, stream: &mut TcpStream, head
             &[("X-Content-Type-Options", "nosniff")],
             ios_pwa::MANIFEST_JSON.as_bytes(),
             send_body,
+            keep_alive,
         ),
         "/icon-180.png"
         | "/apple-touch-icon.png"
@@ -1081,6 +1135,7 @@ fn handle_http_request(handle: &RemoteServerHandle, stream: &mut TcpStream, head
             &[("X-Content-Type-Options", "nosniff")],
             ios_pwa::icon_180_png(),
             send_body,
+            keep_alive,
         ),
         "/icon-512.png" => write_http_response(
             stream,
@@ -1090,6 +1145,7 @@ fn handle_http_request(handle: &RemoteServerHandle, stream: &mut TcpStream, head
             &[("X-Content-Type-Options", "nosniff")],
             ios_pwa::icon_512_png(),
             send_body,
+            keep_alive,
         ),
         _ => write_http_response(
             stream,
@@ -1099,8 +1155,10 @@ fn handle_http_request(handle: &RemoteServerHandle, stream: &mut TcpStream, head
             &[],
             b"Not Found",
             send_body,
+            keep_alive,
         ),
-    }
+    };
+    wrote && keep_alive
 }
 
 fn handle_tcp_client(handle: RemoteServerHandle, mut stream: TcpStream) {
@@ -1111,50 +1169,69 @@ fn handle_tcp_client(handle: RemoteServerHandle, mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
+    const MAX_KEEPALIVE_REQUESTS: usize = 6;
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 1024];
-    let mut header_end = None;
 
-    while buf.len() < MAX_HTTP_HEADER_BYTES {
-        let max_read = (MAX_HTTP_HEADER_BYTES - buf.len()).min(tmp.len());
-        match stream.read(&mut tmp[..max_read]) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&tmp[..n]);
-                if let Some(pos) = find_header_end(&buf) {
-                    header_end = Some(pos);
-                    break;
+    for req_idx in 0..MAX_KEEPALIVE_REQUESTS {
+        if req_idx > 0 {
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        }
+        let mut header_end = find_header_end(&buf);
+        while header_end.is_none() && buf.len() < MAX_HTTP_HEADER_BYTES {
+            let max_read = (MAX_HTTP_HEADER_BYTES - buf.len()).min(tmp.len());
+            match stream.read(&mut tmp[..max_read]) {
+                Ok(0) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    header_end = find_header_end(&buf);
                 }
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return,
             }
-            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => return,
         }
-    }
 
-    let Some(end) = header_end else {
-        if buf.len() >= MAX_HTTP_HEADER_BYTES {
-            write_http_response(
-                &mut stream,
-                "431 Request Header Fields Too Large",
-                None,
-                None,
-                &[],
-                b"",
-                false,
-            );
-        }
-        return;
-    };
+        let Some(end) = header_end else {
+            if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                let _ = write_http_response(
+                    &mut stream,
+                    "431 Request Header Fields Too Large",
+                    None,
+                    None,
+                    &[],
+                    b"",
+                    false,
+                    false,
+                );
+            }
+            return;
+        };
 
-    let header_text = String::from_utf8_lossy(&buf[..end]);
-    if is_websocket_upgrade_headers(&header_text) {
-        if !lock_unpoison(&handle.shared).any_enabled() {
-            write_http_response(&mut stream, "403 Forbidden", None, None, &[], b"", false);
+        let header_text = String::from_utf8_lossy(&buf[..end]).into_owned();
+        if is_websocket_upgrade_headers(&header_text) {
+            if !lock_unpoison(&handle.shared).any_enabled() {
+                let _ = write_http_response(
+                    &mut stream,
+                    "403 Forbidden",
+                    None,
+                    None,
+                    &[],
+                    b"",
+                    false,
+                    false,
+                );
+                return;
+            }
+            handle_ws_stream(handle, PrefixedStream::new(buf, stream));
             return;
         }
-        handle_ws_stream(handle, PrefixedStream::new(buf, stream));
-    } else {
-        handle_http_request(&handle, &mut stream, &header_text);
+
+        buf.drain(..end + 4);
+        let allow_keep_alive =
+            req_idx + 1 < MAX_KEEPALIVE_REQUESTS && client_wants_keep_alive(&header_text);
+        if !handle_http_request(&handle, &mut stream, &header_text, allow_keep_alive) {
+            return;
+        }
     }
 }
 
@@ -1352,17 +1429,17 @@ fn run_client_loop(
         }
 
         if let Some(s) = state_msg {
-            if ws.send(Message::Text(s)).is_err() {
+            if ws.send(Message::Text(s.to_string())).is_err() {
                 break 'client_loop;
             }
         }
         if let Some(h) = hub_msg {
-            if ws.send(Message::Text(h)).is_err() {
+            if ws.send(Message::Text(h.to_string())).is_err() {
                 break 'client_loop;
             }
         }
         if let Some(f) = frame_msg {
-            if ws.send(Message::Binary(f)).is_err() {
+            if ws.send(Message::Binary(f.to_vec())).is_err() {
                 break 'client_loop;
             }
         }
@@ -1848,5 +1925,88 @@ mod tests {
             assert!(url.starts_with("http://"), "url={url}");
             assert!(url.ends_with(&format!(":47831/?pin={pin}")), "url={url}");
         }
+    }
+
+    #[test]
+    fn http_keep_alive_serves_multiple_pwa_assets_on_single_socket_and_dedups_hub() {
+        let (bus, _rx) = EventBus::new();
+        let handle = RemoteServerHandle::new(bus, false, 0, String::new(), "Test".into());
+        handle.shared.lock().unwrap().ios_pwa_enabled = true;
+
+        // Verify push_hub_json deduplicates identical payloads and shares Arc<str>
+        handle.push_hub_json(r#"{"type":"hub","v":1}"#.to_string());
+        let ptr1 = lock_unpoison(&handle.outbox)
+            .cached_hub
+            .as_ref()
+            .unwrap()
+            .as_ptr();
+        handle.push_hub_json(r#"{"type":"hub","v":1}"#.to_string());
+        let ptr2 = lock_unpoison(&handle.outbox)
+            .cached_hub
+            .as_ref()
+            .unwrap()
+            .as_ptr();
+        assert_eq!(ptr1, ptr2, "identical hub JSON must be deduplicated without reallocating");
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = handle.clone();
+        let th = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_tcp_client(server, stream);
+        });
+
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+
+        let mut rx_buf = Vec::new();
+        let read_one = |stream: &mut TcpStream, buf: &mut Vec<u8>| -> (String, Vec<u8>) {
+            let mut tmp = [0u8; 2048];
+            let hdr_end = loop {
+                if let Some(pos) = find_header_end(buf) {
+                    break pos;
+                }
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0, "unexpected EOF waiting for HTTP keep-alive headers");
+                buf.extend_from_slice(&tmp[..n]);
+            };
+            let hdr = String::from_utf8_lossy(&buf[..hdr_end]).into_owned();
+            let content_len: usize = hdr
+                .split("\r\n")
+                .find_map(|l| {
+                    let (k, v) = l.split_once(':')?;
+                    k.trim()
+                        .eq_ignore_ascii_case("content-length")
+                        .then(|| v.trim().parse().ok())
+                        .flatten()
+                })
+                .unwrap_or(0);
+            let total = hdr_end + 4 + content_len;
+            while buf.len() < total {
+                let n = stream.read(&mut tmp).unwrap();
+                assert!(n > 0, "unexpected EOF waiting for HTTP keep-alive body");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            let body = buf[hdr_end + 4..total].to_vec();
+            buf.drain(..total);
+            (hdr, body)
+        };
+
+        for (i, (path, expected_body, conn_hdr)) in [
+            ("/", ios_pwa::INDEX_HTML.as_bytes(), "keep-alive"),
+            ("/manifest.json", ios_pwa::MANIFEST_JSON.as_bytes(), "keep-alive"),
+            ("/icon-180.png", ios_pwa::icon_180_png(), "close"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: {conn_hdr}\r\n\r\n");
+            stream.write_all(req.as_bytes()).unwrap();
+            let (hdr, body) = read_one(&mut stream, &mut rx_buf);
+            assert!(hdr.starts_with("HTTP/1.1 200 OK"), "req {i} hdr={hdr}");
+            assert_eq!(body, expected_body, "req {i} body mismatch");
+        }
+        th.join().unwrap();
     }
 }

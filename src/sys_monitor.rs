@@ -297,15 +297,18 @@ struct PdhSession {
     has_gpu: bool,
     disk_read: Option<isize>,
     disk_write: Option<isize>,
-    gpu_engine: Option<isize>,
+    /// Filtered GPU Engine counters (3D, VideoDecode, Compute scoped to primary adapter LUID when known),
+    /// cutting PDH instance arrays from 1,200+ (~3.6 MB) down to ~60 instances (~180 KB).
+    gpu_engines: Vec<isize>,
+    gpu_uses_unfiltered_fallback: bool,
     /// Reused scratch buffer for `PdhGetFormattedCounterArrayW` (zero per-second heap churn).
     array_scratch: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
-    /// Reused map for per-engine GPU utilization aggregation.
+    /// Reused map only used if unfiltered fallback counter is active.
     gpu_engine_totals: HashMap<String, f64>,
 }
 
 impl PdhSession {
-    fn open(want_disk_io: bool, want_gpu: bool) -> Option<Self> {
+    fn open(want_disk_io: bool, want_gpu: bool, primary_luid: Option<&str>) -> Option<Self> {
         if !want_disk_io && !want_gpu {
             return None;
         }
@@ -335,11 +338,34 @@ impl PdhSession {
             } else {
                 None
             };
-            let gpu_engine = if want_gpu {
-                add(r"\GPU Engine(*)\Utilization Percentage")
-            } else {
-                None
-            };
+            let mut gpu_engines = Vec::new();
+            let mut gpu_uses_unfiltered_fallback = false;
+            if want_gpu {
+                let patterns: [String; 3] = if let Some(luid) = primary_luid {
+                    [
+                        format!(r"\GPU Engine(*{luid}*engtype_3D)\Utilization Percentage"),
+                        format!(r"\GPU Engine(*{luid}*engtype_VideoDecode)\Utilization Percentage"),
+                        format!(r"\GPU Engine(*{luid}*engtype_Compute*)\Utilization Percentage"),
+                    ]
+                } else {
+                    [
+                        r"\GPU Engine(*engtype_3D)\Utilization Percentage".to_string(),
+                        r"\GPU Engine(*engtype_VideoDecode)\Utilization Percentage".to_string(),
+                        r"\GPU Engine(*engtype_Compute*)\Utilization Percentage".to_string(),
+                    ]
+                };
+                for pat in &patterns {
+                    if let Some(c) = add(pat) {
+                        gpu_engines.push(c);
+                    }
+                }
+                if gpu_engines.is_empty() {
+                    if let Some(c) = add(r"\GPU Engine(*)\Utilization Percentage") {
+                        gpu_engines.push(c);
+                        gpu_uses_unfiltered_fallback = true;
+                    }
+                }
+            }
             let _ = PdhCollectQueryData(query);
             Some(Self {
                 query,
@@ -347,9 +373,10 @@ impl PdhSession {
                 has_gpu: want_gpu,
                 disk_read,
                 disk_write,
-                gpu_engine,
+                gpu_engines,
+                gpu_uses_unfiltered_fallback,
                 array_scratch: Vec::new(),
-                gpu_engine_totals: HashMap::with_capacity(16),
+                gpu_engine_totals: HashMap::new(),
             })
         }
     }
@@ -378,51 +405,102 @@ impl PdhSession {
         (r.max(0.0) as f32, w.max(0.0) as f32)
     }
 
-    fn sample_gpu_pct(&mut self, primary_luid: Option<&str>) -> Option<f32> {
-        let c = self.gpu_engine?;
-        unsafe {
-            let mut buf_size: u32 = 0;
-            let mut item_count: u32 = 0;
-            let status = PdhGetFormattedCounterArrayW(
-                c,
-                PDH_FMT_DOUBLE,
-                &mut buf_size,
-                &mut item_count,
-                None,
-            );
-            if status != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
-                return None;
-            }
-            let elem_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>().max(1);
-            let mut needed = (buf_size as usize + elem_size - 1) / elem_size + 16;
-            if self.array_scratch.len() < needed {
-                self.array_scratch.resize(needed, std::mem::zeroed());
-            }
+    unsafe fn read_counter_array(&mut self, c: isize) -> usize {
+        let mut buf_size: u32 = 0;
+        let mut item_count: u32 = 0;
+        let status = PdhGetFormattedCounterArrayW(
+            c,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            None,
+        );
+        if status != PDH_MORE_DATA || buf_size == 0 || item_count == 0 {
+            return 0;
+        }
+        let elem_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>().max(1);
+        let mut needed = (buf_size as usize + elem_size - 1) / elem_size + 16;
+        if self.array_scratch.capacity() > needed.saturating_mul(4)
+            && self.array_scratch.capacity() > 128
+        {
+            self.array_scratch.truncate(needed);
+            self.array_scratch.shrink_to_fit();
+        }
+        if self.array_scratch.len() < needed {
+            self.array_scratch.resize(needed, std::mem::zeroed());
+        }
+        buf_size = (self.array_scratch.len() * elem_size) as u32;
+        let mut status2 = PdhGetFormattedCounterArrayW(
+            c,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            Some(self.array_scratch.as_mut_ptr()),
+        );
+        if status2 == PDH_MORE_DATA && buf_size > 0 {
+            needed = (buf_size as usize + elem_size - 1) / elem_size + 16;
+            self.array_scratch.resize(needed, std::mem::zeroed());
             buf_size = (self.array_scratch.len() * elem_size) as u32;
-            let mut status2 = PdhGetFormattedCounterArrayW(
+            status2 = PdhGetFormattedCounterArrayW(
                 c,
                 PDH_FMT_DOUBLE,
                 &mut buf_size,
                 &mut item_count,
                 Some(self.array_scratch.as_mut_ptr()),
             );
-            if status2 == PDH_MORE_DATA && buf_size > 0 {
-                needed = (buf_size as usize + elem_size - 1) / elem_size + 16;
-                self.array_scratch.resize(needed, std::mem::zeroed());
-                buf_size = (self.array_scratch.len() * elem_size) as u32;
-                status2 = PdhGetFormattedCounterArrayW(
-                    c,
-                    PDH_FMT_DOUBLE,
-                    &mut buf_size,
-                    &mut item_count,
-                    Some(self.array_scratch.as_mut_ptr()),
-                );
-            }
-            if status2 != 0 || item_count == 0 {
-                return None;
+        }
+        if status2 != 0 || item_count == 0 {
+            return 0;
+        }
+        (item_count as usize).min(self.array_scratch.len())
+    }
+
+    fn sample_gpu_pct(&mut self, primary_luid: Option<&str>) -> Option<f32> {
+        if self.gpu_engines.is_empty() {
+            return None;
+        }
+        unsafe {
+            if !self.gpu_uses_unfiltered_fallback {
+                let mut any_valid = false;
+                let mut max_engine_pct = 0.0f64;
+                let counters = self.gpu_engines.clone();
+                for c in counters {
+                    let count = self.read_counter_array(c);
+                    if count == 0 {
+                        continue;
+                    }
+                    let mut engine_sum = 0.0f64;
+                    let mut engine_valid = false;
+                    for item in &self.array_scratch[..count] {
+                        if item.FmtValue.CStatus != 0 {
+                            continue;
+                        }
+                        let val = item.FmtValue.Anonymous.doubleValue;
+                        if val.is_finite() && val >= 0.0 {
+                            engine_sum += val;
+                            engine_valid = true;
+                        }
+                    }
+                    if engine_valid {
+                        any_valid = true;
+                        if engine_sum > max_engine_pct {
+                            max_engine_pct = engine_sum;
+                        }
+                    }
+                }
+                return if any_valid {
+                    Some(max_engine_pct.clamp(0.0, 100.0) as f32)
+                } else {
+                    None
+                };
             }
 
-            let items = &self.array_scratch[..item_count as usize];
+            let c = self.gpu_engines[0];
+            let count = self.read_counter_array(c);
+            if count == 0 {
+                return None;
+            }
+            let items = &self.array_scratch[..count];
             let has_primary = primary_luid
                 .map(|tok| {
                     items.iter().any(|item| {
@@ -508,8 +586,9 @@ impl SamplerState {
         } else {
             None
         };
+        let luid = primary_gpu.as_ref().map(|g| g.luid_token.as_str());
         Self {
-            pdh: PdhSession::open(want_disk_io, want_gpu),
+            pdh: PdhSession::open(want_disk_io, want_gpu, luid),
             primary_gpu,
             gpu_probed,
             prev_cpu: sample_cpu_times(),
@@ -524,7 +603,8 @@ impl SamplerState {
         };
         if !matches {
             let had_gpu = self.pdh.as_ref().is_some_and(|p| p.has_gpu);
-            self.pdh = PdhSession::open(want_disk_io, want_gpu);
+            let luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
+            self.pdh = PdhSession::open(want_disk_io, want_gpu, luid);
             if had_gpu && !want_gpu {
                 crate::win_monitor::trim_process_memory();
             }
@@ -543,12 +623,12 @@ impl SamplerState {
         want_vram: bool,
         want_disk_io: bool,
     ) -> SysMetricsPayload {
-        self.sync_pdh(want_disk_io, want_gpu);
-        // Lazy DXGI enumeration: never map DXGI + GPU UMD DLLs unless GPU or VRAM is enabled!
+        // Lazy DXGI enumeration FIRST so PDH GPU counters can filter by primary adapter LUID!
         if (want_gpu || want_vram) && !self.gpu_probed {
             self.gpu_probed = true;
             self.primary_gpu = detect_primary_gpu();
         }
+        self.sync_pdh(want_disk_io, want_gpu);
 
         // CPU %
         let mut cpu_pct = 0.0f32;
@@ -593,7 +673,7 @@ impl SamplerState {
             (None, 0.0, 0.0)
         };
         if pdh_failed {
-            self.pdh = PdhSession::open(want_disk_io, want_gpu);
+            self.pdh = PdhSession::open(want_disk_io, want_gpu, primary_luid);
         }
 
         // VRAM via zero-PDH DXGI IDXGIAdapter3::QueryVideoMemoryInfo
@@ -807,6 +887,19 @@ mod tests {
         }
         if let Some(vram) = m.vram_pct {
             assert!((0.0..=100.0).contains(&vram));
+        }
+        if let Some(pdh) = sampler.pdh.as_ref() {
+            assert!(
+                !pdh.gpu_uses_unfiltered_fallback,
+                "filtered GPU Engine counters should open on Windows"
+            );
+            let scratch_bytes =
+                pdh.array_scratch.capacity() * std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>();
+            println!("filtered PDH scratch_bytes={scratch_bytes}");
+            assert!(
+                scratch_bytes < 512 * 1024,
+                "filtered PDH scratch buffer should stay well below 512 KB, got {scratch_bytes}"
+            );
         }
     }
 

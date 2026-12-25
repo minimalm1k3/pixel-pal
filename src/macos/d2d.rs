@@ -202,6 +202,9 @@ impl LayeredSurface {
     pub fn hide(id: i32) {
         unsafe { pal_present(std::ptr::null_mut(), id, 0, 0, 0, 0, 0., false) }
     }
+    pub fn clear_dib(&self) {
+        self.begin_draw();
+    }
     pub fn begin_draw(&self) {
         unsafe {
             pal_shape(
@@ -217,6 +220,7 @@ impl LayeredSurface {
             )
         }
     }
+    pub fn begin_draw_no_clear(&self) {}
     pub fn end_draw_to_dib(&self) -> Result<(), String> {
         Ok(())
     }
@@ -304,6 +308,55 @@ impl LayeredSurface {
     }
     pub fn end_diamond(&self) {
         unsafe { pal_shape(self.canvas, 8, 0., 0., 0., 0., 0., 0., 0) }
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_pbgra_nearest(
+        &self,
+        sw: u32,
+        sh: u32,
+        data: &[u8],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        a: f32,
+    ) {
+        self.draw_pbgra_nearest(sw, sh, data, x, y, w, h, a);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_pbgra_linear(
+        &self,
+        sw: u32,
+        sh: u32,
+        data: &[u8],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        a: f32,
+    ) {
+        self.draw_pbgra_linear(sw, sh, data, x, y, w, h, a);
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn blit_pbgra_linear_clipped(
+        &self,
+        sw: u32,
+        sh: u32,
+        data: &[u8],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        a: f32,
+        clip: Option<[f32; 4]>,
+    ) {
+        if let Some([cx0, cy0, cx1, cy1]) = clip {
+            self.push_clip(cx0, cy0, (cx1 - cx0).max(0.0), (cy1 - cy0).max(0.0));
+            self.draw_pbgra_linear(sw, sh, data, x, y, w, h, a);
+            self.pop_clip();
+        } else {
+            self.draw_pbgra_linear(sw, sh, data, x, y, w, h, a);
+        }
     }
     pub fn draw_pbgra_nearest(
         &self,
