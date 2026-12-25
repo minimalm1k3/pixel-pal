@@ -249,6 +249,8 @@ struct DeferredScreenshot {
     was_visible: bool,
     was_hud_visible: bool,
     full: bool,
+    hide_companion: bool,
+    had_radial: bool,
 }
 
 #[derive(Default)]
@@ -282,36 +284,44 @@ fn run_deferred_actions(actions: DeferredActions) {
         );
     }
     if let Some(ds) = actions.screenshot {
-        unsafe {
-            if ds.was_visible {
-                let _ = ShowWindow(ds.main_hwnd, SW_HIDE);
-            }
-            if ds.was_hud_visible {
-                let _ = ShowWindow(ds.hud_hwnd, SW_HIDE);
-            }
-        }
-        std::thread::sleep(Duration::from_millis(80));
-        let cap = screenshot::capture_virtual_screen();
-        unsafe {
-            if ds.was_visible {
-                let _ = ShowWindow(ds.main_hwnd, SW_SHOWNOACTIVATE);
-            }
-        }
-        APP.with(|cell| {
-            if let Ok(mut guard) = cell.try_borrow_mut() {
-                if let Some(app) = guard.as_mut() {
-                    if ds.was_hud_visible && app.companion.should_show_hud() {
-                        unsafe {
-                            let _ = ShowWindow(app.hud_hwnd, SW_SHOWNOACTIVATE);
-                        }
-                        app.hud_visible = true;
-                    } else if ds.was_hud_visible {
-                        app.hud_visible = false;
-                        app.hud_surf = None;
-                    }
+        let cap = if ds.hide_companion {
+            unsafe {
+                if ds.was_visible {
+                    let _ = ShowWindow(ds.main_hwnd, SW_HIDE);
+                }
+                if ds.was_hud_visible {
+                    let _ = ShowWindow(ds.hud_hwnd, SW_HIDE);
                 }
             }
-        });
+            std::thread::sleep(Duration::from_millis(80));
+            let cap = screenshot::capture_virtual_screen();
+            unsafe {
+                if ds.was_visible {
+                    let _ = ShowWindow(ds.main_hwnd, SW_SHOWNOACTIVATE);
+                }
+            }
+            APP.with(|cell| {
+                if let Ok(mut guard) = cell.try_borrow_mut() {
+                    if let Some(app) = guard.as_mut() {
+                        if ds.was_hud_visible && app.companion.should_show_hud() {
+                            unsafe {
+                                let _ = ShowWindow(app.hud_hwnd, SW_SHOWNOACTIVATE);
+                            }
+                            app.hud_visible = true;
+                        } else if ds.was_hud_visible {
+                            app.hud_visible = false;
+                            app.hud_surf = None;
+                        }
+                    }
+                }
+            });
+            cap
+        } else {
+            if ds.had_radial {
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            screenshot::capture_virtual_screen()
+        };
         if let Ok(capture) = cap {
             let _ = screenshot_ui::open_editor(ds.main_hwnd, ds.bus, ds.lang, capture, ds.full);
         }
@@ -1118,6 +1128,7 @@ impl AppRuntime {
         if screenshot_ui::is_open() {
             return None;
         }
+        let had_radial = self.radial_visible;
         self.hide_radial_immediate();
         let was_visible = !self.companion.is_desktop_hidden();
         Some(DeferredScreenshot {
@@ -1128,6 +1139,8 @@ impl AppRuntime {
             was_visible,
             was_hud_visible: self.hud_visible,
             full,
+            hide_companion: self.companion.settings.hide_on_screenshot,
+            had_radial,
         })
     }
 

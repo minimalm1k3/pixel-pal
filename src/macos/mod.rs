@@ -286,7 +286,12 @@ impl Desktop {
             5 | 1001 | 1002 => {
                 self.finder.hide();
                 self.hide_radial();
-                screenshot::capture(self.pet.bus.clone(), self.pet.lang(), id == 1002)
+                screenshot::capture(
+                    self.pet.bus.clone(),
+                    self.pet.lang(),
+                    id == 1002,
+                    self.pet.settings.hide_on_screenshot,
+                )
             }
             6 => self.pet.show_break_bubble(false),
             7 => self
@@ -391,7 +396,14 @@ impl Desktop {
                     return;
                 }
                 AppEvent::TakeScreenshot { full } => {
-                    screenshot::capture(self.pet.bus.clone(), self.pet.lang(), full)
+                    self.finder.hide();
+                    self.hide_radial();
+                    screenshot::capture(
+                        self.pet.bus.clone(),
+                        self.pet.lang(),
+                        full,
+                        self.pet.settings.hide_on_screenshot,
+                    )
                 }
                 AppEvent::FilesDropped(paths)
                     if self.pet.settings.file_actions && file_actions::use_menu(&paths) =>

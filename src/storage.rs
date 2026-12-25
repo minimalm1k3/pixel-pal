@@ -246,6 +246,8 @@ pub struct AppSettings {
     pub screenshot_hotkey: String,
     #[serde(default = "default_screenshot_full_hotkey")]
     pub screenshot_full_hotkey: String,
+    #[serde(default = "default_true")]
+    pub hide_on_screenshot: bool,
     #[serde(default)]
     pub sys_monitor_enabled: bool,
     #[serde(default = "default_sys_monitor_interval")]
@@ -382,6 +384,7 @@ impl Default for AppSettings {
             clip_slots: Default::default(),
             screenshot_hotkey: default_screenshot_hotkey(),
             screenshot_full_hotkey: default_screenshot_full_hotkey(),
+            hide_on_screenshot: true,
             sys_monitor_enabled: false,
             sys_monitor_interval_sec: default_sys_monitor_interval(),
             sys_monitor_disk: default_sys_monitor_disk(),
@@ -807,4 +810,23 @@ fn new_r1_settings_defaults_and_clamping() {
 
     save_daily_stats_raw(r#"{"ok":true}"#).unwrap();
     assert_eq!(load_daily_stats_raw().as_deref(), Some(r#"{"ok":true}"#));
+}
+
+#[test]
+fn hide_on_screenshot_defaults_true_and_roundtrips_false() {
+    let default_settings = AppSettings::default();
+    assert!(default_settings.hide_on_screenshot);
+
+    let from_empty: AppSettings = serde_json::from_str("{}").unwrap();
+    assert!(
+        from_empty.hide_on_screenshot,
+        "empty JSON must default hide_on_screenshot to true"
+    );
+
+    let mut disabled = AppSettings::default();
+    disabled.hide_on_screenshot = false;
+    let json = serde_json::to_string(&disabled).unwrap();
+    assert!(json.contains("\"hideOnScreenshot\":false"));
+    let roundtripped: AppSettings = serde_json::from_str(&json).unwrap();
+    assert!(!roundtripped.hide_on_screenshot);
 }

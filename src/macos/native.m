@@ -1327,7 +1327,7 @@ static ShotOutput *pendingShot;
     });
 }
 @end
-void pal_capture(void) {
+void pal_capture(bool hide_app) {
     shotScreens = NSScreen.screens;
     shotFrame = shotScreens.firstObject.frame;
     shotScale = 1;
@@ -1362,9 +1362,11 @@ void pal_capture(void) {
                                      out.pixels =
                                          [NSMutableData dataWithLength:(size_t)out.width * out.height * 4];
                                      NSMutableArray *excluded = [NSMutableArray new];
-                                     for (SCRunningApplication *app in content.applications)
-                                         if (app.processID == getpid())
-                                             [excluded addObject:app];
+                                     if (hide_app) {
+                                         for (SCRunningApplication *app in content.applications)
+                                             if (app.processID == getpid())
+                                                 [excluded addObject:app];
+                                     }
                                      for (NSScreen *screen in shotScreens) {
                                          CGDirectDisplayID displayID =
                                              [screen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];

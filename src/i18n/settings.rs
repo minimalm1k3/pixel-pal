@@ -84,7 +84,7 @@ catalog! {
     Watcher => ("Загрузки и процессы", "Downloads and processes", "караульный загрузок watcher"),
     Slots => ("Слоты буфера обмена", "Clipboard slots", "хоткеи горячие клавиши копирование запись меню слоты буфер clipboard save copy menu slots shortcuts hotkeys"),
     Clipboard => ("Буфер обмена", "Clipboard", "реакции калькулятор цвета hex json jwt base64 cron uuid"),
-    Screenshots => ("Скриншоты", "Screenshots", "захват экрана prtsc"),
+    Screenshots => ("Скриншоты", "Screenshots", "захват экрана prtsc скрывать помощника прятать персонаж hide companion"),
     PrtSc => ("Отключить системный PrtSc", "Disable system PrtSc", "printscreen ножницы snipping перехват"),
     Region => ("Скриншот области", "Area screenshot", "сочетание горячие клавиши hotkey shortcut"),
     Full => ("Скриншот всего экрана", "Full screen screenshot", "сочетание горячие клавиши hotkey shortcut"),

@@ -3984,6 +3984,29 @@ impl SettingsWindow {
                 }
             },
             |ui| {
+                if tg_switch_row(
+                    ui,
+                    pal,
+                    i18n::tr(
+                        lang,
+                        "Скрывать помощника при скриншоте",
+                        "Hide companion on screenshot",
+                    ),
+                    i18n::tr(
+                        lang,
+                        "Временно прячет персонажа перед захватом экрана (выключите, чтобы он попадал в кадр)",
+                        "Temporarily hides the character before screen capture (turn off to include it in shots)",
+                    ),
+                    &mut self.settings.hide_on_screenshot,
+                    false,
+                ) {
+                    self.commit_settings();
+                }
+                let (sep_r, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter().rect_filled(sep_r, 0.0, pal.border);
+                ui.add_space(10.0);
+
                 #[cfg(windows)]
                 {
                     self.search.anchor(ui, K::PrtSc);
@@ -8932,6 +8955,112 @@ mod tests {
             assert!(
                 sb > 500 && hdr > 500,
                 "Tab {tab:?} must render text/UI cleanly after Studio/Wardrobe (sb={sb}, hdr={hdr})"
+            );
+        }
+    }
+
+    #[test]
+    fn screenshots_tab_renders_hide_on_screenshot_states_and_search() {
+        let w = 960usize;
+        let h = 680usize;
+        let ctx = Context::default();
+        install_fonts(&ctx, false);
+        let sw = EguiSoftwareRender::new(ColorFieldOrder::Bgra)
+            .with_caching(false)
+            .with_allow_raster_opt(true)
+            .with_convert_tris_to_rects(true);
+
+        let settings = AppSettings::default();
+        assert!(settings.hide_on_screenshot);
+
+        let (bus, _rx) = EventBus::new();
+        let remote = RemoteServerHandle::start(bus.clone(), false, 0, String::new(), "Test".into());
+        let last_synced_scale = settings.scale;
+        let mut win = SettingsWindow {
+            popup: Default::default(),
+            search: navigation::Search::new(),
+            personal: Default::default(),
+            #[cfg(windows)]
+            hwnd: HWND::default(),
+            #[cfg(target_os = "macos")]
+            hwnd: 0,
+            bus,
+            shared_settings: Arc::new(Mutex::new(settings.clone())),
+            preview_flag: Arc::new(AtomicBool::new(false)),
+            force_metrics_flag: Arc::new(AtomicBool::new(false)),
+            remote,
+            qr_cache: None,
+            remote_qr_ios: false,
+            ctx,
+            sw,
+            fb: vec![[39, 30, 21, 255]; w * h],
+            width: w,
+            height: h,
+            dpi_scale: 1.0,
+            last_dark_titlebar: Some(true),
+            last_visuals_dark: None,
+            #[cfg(windows)]
+            last_present_at: Instant::now(),
+            start_time: Instant::now(),
+            pending_events: Vec::new(),
+            pending_dialog: None,
+            cursor_pos: Pos2::ZERO,
+            cursor_icon: egui::CursorIcon::Default,
+            tracking_mouse_leave: false,
+            tab: SettingsTab::Screenshots,
+            settings,
+            last_synced_scale,
+            achievements: AchievementsData::default(),
+            period: Default::default(),
+            daily_stats: DailyStatsData::default(),
+            skins: Vec::new(),
+            skin_thumbs: HashMap::new(),
+            acc_thumbs: HashMap::new(),
+            expanded_branch: None,
+            wardrobe_compiled: None,
+            wardrobe_tex: None,
+            wardrobe_stage: PixelStage::new(),
+            studio_json: String::new(),
+            studio_mood: CompanionMood::Neutral,
+            studio_event: 0,
+            studio_variant: 0,
+            studio_since: 0.,
+            studio_gesture: false,
+            studio_compiled: None,
+            studio_tex: None,
+            studio_stage: PixelStage::new(),
+            studio_errors: Vec::new(),
+            studio_warnings: Vec::new(),
+            delete_confirm_skin: None,
+            ignored_apps_text: String::new(),
+            local_drives: vec!["C:".to_string()],
+            last_metrics: None,
+            recording_hotkey: RecordingHotkey::None,
+            update_status: Arc::new(Mutex::new(UpdateUiStatus::default())),
+            toast: None,
+            dirty: true,
+        };
+
+        // Render with hide_on_screenshot = true and false in both RU and EN
+        for hide in [true, false] {
+            for lang in ["ru", "en"] {
+                win.settings.hide_on_screenshot = hide;
+                win.settings.language = lang.to_string();
+                win.render_frame();
+                win.render_frame();
+                assert!(
+                    win.fb.iter().any(|px| px != &win.fb[0]),
+                    "blank Screenshots tab for hide={hide}, lang={lang}"
+                );
+            }
+        }
+
+        // Verify i18n search terms for Screenshots cover RU & EN hide-companion queries
+        let terms = K::Screenshots.terms().to_lowercase();
+        for kw in ["скрывать", "помощника", "hide"] {
+            assert!(
+                terms.contains(kw),
+                "K::Screenshots search terms missing '{kw}': {terms}"
             );
         }
     }
