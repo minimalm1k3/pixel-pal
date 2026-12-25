@@ -381,7 +381,7 @@ button, input {
 .pixel-tail .pt-sh {
   position: absolute;
   left: 6px;
-  top: 6px;
+  top: 9px;
   width: 6px;
   height: 6px;
   background: var(--shadow-card);
@@ -633,7 +633,7 @@ button, input {
   min-height: 0;
   display: none;
   flex-direction: column;
-  justify-content: center;
+  justify-content: flex-start;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
 }
@@ -1066,6 +1066,7 @@ button, input {
   flex-direction: column;
   gap: 8px;
   width: 100%;
+  margin: auto 0;
 }
 
 .bubble-card {
@@ -4474,7 +4475,10 @@ button, input {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) {
       if (keepAwakeEnabled && !wakeLockSentinel && navigator.wakeLock && navigator.wakeLock.request) {
-        navigator.wakeLock.request("screen").then((s) => { wakeLockSentinel = s; }).catch(() => {});
+        navigator.wakeLock.request("screen").then((s) => {
+          wakeLockSentinel = s;
+          s.addEventListener("release", () => { if (wakeLockSentinel === s) wakeLockSentinel = null; });
+        }).catch(() => {});
       }
       if (shouldReconnect && savedToken && (!ws || ws.readyState === WebSocket.CLOSED)) {
         reconnectDelay = 1000;
