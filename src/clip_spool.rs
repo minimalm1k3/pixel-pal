@@ -28,6 +28,14 @@ const BOOT_DRIFT_TOLERANCE_SEC: i64 = 120;
 const PREVIEW_MAX_CHARS: usize = 120;
 const BOOT_META_FILE: &str = "boot.meta";
 const INDEX_FILE: &str = "index.json";
+const MAX_BOOT_META_BYTES: u64 = 128;
+const MAX_INDEX_FILE_BYTES: u64 = 512 * 1024;
+const MAX_TEXT_FILE_BYTES: u64 = 512 * 1024;
+const MAX_THUMB_FILE_BYTES: u64 = 16 * 1024;
+const MAX_IMAGE_FILE_BYTES: u64 = 24 * 1024 * 1024;
+const MAX_IMAGE_DIM: u32 = 8192;
+const MAX_IMAGE_PIXELS: u64 = 36_000_000;
+const MAX_DECODE_BUF_BYTES: usize = 144 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TextStorage {
@@ -297,7 +305,9 @@ pub struct ClipSpool {
 impl Drop for ClipSpool {
     fn drop(&mut self) {
         if self.cleanup_dir_on_drop {
-            let _ = std::fs::remove_dir_all(&self.dir);
+            if is_real_non_symlink_dir(&self.dir) {
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
         } else {
             // Flush in-RAM items to the spool dir so restarting Pixel Pal within the same
             // OS boot session restores the full clipboard history (still wiped on OS reboot).
@@ -421,18 +431,34 @@ impl ClipSpool {
         max_spool_bytes: u64,
     ) -> Self {
         let max_entries = max_entries.max(1);
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Self {
+                dir,
+                boot_epoch_sec,
+                max_entries,
+                max_spool_bytes,
+                max_ram_image_png_bytes: MAX_RAM_IMAGE_PNG_BYTES,
+                next_id: 1,
+                entries: VecDeque::new(),
+                cleanup_dir_on_drop: false,
+            };
+        }
         let meta_path = dir.join(BOOT_META_FILE);
-        let saved_boot = std::fs::read_to_string(&meta_path)
-            .ok()
+        let saved_boot = regular_file_len(&meta_path)
+            .filter(|&len| len <= MAX_BOOT_META_BYTES)
+            .and_then(|_| std::fs::read_to_string(&meta_path).ok())
             .and_then(|s| s.trim().parse::<i64>().ok());
 
         let same_boot = saved_boot
             .is_some_and(|saved| (saved - boot_epoch_sec).abs() <= BOOT_DRIFT_TOLERANCE_SEC);
 
         if !same_boot {
-            let _ = std::fs::remove_dir_all(&dir);
-            let _ = std::fs::create_dir_all(&dir);
-            let _ = atomic_write_bytes(&meta_path, boot_epoch_sec.to_string().as_bytes());
+            if is_real_non_symlink_dir(&dir) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            if ensure_safe_spool_dir(&dir) {
+                let _ = atomic_write_bytes(&meta_path, boot_epoch_sec.to_string().as_bytes());
+            }
             return Self {
                 dir,
                 boot_epoch_sec,
@@ -445,7 +471,7 @@ impl ClipSpool {
             };
         }
 
-        let _ = std::fs::create_dir_all(&dir);
+        let dir_safe = ensure_safe_spool_dir(&dir);
         let mut spool = Self {
             dir,
             boot_epoch_sec,
@@ -456,7 +482,9 @@ impl ClipSpool {
             entries: VecDeque::new(),
             cleanup_dir_on_drop: false,
         };
-        spool.load_same_boot_index();
+        if dir_safe {
+            spool.load_same_boot_index();
+        }
         spool
     }
 
@@ -487,7 +515,7 @@ impl ClipSpool {
     /// Pushes a text item to the front of clipboard history.
     /// Returns `true` if the history changed.
     pub fn push_text(&mut self, text: String, time_str: String) -> bool {
-        if text.trim().is_empty() {
+        if text.trim().is_empty() || crate::watcher::should_exclude_from_clipboard_history(&text) {
             return false;
         }
         let hash = hash_bytes(text.as_bytes());
@@ -640,6 +668,12 @@ impl ClipSpool {
             ClipData::Text { storage, .. } => match storage {
                 TextStorage::InRam(s) => Ok(s.clone()),
                 TextStorage::OnDisk(path) => {
+                    let Some(len) = regular_file_len(path) else {
+                        return Err("text spool file missing or unsafe".to_string());
+                    };
+                    if len > MAX_TEXT_FILE_BYTES {
+                        return Err("text spool file exceeds size limit".to_string());
+                    }
                     std::fs::read_to_string(path).map_err(|e| format!("read text spool failed: {e}"))
                 }
             },
@@ -700,13 +734,14 @@ impl ClipSpool {
                 }
                 match storage {
                     TextStorage::InRam(s) if s == target_text => return Some(i),
-                    TextStorage::OnDisk(path) => {
-                        if let Ok(existing) = std::fs::read_to_string(path) {
-                            if existing == target_text {
-                                return Some(i);
+                    TextStorage::OnDisk(path)
+                        if regular_file_len(path).is_some_and(|len| len <= MAX_TEXT_FILE_BYTES) => {
+                            if let Ok(existing) = std::fs::read_to_string(path) {
+                                if existing == target_text {
+                                    return Some(i);
+                                }
                             }
                         }
-                    }
                     _ => {}
                 }
             }
@@ -720,30 +755,39 @@ impl ClipSpool {
                 storage: TextStorage::OnDisk(path),
                 ..
             } => {
-                let _ = std::fs::remove_file(path);
+                remove_regular_file_if_safe(path);
             }
             ClipData::Image {
                 storage: ImageStorage::OnDisk(path),
                 ..
             } => {
-                let _ = std::fs::remove_file(path);
-                let _ = std::fs::remove_file(self.thumb_path(entry.id));
+                remove_regular_file_if_safe(path);
+                remove_regular_file_if_safe(&self.thumb_path(entry.id));
             }
             _ => {}
         }
     }
 
     fn wipe_spool_files_keep_boot_meta(&self) {
+        if !is_real_non_symlink_dir(&self.dir) {
+            return;
+        }
         if let Ok(rd) = std::fs::read_dir(&self.dir) {
             for ent in rd.flatten() {
                 let name = ent.file_name();
                 if name.to_string_lossy() == BOOT_META_FILE {
                     continue;
                 }
+                let Ok(ft) = ent.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let path = ent.path();
-                if path.is_dir() {
+                if ft.is_dir() {
                     let _ = std::fs::remove_dir_all(path);
-                } else {
+                } else if ft.is_file() {
                     let _ = std::fs::remove_file(path);
                 }
             }
@@ -755,11 +799,14 @@ impl ClipSpool {
     /// automatically evicting oldest entries and deleting their disk files whenever either limit is exceeded.
     /// Returns `true` if `trim_process_memory()` was called.
     fn enforce_tiering(&mut self) -> bool {
-        let _ = std::fs::create_dir_all(&self.dir);
+        let dir_safe = ensure_safe_spool_dir(&self.dir);
         while self.entries.len() > self.max_entries {
             if let Some(popped) = self.entries.pop_back() {
                 self.remove_entry_files(&popped);
             }
+        }
+        if !dir_safe {
+            return false;
         }
 
         let mut text_seen = 0usize;
@@ -803,10 +850,8 @@ impl ClipSpool {
                             if atomic_write_bytes(&path, png_bytes).is_ok() {
                                 let tpath = self.dir.join(format!("thumb_{id}.bin"));
                                 let _ = write_thumb_bin(&tpath, *thumb_w, *thumb_h, thumb_pbgra);
-                                let img_sz =
-                                    std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                                let thumb_sz =
-                                    std::fs::metadata(&tpath).map(|m| m.len()).unwrap_or(0);
+                                let img_sz = regular_file_len(&path).unwrap_or(0);
+                                let thumb_sz = regular_file_len(&tpath).unwrap_or(0);
                                 *storage = ImageStorage::OnDisk(path);
                                 entry.disk_bytes = img_sz.saturating_add(thumb_sz);
                                 spilled_image = true;
@@ -837,6 +882,9 @@ impl ClipSpool {
     }
 
     fn prune_orphan_files(&self) {
+        if !is_real_non_symlink_dir(&self.dir) {
+            return;
+        }
         let mut keep_files: HashSet<String> = HashSet::new();
         keep_files.insert(BOOT_META_FILE.to_string());
         keep_files.insert(INDEX_FILE.to_string());
@@ -866,10 +914,16 @@ impl ClipSpool {
             for ent in rd.flatten() {
                 let name = ent.file_name().to_string_lossy().into_owned();
                 if !keep_files.contains(&name) {
+                    let Ok(ft) = ent.file_type() else {
+                        continue;
+                    };
+                    if ft.is_symlink() {
+                        continue;
+                    }
                     let p = ent.path();
-                    if p.is_dir() {
+                    if ft.is_dir() {
                         let _ = std::fs::remove_dir_all(p);
-                    } else {
+                    } else if ft.is_file() {
                         let _ = std::fs::remove_file(p);
                     }
                 }
@@ -879,6 +933,9 @@ impl ClipSpool {
 
     /// Writes `index.json` for all entries currently backed on disk.
     fn save_index_disk_entries(&self) {
+        if !is_real_non_symlink_dir(&self.dir) {
+            return;
+        }
         let mut persisted = Vec::new();
         for entry in &self.entries {
             match &entry.data {
@@ -907,7 +964,7 @@ impl ClipSpool {
                 } => {
                     if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
                         let tname = format!("thumb_{}.bin", entry.id);
-                        let thumb_file = if self.dir.join(&tname).is_file() {
+                        let thumb_file = if is_regular_non_symlink_file(&self.dir.join(&tname)) {
                             Some(tname)
                         } else {
                             None
@@ -940,7 +997,9 @@ impl ClipSpool {
         if self.entries.is_empty() {
             return;
         }
-        let _ = std::fs::create_dir_all(&self.dir);
+        if !ensure_safe_spool_dir(&self.dir) {
+            return;
+        }
         let mut persisted = Vec::with_capacity(self.entries.len());
         for entry in &self.entries {
             match &entry.data {
@@ -953,7 +1012,7 @@ impl ClipSpool {
                     let path = self.dir.join(&fname);
                     let ok = match storage {
                         TextStorage::InRam(s) => atomic_write_bytes(&path, s.as_bytes()).is_ok(),
-                        TextStorage::OnDisk(p) => p.is_file(),
+                        TextStorage::OnDisk(p) => is_regular_non_symlink_file(p),
                     };
                     if ok {
                         persisted.push(PersistedEntry::Text {
@@ -987,10 +1046,14 @@ impl ClipSpool {
                             }
                             img_ok
                         }
-                        ImageStorage::OnDisk(p) => p.is_file(),
+                        ImageStorage::OnDisk(p) => is_regular_non_symlink_file(p),
                     };
                     if ok {
-                        let thumb_file = if tpath.is_file() { Some(tname) } else { None };
+                        let thumb_file = if is_regular_non_symlink_file(&tpath) {
+                            Some(tname)
+                        } else {
+                            None
+                        };
                         persisted.push(PersistedEntry::Image {
                             id: entry.id,
                             time_str: entry.time_str.clone(),
@@ -1018,7 +1081,18 @@ impl ClipSpool {
     }
 
     fn load_same_boot_index(&mut self) {
+        if !is_real_non_symlink_dir(&self.dir) {
+            return;
+        }
         let idx_path = self.dir.join(INDEX_FILE);
+        let Some(idx_len) = regular_file_len(&idx_path) else {
+            self.wipe_spool_files_keep_boot_meta();
+            return;
+        };
+        if idx_len > MAX_INDEX_FILE_BYTES {
+            self.wipe_spool_files_keep_boot_meta();
+            return;
+        }
         let Ok(raw) = std::fs::read(&idx_path) else {
             self.wipe_spool_files_keep_boot_meta();
             return;
@@ -1029,9 +1103,13 @@ impl ClipSpool {
         };
 
         self.next_id = parsed.next_id.max(1);
+        let mut seen_ids: HashSet<u64> = HashSet::new();
         let mut text_seen = 0usize;
         let mut image_seen = 0usize;
-        for item in parsed.entries.into_iter().take(self.max_entries) {
+        for item in parsed.entries {
+            if self.entries.len() >= self.max_entries {
+                break;
+            }
             match item {
                 PersistedEntry::Text {
                     id,
@@ -1041,23 +1119,34 @@ impl ClipSpool {
                     hash,
                     file,
                 } => {
-                    if !is_safe_filename(&file) {
+                    if !seen_ids.insert(id) {
+                        continue;
+                    }
+                    if !is_safe_filename(&file) || !file.starts_with("txt_") {
                         continue;
                     }
                     let path = self.dir.join(&file);
-                    if !path.is_file() {
+                    let Some(sz) = regular_file_len(&path) else {
+                        continue;
+                    };
+                    if sz > MAX_TEXT_FILE_BYTES {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(&path) else {
+                        continue;
+                    };
+                    if text.trim().is_empty()
+                        || crate::watcher::should_exclude_from_clipboard_history(&text)
+                    {
+                        remove_regular_file_if_safe(&path);
                         continue;
                     }
                     self.next_id = self.next_id.max(id.saturating_add(1));
                     let (storage, disk_bytes) = if text_seen < MAX_TEXT_IN_RAM {
-                        if let Ok(text) = std::fs::read_to_string(&path) {
-                            let _ = std::fs::remove_file(&path);
-                            (TextStorage::InRam(text), 0)
-                        } else {
-                            continue;
-                        }
+                        remove_regular_file_if_safe(&path);
+                        (TextStorage::InRam(text), 0)
                     } else {
-                        let sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                        drop(text);
                         (TextStorage::OnDisk(path), sz)
                     };
                     text_seen += 1;
@@ -1082,16 +1171,30 @@ impl ClipSpool {
                     file,
                     thumb_file,
                 } => {
-                    if !is_safe_filename(&file) {
+                    if !seen_ids.insert(id) {
+                        continue;
+                    }
+                    if width == 0
+                        || height == 0
+                        || width > MAX_IMAGE_DIM
+                        || height > MAX_IMAGE_DIM
+                        || (width as u64).saturating_mul(height as u64) > MAX_IMAGE_PIXELS
+                    {
+                        continue;
+                    }
+                    if !is_safe_filename(&file) || !file.starts_with("img_") {
                         continue;
                     }
                     let path = self.dir.join(&file);
-                    if !path.is_file() {
+                    let Some(file_len) = regular_file_len(&path) else {
+                        continue;
+                    };
+                    if file_len > MAX_IMAGE_FILE_BYTES {
                         continue;
                     }
                     self.next_id = self.next_id.max(id.saturating_add(1));
-                    let safe_tfile = thumb_file.filter(|f| is_safe_filename(f));
-                    let file_len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    let safe_tfile =
+                        thumb_file.filter(|f| is_safe_filename(f) && f.starts_with("thumb_"));
                     if image_seen < MAX_IMAGE_IN_RAM
                         && file_len <= self.max_ram_image_png_bytes as u64
                     {
@@ -1108,9 +1211,9 @@ impl ClipSpool {
                                     Err(_) => continue,
                                 },
                             };
-                            let _ = std::fs::remove_file(&path);
+                            remove_regular_file_if_safe(&path);
                             if let Some(ref tf) = safe_tfile {
-                                let _ = std::fs::remove_file(self.dir.join(tf));
+                                remove_regular_file_if_safe(&self.dir.join(tf));
                             }
                             image_seen += 1;
                             self.entries.push_back(ClipEntry {
@@ -1145,8 +1248,8 @@ impl ClipSpool {
                                 Err(_) => continue,
                             },
                         };
-                        let img_sz = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                        let thumb_sz = std::fs::metadata(&tpath).map(|m| m.len()).unwrap_or(0);
+                        let img_sz = regular_file_len(&path).unwrap_or(0);
+                        let thumb_sz = regular_file_len(&tpath).unwrap_or(0);
                         image_seen += 1;
                         self.entries.push_back(ClipEntry {
                             id,
@@ -1185,27 +1288,118 @@ impl ClipSpool {
 }
 
 fn is_safe_filename(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.contains("..")
+    if name.is_empty()
+        || !name.is_ascii()
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains("..")
+        || name.eq_ignore_ascii_case(BOOT_META_FILE)
+        || name.eq_ignore_ascii_case(INDEX_FILE)
+    {
+        return false;
+    }
+    let digits = if let Some(rest) = name.strip_prefix("txt_") {
+        rest.strip_suffix(".utf8")
+    } else if let Some(rest) = name.strip_prefix("img_") {
+        rest.strip_suffix(".png")
+    } else if let Some(rest) = name.strip_prefix("thumb_") {
+        rest.strip_suffix(".bin")
+    } else {
+        None
+    };
+    matches!(
+        digits,
+        Some(d) if (1..=20).contains(&d.len()) && d.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
+fn is_regular_non_symlink_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+}
+
+fn regular_file_len(path: &Path) -> Option<u64> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_file() && !meta.file_type().is_symlink() {
+        Some(meta.len())
+    } else {
+        None
+    }
+}
+
+fn is_real_non_symlink_dir(dir: &Path) -> bool {
+    std::fs::symlink_metadata(dir)
+        .is_ok_and(|m| m.file_type().is_dir() && !m.file_type().is_symlink())
+}
+
+fn ensure_safe_spool_dir(dir: &Path) -> bool {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => meta.file_type().is_dir() && !meta.file_type().is_symlink(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                if std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+                    return false;
+                }
+            }
+            std::fs::create_dir_all(dir).is_ok() && is_real_non_symlink_dir(dir)
+        }
+        Err(_) => false,
+    }
+}
+
+fn remove_regular_file_if_safe(path: &Path) {
+    if is_regular_non_symlink_file(path) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let tmp = path.with_extension(format!(
-        "{}.tmp",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("dat")
-    ));
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let parent = path
+        .parent()
+        .ok_or_else(|| "atomic write path has no parent".to_string())?;
+    if !is_real_non_symlink_dir(parent) {
+        return Err("spool directory is missing or symlink".to_string());
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("refusing to overwrite symlink".to_string());
+    }
+    let stem = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("spool");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{stem}.{}.{seq}.tmp", std::process::id()));
+    if std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err("refusing to write through temp symlink".to_string());
+    }
     {
-        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("create tmp failed: {e}"))?;
-        f.write_all(bytes)
-            .map_err(|e| format!("write tmp failed: {e}"))?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| format!("create tmp failed: {e}"))?;
+        if let Err(e) = f.write_all(bytes) {
+            drop(f);
+            remove_regular_file_if_safe(&tmp);
+            return Err(format!("write tmp failed: {e}"));
+        }
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        remove_regular_file_if_safe(&tmp);
+        return Err("refusing to rename over symlink".to_string());
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
-        // On Windows, rename fails if target exists; remove target and retry.
-        let _ = std::fs::remove_file(path);
+        // On Windows, rename fails if target exists; remove target only if it's a regular non-symlink file.
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            remove_regular_file_if_safe(&tmp);
+            return Err("refusing to remove target symlink".to_string());
+        }
+        remove_regular_file_if_safe(path);
         if let Err(e2) = std::fs::rename(&tmp, path) {
-            let _ = std::fs::remove_file(&tmp);
+            remove_regular_file_if_safe(&tmp);
             return Err(format!("rename tmp failed: {e} / {e2}"));
         }
     }
@@ -1214,6 +1408,12 @@ fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Decodes a PNG file back into top-down 32-bit BGRA pixels.
 fn decode_png_to_bgra(path: &Path) -> Result<(Vec<u8>, u32, u32), String> {
+    let Some(len) = regular_file_len(path) else {
+        return Err("image spool file missing or unsafe".to_string());
+    };
+    if len > MAX_IMAGE_FILE_BYTES {
+        return Err(format!("image spool file exceeds size limit: {len}"));
+    }
     let file = std::fs::File::open(path).map_err(|e| format!("open image spool failed: {e}"))?;
     decode_png_reader(std::io::BufReader::new(file))
 }
@@ -1224,7 +1424,22 @@ fn decode_png_reader<R: std::io::Read>(reader_src: R) -> Result<(Vec<u8>, u32, u
     let mut reader = decoder
         .read_info()
         .map_err(|e| format!("png read_info failed: {e}"))?;
-    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let hdr = reader.info();
+    let hdr_w = hdr.width;
+    let hdr_h = hdr.height;
+    if hdr_w == 0
+        || hdr_h == 0
+        || hdr_w > MAX_IMAGE_DIM
+        || hdr_h > MAX_IMAGE_DIM
+        || (hdr_w as u64).saturating_mul(hdr_h as u64) > MAX_IMAGE_PIXELS
+    {
+        return Err(format!("png dimensions exceed limits: {hdr_w}x{hdr_h}"));
+    }
+    let out_size = reader.output_buffer_size();
+    if out_size == 0 || out_size > MAX_DECODE_BUF_BYTES {
+        return Err(format!("png output buffer exceeds limit: {out_size}"));
+    }
+    let mut buf = vec![0u8; out_size];
     let info = reader
         .next_frame(&mut buf)
         .map_err(|e| format!("png decode frame failed: {e}"))?;
@@ -1237,21 +1452,21 @@ fn decode_png_reader<R: std::io::Read>(reader_src: R) -> Result<(Vec<u8>, u32, u
     match info.color_type {
         png::ColorType::Rgba => {
             buf.truncate(px_count * 4);
-            for px in buf.chunks_exact_mut(4) {
+            for px in buf.as_chunks_mut::<4>().0 {
                 px.swap(0, 2);
             }
             Ok((buf, w, h))
         }
         png::ColorType::Rgb => {
             let mut bgra = Vec::with_capacity(px_count * 4);
-            for px in raw.chunks_exact(3) {
+            for px in raw.as_chunks::<3>().0 {
                 bgra.extend_from_slice(&[px[2], px[1], px[0], 255]);
             }
             Ok((bgra, w, h))
         }
         png::ColorType::GrayscaleAlpha => {
             let mut bgra = Vec::with_capacity(px_count * 4);
-            for px in raw.chunks_exact(2) {
+            for px in raw.as_chunks::<2>().0 {
                 bgra.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
             }
             Ok((bgra, w, h))
@@ -1276,6 +1491,10 @@ fn write_thumb_bin(path: &Path, w: u32, h: u32, pbgra: &[u8]) -> Result<(), Stri
 }
 
 fn read_thumb_bin(path: &Path) -> Option<(Vec<u8>, u32, u32)> {
+    let len = regular_file_len(path)?;
+    if !(8..=MAX_THUMB_FILE_BYTES).contains(&len) {
+        return None;
+    }
     let data = std::fs::read(path).ok()?;
     if data.len() < 8 {
         return None;
@@ -1339,17 +1558,18 @@ pub fn make_thumb_pbgra(bgra: &[u8], src_w: u32, src_h: u32) -> (Vec<u8>, u32, u
                 sy += y_step;
             }
 
-            if count > 0 {
-                let b = (sb / count) as u32;
-                let g = (sg / count) as u32;
-                let r = (sr / count) as u32;
-                let a = (sa / count) as u32;
-                let dst = (dy * (tw as usize) + dx) * 4;
-                out[dst] = ((b * a + 127) / 255) as u8;
-                out[dst + 1] = ((g * a + 127) / 255) as u8;
-                out[dst + 2] = ((r * a + 127) / 255) as u8;
-                out[dst + 3] = a as u8;
+            if count == 0 {
+                continue;
             }
+            let b = (sb / count) as u32;
+            let g = (sg / count) as u32;
+            let r = (sr / count) as u32;
+            let a = (sa / count) as u32;
+            let dst = (dy * (tw as usize) + dx) * 4;
+            out[dst] = ((b * a + 127) / 255) as u8;
+            out[dst + 1] = ((g * a + 127) / 255) as u8;
+            out[dst + 2] = ((r * a + 127) / 255) as u8;
+            out[dst + 3] = a as u8;
         }
     }
 
@@ -1393,14 +1613,14 @@ fn make_text_preview(text: &str) -> String {
 /// Deterministic 64-bit block hash (fast even on multi-megabyte images, stable across restarts).
 fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ (bytes.len() as u64);
-    let mut chunks = bytes.chunks_exact(8);
-    for chunk in &mut chunks {
-        let word = u64::from_le_bytes(chunk.try_into().unwrap());
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let word = u64::from_le_bytes(*chunk);
         h ^= word;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
         h ^= h >> 33;
     }
-    for &b in chunks.remainder() {
+    for &b in remainder {
         h ^= b as u64;
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
@@ -1787,7 +2007,7 @@ mod tests {
             let mk_noisy = |w: u32, h: u32, seed: u32| -> Vec<u8> {
                 let mut state = seed.wrapping_mul(2_654_435_761) ^ 0x9e37_79b9;
                 let mut out = vec![0u8; (w as usize) * (h as usize) * 4];
-                for px in out.chunks_exact_mut(4) {
+                for px in out.as_chunks_mut::<4>().0 {
                     state ^= state << 13;
                     state ^= state >> 17;
                     state ^= state << 5;
@@ -1855,5 +2075,176 @@ mod tests {
             assert_eq!(spool.get_image_bgra(0).unwrap(), (img, 64, 48));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn push_text_blocks_secrets_and_raw_jwts_defense_in_depth() {
+        let mut spool = ClipSpool::new_for_tests();
+        let blocked = [
+            "DB_PASSWORD=super_secret_pw\nPORT=5432",
+            "Authorization: Bearer sk_live_51Hxyz1234567890abcdef",
+            "curl -H \"Authorization: Bearer ya29.a0AfH6SMBx1234567890abcdefghij\" https://api.example.com",
+            "ASIAIOSFODNN7EXAMPLE",
+            "hf_abcdefghijklmnopqrstuvwxyz12345678",
+            "npm_1234567890abcdefghijklmnopqrstuvwxyz",
+            "SG.1234567890abcdefghij.1234567890abcdefghijklmno",
+            "pypi-AgEIcHlwaS5vcmcCJDEyMzQ1Njc4LTkwYWItY2RlZi0xMjM0",
+            "-----END PGP PRIVATE KEY BLOCK-----",
+            "postgres://admin:s3cr3t@db:5432/app",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwiZXhwIjoxOTAwMDAwMDAwfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ];
+        for secret in blocked {
+            assert!(
+                !spool.push_text(secret.to_string(), "12:00".to_string()),
+                "ClipSpool::push_text must refuse secret/JWT: {secret}"
+            );
+        }
+        assert!(spool.is_empty());
+
+        // Safe non-secret text still enters history normally
+        assert!(spool.push_text("Hello Pixel Pal!".to_string(), "12:01".to_string()));
+        assert_eq!(spool.len(), 1);
+        assert_eq!(spool.get_text(0).unwrap(), "Hello Pixel Pal!");
+    }
+
+    #[test]
+    fn is_safe_filename_enforces_strict_spool_pattern() {
+        assert!(is_safe_filename("txt_1.utf8"));
+        assert!(is_safe_filename("img_12345678901234567890.png"));
+        assert!(is_safe_filename("thumb_42.bin"));
+
+        for bad in [
+            "",
+            "boot.meta",
+            "index.json",
+            "BOOT.META",
+            "INDEX.JSON",
+            ".hidden",
+            "../txt_1.utf8",
+            "sub/txt_1.utf8",
+            "sub\\txt_1.utf8",
+            "C:txt_1.utf8",
+            "txt_1.utf8:ads",
+            "txt_.utf8",
+            "txt_123456789012345678901.utf8", // 21 digits
+            "txt_abc.utf8",
+            "txt_1.txt",
+            "img_1.jpg",
+            "thumb_1.png",
+            "txt_1\u{00E9}.utf8",
+            "other_1.utf8",
+        ] {
+            assert!(!is_safe_filename(bad), "must reject unsafe filename: {bad:?}");
+        }
+    }
+
+    #[test]
+    fn reload_deduplicates_ids_enforces_size_caps_and_filters_secrets() {
+        let dir = unique_test_dir("reload_hardening");
+        std::fs::create_dir_all(&dir).unwrap();
+        let boot = 1_700_000_000i64;
+        std::fs::write(dir.join(BOOT_META_FILE), boot.to_string()).unwrap();
+
+        // Valid text file, oversized text file (> 512 KB), and a secret text file
+        std::fs::write(dir.join("txt_1.utf8"), "hello safe text").unwrap();
+        std::fs::write(dir.join("txt_2.utf8"), "a".repeat(600 * 1024)).unwrap();
+        std::fs::write(dir.join("txt_3.utf8"), "postgres://admin:s3cr3t@db:5432/app").unwrap();
+
+        let index = serde_json::json!({
+            "next_id": 10,
+            "entries": [
+                {
+                    "kind": "text",
+                    "id": 1,
+                    "time_str": "10:00",
+                    "preview": "hello safe text",
+                    "char_count": 15,
+                    "hash": 1,
+                    "file": "txt_1.utf8"
+                },
+                {
+                    "kind": "text",
+                    "id": 1,
+                    "time_str": "10:01",
+                    "preview": "duplicate id",
+                    "char_count": 12,
+                    "hash": 1,
+                    "file": "txt_1.utf8"
+                },
+                {
+                    "kind": "text",
+                    "id": 2,
+                    "time_str": "10:02",
+                    "preview": "oversized",
+                    "char_count": 614400,
+                    "hash": 2,
+                    "file": "txt_2.utf8"
+                },
+                {
+                    "kind": "text",
+                    "id": 3,
+                    "time_str": "10:03",
+                    "preview": "secret",
+                    "char_count": 35,
+                    "hash": 3,
+                    "file": "txt_3.utf8"
+                }
+            ]
+        });
+        std::fs::write(dir.join(INDEX_FILE), serde_json::to_vec(&index).unwrap()).unwrap();
+
+        let spool = ClipSpool::with_dir(dir.clone(), boot);
+        assert_eq!(spool.len(), 1, "must keep only unique safe entry within size cap");
+        assert_eq!(spool.get_text(0).unwrap(), "hello safe text");
+        assert!(!dir.join("txt_3.utf8").exists(), "secret spool file must be deleted on reload");
+        drop(spool);
+
+        // Oversized index.json (> 512 KB) must be rejected and wiped cleanly
+        std::fs::write(dir.join(INDEX_FILE), vec![b' '; 600 * 1024]).unwrap();
+        let spool2 = ClipSpool::with_dir(dir.clone(), boot);
+        assert!(spool2.is_empty());
+        drop(spool2);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decode_png_reader_rejects_oversized_dimensions_before_allocating() {
+        // Build a minimal valid PNG header with 10000x10000 dimensions (exceeds MAX_IMAGE_DIM=8192).
+        let mut png_bytes = Vec::new();
+        png_bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes()); // width
+        ihdr.extend_from_slice(&10_000u32.to_be_bytes()); // height
+        ihdr.push(8); // bit depth
+        ihdr.push(6); // RGBA
+        ihdr.push(0); // compression
+        ihdr.push(0); // filter
+        ihdr.push(0); // interlace
+        let crc32 = |data: &[u8]| -> u32 {
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in data {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    if (crc & 1) != 0 {
+                        crc = (crc >> 1) ^ 0xEDB8_8320;
+                    } else {
+                        crc >>= 1;
+                    }
+                }
+            }
+            crc ^ 0xFFFF_FFFF
+        };
+        png_bytes.extend_from_slice(&13u32.to_be_bytes());
+        png_bytes.extend_from_slice(&ihdr);
+        png_bytes.extend_from_slice(&crc32(&ihdr).to_be_bytes());
+        // Include an empty IDAT chunk so `png::Decoder::read_info()` finishes header parsing.
+        png_bytes.extend_from_slice(&0u32.to_be_bytes());
+        png_bytes.extend_from_slice(b"IDAT");
+        png_bytes.extend_from_slice(&crc32(b"IDAT").to_be_bytes());
+
+        let err = decode_png_reader(std::io::Cursor::new(png_bytes)).unwrap_err();
+        assert!(err.contains("dimensions exceed limits"), "unexpected error: {err}");
     }
 }

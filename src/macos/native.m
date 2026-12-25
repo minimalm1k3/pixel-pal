@@ -1302,7 +1302,7 @@ static ShotOutput *pendingShot;
         return;
     CGRect rect = key.rectValue;
     size_t x = rect.origin.x, y = rect.origin.y, w = rect.size.width, h = rect.size.height;
-    if (x + w > self.width || y + h > self.height || CVPixelBufferGetWidth(image) != w ||
+    if (!self.pixels || x + w > self.width || y + h > self.height || CVPixelBufferGetWidth(image) != w ||
         CVPixelBufferGetHeight(image) != h ||
         CVPixelBufferGetPixelFormatType(image) != kCVPixelFormatType_32BGRA ||
         CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly)) {
@@ -1344,7 +1344,8 @@ void pal_capture(bool hide_app) {
         shotScale = 1;
     out.width = NSWidth(shotFrame) * shotScale;
     out.height = NSHeight(shotFrame) * shotScale;
-    if (!shotScreens.count || (int64_t)out.width * out.height > 48000000) {
+    if (!shotScreens.count || out.width <= 0 || out.height <= 0 ||
+        (int64_t)out.width * out.height > 48000000) {
         [out finish:NO];
         return;
     }
@@ -1361,6 +1362,10 @@ void pal_capture(bool hide_app) {
                                      }
                                      out.pixels =
                                          [NSMutableData dataWithLength:(size_t)out.width * out.height * 4];
+                                     if (!out.pixels) {
+                                         [out finish:NO];
+                                         return;
+                                     }
                                      NSMutableArray *excluded = [NSMutableArray new];
                                      if (hide_app) {
                                          for (SCRunningApplication *app in content.applications)
@@ -1593,6 +1598,42 @@ bool pal_clip_image(uint32_t *dimensions) {
         dimensions[1] = [props[(__bridge NSString *)kCGImagePropertyPixelHeight] unsignedIntValue];
         return dimensions[0] && dimensions[1];
     }
+}
+uint8_t *pal_clip_image_png(size_t *out_len) {
+    if (out_len)
+        *out_len = 0;
+    @autoreleasepool {
+        NSPasteboard *pb = NSPasteboard.generalPasteboard;
+        NSString *type = [pb availableTypeFromArray:@[ NSPasteboardTypePNG, NSPasteboardTypeTIFF ]];
+        if (!type)
+            return NULL;
+        NSData *data = [pb dataForType:type];
+        if (!data || data.length < 40)
+            return NULL;
+        NSData *pngData = nil;
+        if ([type isEqualToString:NSPasteboardTypePNG]) {
+            pngData = data;
+        } else {
+            if (data.length > 64 * 1024 * 1024)
+                return NULL;
+            NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:data];
+            if (!rep)
+                return NULL;
+            pngData = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+        }
+        if (!pngData || pngData.length < 40 || pngData.length > 24 * 1024 * 1024)
+            return NULL;
+        uint8_t *buf = malloc(pngData.length);
+        if (!buf)
+            return NULL;
+        memcpy(buf, pngData.bytes, pngData.length);
+        if (out_len)
+            *out_len = pngData.length;
+        return buf;
+    }
+}
+void pal_free_bytes(uint8_t *ptr) {
+    free(ptr);
 }
 
 #import <CoreServices/CoreServices.h>

@@ -2,11 +2,12 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::{LazyLock, Mutex};
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex, OnceLock, TryLockError};
+use std::time::{Duration, Instant};
 use windows::core::{w, GUID, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{
-    CloseHandle, BOOL, ERROR_NO_MORE_ITEMS, HWND, LPARAM, POINT, RECT, WPARAM,
+    CloseHandle, BOOL, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_ITEMS, HWND, LPARAM, POINT, RECT,
+    WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR,
@@ -20,7 +21,7 @@ use windows::Win32::System::Memory::{GetProcessHeap, HeapCompact, HEAP_FLAGS};
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyW, RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW,
     RegSetValueExW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_READ,
-    KEY_WRITE, REG_DWORD, REG_SZ,
+    KEY_WRITE, REG_DWORD, REG_EXPAND_SZ, REG_SZ, REG_VALUE_TYPE,
 };
 use windows::Win32::UI::Notifications::INotificationActivationCallback;
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
@@ -198,17 +199,7 @@ fn load_modified_banner_apps() -> HashSet<String> {
 }
 
 fn write_file_atomic(path: &Path, content: &str) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, content).is_ok() {
-        if std::fs::rename(&tmp, path).is_ok() {
-            return Ok(());
-        }
-        let _ = std::fs::remove_file(&tmp);
-    }
-    std::fs::write(path, content).map_err(|e| e.to_string())
+    crate::storage::write_bytes_atomic(path, content.as_bytes())
 }
 
 fn save_modified_banner_apps(set: &HashSet<String>) {
@@ -364,7 +355,9 @@ pub fn suppress_app_banner_if_new(primary_id: &str) {
     if trimmed.is_empty() {
         return;
     }
-    let mut modified = MODIFIED_BANNER_APPS.lock().unwrap();
+    let mut modified = MODIFIED_BANNER_APPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if modified.contains(trimmed) {
         return;
     }
@@ -381,7 +374,9 @@ pub fn set_windows_toasts_suppressed(suppressed: bool) -> Result<(), String> {
     // Always keep global PushNotifications\ToastEnabled = 1 so wpndatabase.db keeps receiving notifications
     ensure_global_toast_enabled();
 
-    let mut modified = MODIFIED_BANNER_APPS.lock().unwrap();
+    let mut modified = MODIFIED_BANNER_APPS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if suppressed {
         let app_keys = enumerate_notif_app_keys();
         for app_key in app_keys {
@@ -397,6 +392,36 @@ pub fn set_windows_toasts_suppressed(suppressed: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn restore_windows_toasts_emergency() {
+    ensure_global_toast_enabled();
+    match MODIFIED_BANNER_APPS.try_lock() {
+        Ok(mut modified) => {
+            for app_key in modified.drain() {
+                restore_single_app_banner(&app_key);
+            }
+            save_modified_banner_apps(&modified);
+        }
+        Err(TryLockError::Poisoned(p)) => {
+            let mut modified = p.into_inner();
+            for app_key in modified.drain() {
+                restore_single_app_banner(&app_key);
+            }
+            save_modified_banner_apps(&modified);
+        }
+        Err(TryLockError::WouldBlock) => {
+            // Avoid deadlocking if a panic happened while MODIFIED_BANNER_APPS was held:
+            // restore directly from the on-disk backup.
+            let disk_apps = load_modified_banner_apps();
+            for app_key in &disk_apps {
+                restore_single_app_banner(app_key);
+            }
+            if let Some(p) = modified_apps_path() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
 const NOTIF_SOUND_ALLOW_VAL: &str = "NOC_GLOBAL_SETTING_ALLOW_NOTIFICATION_SOUND";
 const NOTIF_SOUND_EVENTS: &[&str] = &[
     "Notification.Default",
@@ -406,11 +431,43 @@ const NOTIF_SOUND_EVENTS: &[&str] = &[
     "Notification.Reminder",
 ];
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct RegStringEntry {
+    pub value: String,
+    #[serde(default)]
+    pub expand_sz: bool,
+}
+
+impl<'de> serde::Deserialize<'de> for RegStringEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        enum RawRegStringEntry {
+            Legacy(String),
+            Typed {
+                value: String,
+                #[serde(default, alias = "expandSz")]
+                expand_sz: bool,
+            },
+        }
+        match RawRegStringEntry::deserialize(deserializer)? {
+            RawRegStringEntry::Legacy(value) => {
+                let expand_sz = value.contains('%');
+                Ok(Self { value, expand_sz })
+            }
+            RawRegStringEntry::Typed { value, expand_sz } => Ok(Self { value, expand_sz }),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 struct SuppressedNotifSoundsBackup {
     global_allow_sound: Option<u32>,
-    scheme_sounds: HashMap<String, Option<String>>,
+    scheme_sounds: HashMap<String, Option<RegStringEntry>>,
 }
 
 static NOTIF_SOUNDS_LOCK: Mutex<()> = Mutex::new(());
@@ -421,7 +478,11 @@ fn suppressed_notif_sounds_path() -> Option<PathBuf> {
         .map(|d| d.join("suppressed_notif_sounds.json"))
 }
 
-fn read_reg_string_exact(root: HKEY, subkey: &str, value_name: Option<&str>) -> Option<String> {
+fn read_reg_string_exact(
+    root: HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+) -> Result<Option<RegStringEntry>, String> {
     let sub_w = to_wide(subkey);
     let val_w = value_name.map(to_wide);
     let val_ptr = val_w
@@ -430,60 +491,106 @@ fn read_reg_string_exact(root: HKEY, subkey: &str, value_name: Option<&str>) -> 
         .unwrap_or(PCWSTR::null());
     let mut hkey = HKEY::default();
     unsafe {
-        if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey).is_err() {
-            return None;
+        let open_err = RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_READ, &mut hkey);
+        if open_err == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
         }
+        open_err
+            .ok()
+            .map_err(|e| format!("RegOpenKeyExW failed: {e}"))?;
+
         let mut cb: u32 = 0;
-        let query_len = RegQueryValueExW(hkey, val_ptr, None, None, None, Some(&mut cb));
-        if query_len.is_err() || cb > 4096 {
+        let mut reg_type = REG_VALUE_TYPE(0);
+        let query_len =
+            RegQueryValueExW(hkey, val_ptr, None, Some(&mut reg_type), None, Some(&mut cb));
+        if query_len == ERROR_FILE_NOT_FOUND {
             let _ = RegCloseKey(hkey);
-            return None;
+            return Ok(None);
+        }
+        if let Err(e) = query_len.ok() {
+            let _ = RegCloseKey(hkey);
+            return Err(format!("RegQueryValueExW length failed: {e}"));
+        }
+        if (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || !cb.is_multiple_of(2) || cb > 8192 {
+            let _ = RegCloseKey(hkey);
+            return Err(format!(
+                "Unexpected registry string type {:?} or byte length {cb}",
+                reg_type.0
+            ));
         }
         if cb == 0 {
             let _ = RegCloseKey(hkey);
-            return Some(String::new());
+            return Ok(Some(RegStringEntry {
+                value: String::new(),
+                expand_sz: reg_type == REG_EXPAND_SZ,
+            }));
         }
-        let mut buf = vec![0u16; (cb as usize + 1) / 2];
-        let ok = RegQueryValueExW(
+        let mut buf = vec![0u16; (cb / 2) as usize];
+        let mut reg_type2 = REG_VALUE_TYPE(0);
+        let read_res = RegQueryValueExW(
             hkey,
             val_ptr,
             None,
-            None,
+            Some(&mut reg_type2),
             Some(buf.as_mut_ptr() as *mut u8),
             Some(&mut cb),
-        )
-        .is_ok();
+        );
         let _ = RegCloseKey(hkey);
-        if !ok {
-            return None;
+        read_res
+            .ok()
+            .map_err(|e| format!("RegQueryValueExW read failed: {e}"))?;
+        if (reg_type2 != REG_SZ && reg_type2 != REG_EXPAND_SZ) || !cb.is_multiple_of(2) {
+            return Err(format!(
+                "Unexpected registry string type {:?} or byte length {cb}",
+                reg_type2.0
+            ));
         }
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(String::from_utf16_lossy(&buf[..len]))
+        let valid_units = ((cb / 2) as usize).min(buf.len());
+        let slice = &buf[..valid_units];
+        let len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        Ok(Some(RegStringEntry {
+            value: String::from_utf16_lossy(&slice[..len]),
+            expand_sz: reg_type2 == REG_EXPAND_SZ,
+        }))
     }
 }
 
-fn write_reg_sz(root: HKEY, subkey: &str, value_name: Option<&str>, val: &str) {
+fn write_reg_string_typed(
+    root: HKEY,
+    subkey: &str,
+    value_name: Option<&str>,
+    entry: &RegStringEntry,
+) -> Result<(), String> {
     let sub_w = to_wide(subkey);
     let val_w = value_name.map(to_wide);
     let val_ptr = val_w
         .as_ref()
         .map(|v| PCWSTR(v.as_ptr()))
         .unwrap_or(PCWSTR::null());
-    let wide_data = to_wide(val);
+    let wide_data = to_wide(&entry.value);
+    let reg_type = if entry.expand_sz {
+        REG_EXPAND_SZ
+    } else {
+        REG_SZ
+    };
     let mut hkey = HKEY::default();
     unsafe {
-        if RegCreateKeyW(root, PCWSTR(sub_w.as_ptr()), &mut hkey).is_ok() {
-            let bytes = std::slice::from_raw_parts(
-                wide_data.as_ptr() as *const u8,
-                wide_data.len() * 2,
-            );
-            let _ = RegSetValueExW(hkey, val_ptr, 0, REG_SZ, Some(bytes));
-            let _ = RegCloseKey(hkey);
-        }
+        RegCreateKeyW(root, PCWSTR(sub_w.as_ptr()), &mut hkey)
+            .ok()
+            .map_err(|e| format!("RegCreateKeyW failed: {e}"))?;
+        let bytes = std::slice::from_raw_parts(
+            wide_data.as_ptr() as *const u8,
+            wide_data.len() * 2,
+        );
+        let res = RegSetValueExW(hkey, val_ptr, 0, reg_type, Some(bytes))
+            .ok()
+            .map_err(|e| format!("RegSetValueExW failed: {e}"));
+        let _ = RegCloseKey(hkey);
+        res
     }
 }
 
-fn delete_reg_value(root: HKEY, subkey: &str, value_name: Option<&str>) {
+fn delete_reg_value(root: HKEY, subkey: &str, value_name: Option<&str>) -> Result<(), String> {
     let sub_w = to_wide(subkey);
     let val_w = value_name.map(to_wide);
     let val_ptr = val_w
@@ -492,9 +599,21 @@ fn delete_reg_value(root: HKEY, subkey: &str, value_name: Option<&str>) {
         .unwrap_or(PCWSTR::null());
     let mut hkey = HKEY::default();
     unsafe {
-        if RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_WRITE, &mut hkey).is_ok() {
-            let _ = RegDeleteValueW(hkey, val_ptr);
-            let _ = RegCloseKey(hkey);
+        let open_err = RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), 0, KEY_WRITE, &mut hkey);
+        if open_err == ERROR_FILE_NOT_FOUND {
+            return Ok(());
+        }
+        open_err
+            .ok()
+            .map_err(|e| format!("RegOpenKeyExW failed: {e}"))?;
+        let del_err = RegDeleteValueW(hkey, val_ptr);
+        let _ = RegCloseKey(hkey);
+        if del_err == ERROR_FILE_NOT_FOUND {
+            Ok(())
+        } else {
+            del_err
+                .ok()
+                .map_err(|e| format!("RegDeleteValueW failed: {e}"))
         }
     }
 }
@@ -555,7 +674,9 @@ pub fn set_windows_notification_sounds_suppressed(suppress: bool) {
         let mut scheme_sounds = HashMap::new();
         for &ev in NOTIF_SOUND_EVENTS {
             let subkey = format!("AppEvents\\Schemes\\Apps\\.Default\\{ev}\\.Current");
-            let orig = read_reg_string_exact(HKEY_CURRENT_USER, &subkey, None);
+            let Ok(orig) = read_reg_string_exact(HKEY_CURRENT_USER, &subkey, None) else {
+                return;
+            };
             scheme_sounds.insert(ev.to_string(), orig);
         }
         let backup = SuppressedNotifSoundsBackup {
@@ -571,51 +692,98 @@ pub fn set_windows_notification_sounds_suppressed(suppress: bool) {
     }
 
     let _ = write_hkcu_dword(NOTIF_SETTINGS_SUBKEY, NOTIF_SOUND_ALLOW_VAL, 0);
+    let empty_sz = RegStringEntry {
+        value: String::new(),
+        expand_sz: false,
+    };
     for &ev in NOTIF_SOUND_EVENTS {
         let subkey = format!("AppEvents\\Schemes\\Apps\\.Default\\{ev}\\.Current");
-        write_reg_sz(HKEY_CURRENT_USER, &subkey, None, "");
+        let _ = write_reg_string_typed(HKEY_CURRENT_USER, &subkey, None, &empty_sz);
     }
 }
 
-/// Restores any Windows notification sound Registry overrides recorded in `suppressed_notif_sounds.json`.
-pub fn restore_windows_notification_sounds_emergency() {
-    let _guard = NOTIF_SOUNDS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(backup_path) = suppressed_notif_sounds_path() else {
-        return;
-    };
+fn restore_notif_sounds_from_file<FGlobalSet, FGlobalDel, FSchemeSet, FSchemeDel>(
+    backup_path: &Path,
+    mut set_global: FGlobalSet,
+    mut del_global: FGlobalDel,
+    mut set_scheme: FSchemeSet,
+    mut del_scheme: FSchemeDel,
+) -> bool
+where
+    FGlobalSet: FnMut(u32) -> Result<(), String>,
+    FGlobalDel: FnMut() -> Result<(), String>,
+    FSchemeSet: FnMut(&str, &RegStringEntry) -> Result<(), String>,
+    FSchemeDel: FnMut(&str) -> Result<(), String>,
+{
     if !backup_path.exists() {
-        return;
+        return true;
     }
-    if let Ok(raw) = std::fs::read_to_string(&backup_path) {
-        if let Ok(backup) = serde_json::from_str::<SuppressedNotifSoundsBackup>(&raw) {
-            match backup.global_allow_sound {
-                Some(v) => {
-                    let _ = write_hkcu_dword(NOTIF_SETTINGS_SUBKEY, NOTIF_SOUND_ALLOW_VAL, v);
-                }
-                None => {
-                    delete_reg_value(
-                        HKEY_CURRENT_USER,
-                        NOTIF_SETTINGS_SUBKEY,
-                        Some(NOTIF_SOUND_ALLOW_VAL),
-                    );
-                }
+    let Ok(raw) = std::fs::read_to_string(backup_path) else {
+        return false;
+    };
+    let Ok(backup) = serde_json::from_str::<SuppressedNotifSoundsBackup>(&raw) else {
+        return false;
+    };
+    let mut all_ok = true;
+    match backup.global_allow_sound {
+        Some(v) => {
+            if set_global(v).is_err() {
+                all_ok = false;
             }
-            for (ev, orig) in backup.scheme_sounds {
-                let subkey = format!("AppEvents\\Schemes\\Apps\\.Default\\{ev}\\.Current");
-                match orig {
-                    Some(val) => write_reg_sz(HKEY_CURRENT_USER, &subkey, None, &val),
-                    None => delete_reg_value(HKEY_CURRENT_USER, &subkey, None),
-                }
+        }
+        None => {
+            if del_global().is_err() {
+                all_ok = false;
             }
         }
     }
-    let _ = std::fs::remove_file(&backup_path);
+    for (ev, orig) in &backup.scheme_sounds {
+        let res = match orig {
+            Some(entry) => set_scheme(ev, entry),
+            None => del_scheme(ev),
+        };
+        if res.is_err() {
+            all_ok = false;
+        }
+    }
+    if all_ok {
+        let _ = std::fs::remove_file(backup_path);
+    }
+    all_ok
+}
+
+/// Restores any Windows notification sound Registry overrides recorded in `suppressed_notif_sounds.json`.
+/// Retains the backup file if reading, parsing, or any Registry restoration fails so a future
+/// attempt can still recover the user's original notification sounds.
+pub fn restore_windows_notification_sounds_emergency() {
+    let _guard = match NOTIF_SOUNDS_LOCK.try_lock() {
+        Ok(g) => Some(g),
+        Err(TryLockError::Poisoned(p)) => Some(p.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    };
+    let Some(backup_path) = suppressed_notif_sounds_path() else {
+        return;
+    };
+    let _ = restore_notif_sounds_from_file(
+        &backup_path,
+        |v| write_hkcu_dword(NOTIF_SETTINGS_SUBKEY, NOTIF_SOUND_ALLOW_VAL, v),
+        || delete_reg_value(HKEY_CURRENT_USER, NOTIF_SETTINGS_SUBKEY, Some(NOTIF_SOUND_ALLOW_VAL)),
+        |ev, entry| {
+            let subkey = format!("AppEvents\\Schemes\\Apps\\.Default\\{ev}\\.Current");
+            write_reg_string_typed(HKEY_CURRENT_USER, &subkey, None, entry)
+        },
+        |ev| {
+            let subkey = format!("AppEvents\\Schemes\\Apps\\.Default\\{ev}\\.Current");
+            delete_reg_value(HKEY_CURRENT_USER, &subkey, None)
+        },
+    );
 }
 
 /// Emergency cleanup called on exit, WM_ENDSESSION, panic hook, and startup self-heal.
+/// Panic-safe and non-deadlocking: runs toast banner and notification sound restoration independently.
 pub fn emergency_restore_all_windows_overrides() {
-    let _ = set_windows_toasts_suppressed(false);
-    restore_windows_notification_sounds_emergency();
+    let _ = std::panic::catch_unwind(restore_windows_toasts_emergency);
+    let _ = std::panic::catch_unwind(restore_windows_notification_sounds_emergency);
 }
 
 const KEYBOARD_CP_SUBKEY: &str = "Control Panel\\Keyboard";
@@ -907,15 +1075,10 @@ fn can_activate_via_apps_folder(primary_id: &str) -> bool {
         return false;
     }
     let low = trimmed.to_lowercase();
-    if low.contains("notifyicongeneratedaumid")
+    !(low.contains("notifyicongeneratedaumid")
         || low.starts_with("windows.systemtoast")
         || low.starts_with("windows.actioncenter")
-        || low.starts_with("windows.system.")
-        || low.starts_with("microsoft.windows.inputswitch")
-    {
-        return false;
-    }
-    true
+        || low.starts_with("windows.system.") || low.starts_with("microsoft.windows.inputswitch"))
 }
 
 const PKEY_APPUSERMODEL_ID: PROPERTYKEY = PROPERTYKEY {
@@ -927,7 +1090,15 @@ const PKEY_APPUSERMODEL_TOAST_ACTIVATOR_CLSID: PROPERTYKEY = PROPERTYKEY {
     pid: 26,
 };
 
-static TOAST_ACTIVATOR_CACHE: LazyLock<Mutex<HashMap<String, Option<GUID>>>> =
+const TOAST_ACTIVATOR_NEG_CACHE_TTL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy)]
+struct CachedToastActivator {
+    clsid: Option<GUID>,
+    cached_at: Instant,
+}
+
+static TOAST_ACTIVATOR_CACHE: LazyLock<Mutex<HashMap<String, CachedToastActivator>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String> {
@@ -947,11 +1118,11 @@ fn read_reg_string(root: HKEY, subkey: &str, value_name: &str) -> Option<String>
             None,
             Some(&mut cb),
         );
-        if query_len.is_err() || cb < 2 || cb > 4096 {
+        if query_len.is_err() || !(2..=4096).contains(&cb) {
             let _ = RegCloseKey(hkey);
             return None;
         }
-        let mut buf = vec![0u16; (cb as usize + 1) / 2];
+        let mut buf = vec![0u16; (cb as usize).div_ceil(2)];
         let ok = RegQueryValueExW(
             hkey,
             PCWSTR(val_w.as_ptr()),
@@ -1040,7 +1211,10 @@ fn resolve_toast_activator_clsid(primary_id: &str) -> Option<GUID> {
     let key_lower = trimmed.to_lowercase();
     if let Ok(cache) = TOAST_ACTIVATOR_CACHE.lock() {
         if let Some(&cached) = cache.get(&key_lower) {
-            return cached;
+            if cached.clsid.is_some() || cached.cached_at.elapsed() < TOAST_ACTIVATOR_NEG_CACHE_TTL
+            {
+                return cached.clsid;
+            }
         }
     }
 
@@ -1050,7 +1224,13 @@ fn resolve_toast_activator_clsid(primary_id: &str) -> Option<GUID> {
         if let Some(raw) = read_reg_string(root, &reg_subkey, "CustomActivator") {
             if let Some(clsid) = parse_guid_string(&raw) {
                 if let Ok(mut cache) = TOAST_ACTIVATOR_CACHE.lock() {
-                    cache.insert(key_lower, Some(clsid));
+                    cache.insert(
+                        key_lower,
+                        CachedToastActivator {
+                            clsid: Some(clsid),
+                            cached_at: Instant::now(),
+                        },
+                    );
                 }
                 return Some(clsid);
             }
@@ -1084,11 +1264,24 @@ fn resolve_toast_activator_clsid(primary_id: &str) -> Option<GUID> {
     }
 
     let result = found.get(&key_lower).copied();
+    let now = Instant::now();
     if let Ok(mut cache) = TOAST_ACTIVATOR_CACHE.lock() {
         for (k, v) in found {
-            cache.insert(k, Some(v));
+            cache.insert(
+                k,
+                CachedToastActivator {
+                    clsid: Some(v),
+                    cached_at: now,
+                },
+            );
         }
-        cache.entry(key_lower).or_insert(result);
+        cache.insert(
+            key_lower,
+            CachedToastActivator {
+                clsid: result,
+                cached_at: now,
+            },
+        );
     }
     result
 }
@@ -1253,13 +1446,7 @@ pub fn activate_notification_app(primary_id: &str, app_name: &str) -> Result<boo
         }
     }
 
-    if can_activate_via_apps_folder(primary_id) {
-        if shell_open_target(&format!("shell:AppsFolder\\{}", primary_id.trim())) {
-            return Ok(true);
-        }
-    }
-
-    Ok(false)
+    Ok(can_activate_via_apps_folder(primary_id) && shell_open_target(&format!("shell:AppsFolder\\{}", primary_id.trim())))
 }
 
 fn windows_current_build() -> u32 {
@@ -1298,36 +1485,44 @@ fn windows_current_build() -> u32 {
 /// On Windows 11 24H2+ / 26H2, Microsoft moved the Print Screen toggle from
 /// `ms-settings:easeofaccess-keyboard` to `ms-settings:devices-keyboard` (Bluetooth & devices -> Keyboard).
 pub fn windows_keyboard_settings_uri() -> &'static str {
-    if let Some(windir) = std::env::var_os("WINDIR") {
-        let dir = PathBuf::from(windir).join("ImmersiveControlPanel").join("Settings");
-        if let Ok(entries) = std::fs::read_dir(dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.extension().and_then(|e| e.to_str()).map(|s| s.eq_ignore_ascii_case("xml")).unwrap_or(false) {
-                    if let Ok(raw) = std::fs::read_to_string(&path) {
-                        if let Some(pos) = raw.find("UsePrintScreenKeyForSnipping") {
-                            let mut start = pos.saturating_sub(400);
-                            while start > 0 && !raw.is_char_boundary(start) {
-                                start -= 1;
-                            }
-                            let ctx = &raw[start..pos];
-                            if ctx.contains("SettingsPageDevicesKeyboard") {
-                                return "ms-settings:devices-keyboard";
-                            }
-                            if ctx.contains("SettingsPageEaseOfAccessKeyboard") {
-                                return "ms-settings:easeofaccess-keyboard";
+    static CACHED_URI: OnceLock<&'static str> = OnceLock::new();
+    CACHED_URI.get_or_init(|| {
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            let dir = PathBuf::from(windir).join("ImmersiveControlPanel").join("Settings");
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("xml"))
+                        .unwrap_or(false)
+                    {
+                        if let Ok(raw) = std::fs::read_to_string(&path) {
+                            if let Some(pos) = raw.find("UsePrintScreenKeyForSnipping") {
+                                let mut start = pos.saturating_sub(400);
+                                while start > 0 && !raw.is_char_boundary(start) {
+                                    start -= 1;
+                                }
+                                let ctx = &raw[start..pos];
+                                if ctx.contains("SettingsPageDevicesKeyboard") {
+                                    return "ms-settings:devices-keyboard";
+                                }
+                                if ctx.contains("SettingsPageEaseOfAccessKeyboard") {
+                                    return "ms-settings:easeofaccess-keyboard";
+                                }
                             }
                         }
                     }
                 }
             }
         }
-    }
-    if windows_current_build() >= 26100 {
-        "ms-settings:devices-keyboard"
-    } else {
-        "ms-settings:easeofaccess-keyboard"
-    }
+        if windows_current_build() >= 26100 {
+            "ms-settings:devices-keyboard"
+        } else {
+            "ms-settings:easeofaccess-keyboard"
+        }
+    })
 }
 
 /// Opens the Windows Settings Keyboard page via `ms-settings:` so the user can toggle
@@ -1467,6 +1662,41 @@ pub fn enumerate_monitors() -> Vec<MonitorRect> {
     out
 }
 
+fn is_on_fixed_drive(path: &Path) -> bool {
+    const DRIVE_FIXED: u32 = 3;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetVolumePathNameW(
+            lpsz_file_name: *const u16,
+            lpsz_volume_path_name: *mut u16,
+            cch_buffer_length: u32,
+        ) -> i32;
+    }
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let path_str = target.to_string_lossy();
+    if path_str.starts_with(r"\\?\UNC\")
+        || (path_str.starts_with(r"\\") && !path_str.starts_with(r"\\?\"))
+    {
+        return false;
+    }
+    let clean = path_str.strip_prefix(r"\\?\").unwrap_or(&path_str);
+    let wide_path = to_wide(clean);
+    let mut vol_buf = [0u16; 260];
+    let ok = unsafe {
+        GetVolumePathNameW(
+            wide_path.as_ptr(),
+            vol_buf.as_mut_ptr(),
+            vol_buf.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return false;
+    }
+    let drive_type =
+        unsafe { windows::Win32::Storage::FileSystem::GetDriveTypeW(PCWSTR(vol_buf.as_ptr())) };
+    drive_type == DRIVE_FIXED
+}
+
 pub fn move_files_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
     if paths.is_empty() {
         return Ok(0);
@@ -1477,6 +1707,11 @@ pub fn move_files_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
         if !p.exists() {
             continue;
         }
+        if !is_on_fixed_drive(p) {
+            return Err(
+                "Refusing silent delete on non-fixed volume without guaranteed Recycle Bin".into(),
+            );
+        }
         wide_list.extend(p.as_os_str().encode_wide());
         wide_list.push(0);
         count += 1;
@@ -1486,12 +1721,12 @@ pub fn move_files_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
     }
     wide_list.push(0);
 
-    // Run SHFileOperationW on a short-lived STA worker so it never pumps the main UI message loop
-    // (avoiding APP RefCell re-entrancy) and cannot freeze the desktop companion on slow shares.
+    // Run SHFileOperationW on a dedicated STA worker (1 MB stack for Shell extensions) so it never
+    // pumps the main UI message loop (avoiding APP RefCell re-entrancy).
     let (tx, rx) = std::sync::mpsc::channel();
     let spawn_res = std::thread::Builder::new()
         .name("recycle-bin".into())
-        .stack_size(256 * 1024)
+        .stack_size(1024 * 1024)
         .spawn(move || {
             let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
             let mut op = SHFILEOPSTRUCTW {
@@ -1512,6 +1747,8 @@ pub fn move_files_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
             }
             let out = if res != 0 {
                 Err(format!("SHFileOperationW failed with code {res}"))
+            } else if op.fAnyOperationsAborted.as_bool() {
+                Err("Recycle Bin operation was aborted".into())
             } else {
                 Ok(count)
             };
@@ -1522,9 +1759,11 @@ pub fn move_files_to_recycle_bin(paths: &[PathBuf]) -> Result<usize, String> {
         return Err(format!("Failed to spawn recycle worker: {e}"));
     }
 
-    match rx.recv_timeout(Duration::from_millis(250)) {
+    match rx.recv_timeout(Duration::from_millis(5_000)) {
         Ok(result) => result,
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Ok(count),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err("Recycle Bin operation timed out".into())
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Err("Recycle worker terminated unexpectedly".into())
         }
@@ -1616,9 +1855,22 @@ mod tests {
     }
 
     #[test]
-    fn suppressed_notif_sounds_backup_roundtrips() {
+    fn suppressed_notif_sounds_backup_roundtrips_with_expand_sz_and_legacy_format() {
         let mut scheme_sounds = HashMap::new();
-        scheme_sounds.insert("Notification.Default".to_string(), Some("Windows Notify.wav".to_string()));
+        scheme_sounds.insert(
+            "Notification.Default".to_string(),
+            Some(RegStringEntry {
+                value: r"%SystemRoot%\media\Windows Notify System Generic.wav".to_string(),
+                expand_sz: true,
+            }),
+        );
+        scheme_sounds.insert(
+            "Notification.Mail".to_string(),
+            Some(RegStringEntry {
+                value: r"C:\Windows\Media\Windows Notify Email.wav".to_string(),
+                expand_sz: false,
+            }),
+        );
         scheme_sounds.insert("Notification.IM".to_string(), None);
         let backup = SuppressedNotifSoundsBackup {
             global_allow_sound: Some(1),
@@ -1627,5 +1879,97 @@ mod tests {
         let json = serde_json::to_string(&backup).unwrap();
         let parsed: SuppressedNotifSoundsBackup = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed, backup);
+        assert!(parsed.scheme_sounds["Notification.Default"].as_ref().unwrap().expand_sz);
+        assert!(!parsed.scheme_sounds["Notification.Mail"].as_ref().unwrap().expand_sz);
+
+        // Legacy string-only backup on disk must still deserialize cleanly, inferring expand_sz from `%`
+        let legacy_json = r#"{
+            "globalAllowSound": 1,
+            "schemeSounds": {
+                "Notification.Default": "%SystemRoot%\\media\\Windows Notify.wav",
+                "Notification.Mail": "C:\\Windows\\Media\\notify.wav",
+                "Notification.IM": null
+            }
+        }"#;
+        let legacy: SuppressedNotifSoundsBackup = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(
+            legacy.scheme_sounds["Notification.Default"],
+            Some(RegStringEntry {
+                value: r"%SystemRoot%\media\Windows Notify.wav".to_string(),
+                expand_sz: true,
+            })
+        );
+        assert_eq!(
+            legacy.scheme_sounds["Notification.Mail"],
+            Some(RegStringEntry {
+                value: r"C:\Windows\Media\notify.wav".to_string(),
+                expand_sz: false,
+            })
+        );
+        assert_eq!(legacy.scheme_sounds["Notification.IM"], None);
+    }
+
+    #[test]
+    fn notif_sounds_restore_retains_backup_on_failure_and_deletes_on_success() {
+        let dir = crate::storage::data_dir().unwrap();
+        let backup_path = dir.join("test_restore_backup_preserve.json");
+        let mut scheme_sounds = HashMap::new();
+        scheme_sounds.insert(
+            "Notification.Default".to_string(),
+            Some(RegStringEntry {
+                value: r"%SystemRoot%\media\notify.wav".to_string(),
+                expand_sz: true,
+            }),
+        );
+        let backup = SuppressedNotifSoundsBackup {
+            global_allow_sound: Some(1),
+            scheme_sounds,
+        };
+        write_file_atomic(&backup_path, &serde_json::to_string(&backup).unwrap()).unwrap();
+        assert!(backup_path.exists());
+
+        // Simulated Registry write failure must preserve the backup file!
+        let ok_fail = restore_notif_sounds_from_file(
+            &backup_path,
+            |_| Ok(()),
+            || Ok(()),
+            |_, _| Err("simulated registry access denied".to_string()),
+            |_| Ok(()),
+        );
+        assert!(!ok_fail);
+        assert!(
+            backup_path.exists(),
+            "backup file must be retained when any restore write fails"
+        );
+
+        // Full success removes the backup file and passes expand_sz=true cleanly
+        let mut saw_expand_sz = false;
+        let ok_pass = restore_notif_sounds_from_file(
+            &backup_path,
+            |v| {
+                assert_eq!(v, 1);
+                Ok(())
+            },
+            || Ok(()),
+            |ev, entry| {
+                if ev == "Notification.Default" {
+                    saw_expand_sz = entry.expand_sz;
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        );
+        assert!(ok_pass);
+        assert!(saw_expand_sz);
+        assert!(
+            !backup_path.exists(),
+            "backup file should be deleted after complete restore"
+        );
+    }
+
+    #[test]
+    fn non_fixed_unc_path_rejected_for_silent_recycle() {
+        assert!(!is_on_fixed_drive(Path::new(r"\\server\share\test.txt")));
+        assert!(!is_on_fixed_drive(Path::new(r"\\?\UNC\server\share\test.txt")));
     }
 }

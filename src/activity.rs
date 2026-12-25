@@ -150,14 +150,15 @@ struct SmtcSessionEntry {
 #[cfg(windows)]
 #[derive(Default)]
 struct SmtcCache {
-    /// Caches up to 4 SMTC sessions independently so e.g. a paused browser tab + playing Spotify
-    /// both hit cache without thrashing `TryGetMediaPropertiesAsync()` every 1.5s.
+    /// Caches up to 8 SMTC `(source_app, playing)` sessions independently so e.g. a paused browser
+    /// tab and a playing tab from the same browser never overwrite each other.
     entries: Vec<SmtcSessionEntry>,
 }
 
 #[cfg(windows)]
 impl SmtcCache {
-    const MAX_ENTRIES: usize = 4;
+    const MAX_ENTRIES: usize = 8;
+    const REFRESH_TTL: Duration = Duration::from_secs(4);
 
     fn get_cached(
         &self,
@@ -173,14 +174,10 @@ impl SmtcCache {
         let entry = self
             .entries
             .iter()
-            .find(|e| e.source_app.eq_ignore_ascii_case(source_app))?;
-        if entry.playing != playing {
-            return None;
-        }
+            .find(|e| e.source_app.eq_ignore_ascii_case(source_app) && e.playing == playing)?;
         let timeline_changed = end_time > 0 && end_time != entry.end_time;
-        let stale_while_playing =
-            playing && now.duration_since(entry.props_at) >= Duration::from_secs(8);
-        if playing && (timeline_changed || stale_while_playing) {
+        let stale = now.duration_since(entry.props_at) >= Self::REFRESH_TTL;
+        if timeline_changed || stale {
             return None;
         }
         Some((entry.title.as_str(), entry.artist.as_str()))
@@ -198,9 +195,8 @@ impl SmtcCache {
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .find(|e| e.source_app.eq_ignore_ascii_case(&source_app))
+            .find(|e| e.source_app.eq_ignore_ascii_case(&source_app) && e.playing == playing)
         {
-            entry.playing = playing;
             entry.end_time = end_time;
             entry.props_at = now;
             entry.title = title;
@@ -229,9 +225,96 @@ impl SmtcCache {
 }
 
 #[cfg(windows)]
+fn current_user_sid_string() -> Option<String> {
+    use std::ffi::c_void;
+    const TOKEN_QUERY: u32 = 0x0008;
+    const TOKEN_USER_CLASS: u32 = 1;
+
+    #[repr(C)]
+    struct SidAndAttributes {
+        sid: *mut c_void,
+        attributes: u32,
+    }
+    #[repr(C)]
+    struct TokenUser {
+        user: SidAndAttributes,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(hobject: *mut c_void) -> i32;
+        fn LocalFree(hmem: *mut c_void) -> *mut c_void;
+    }
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+        fn GetTokenInformation(
+            token_handle: *mut c_void,
+            token_information_class: u32,
+            token_information: *mut c_void,
+            token_information_length: u32,
+            return_length: *mut u32,
+        ) -> i32;
+        fn ConvertSidToStringSidW(sid: *mut c_void, string_sid: *mut *mut u16) -> i32;
+    }
+
+    unsafe {
+        let mut token: *mut c_void = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 || token.is_null() {
+            return None;
+        }
+        let mut needed: u32 = 0;
+        let _ = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            std::ptr::null_mut(),
+            0,
+            &mut needed,
+        );
+        if needed == 0 || needed > 65_536 {
+            let _ = CloseHandle(token);
+            return None;
+        }
+        let mut buf = vec![0u8; needed as usize];
+        let ok = GetTokenInformation(
+            token,
+            TOKEN_USER_CLASS,
+            buf.as_mut_ptr() as *mut c_void,
+            needed,
+            &mut needed,
+        );
+        let _ = CloseHandle(token);
+        if ok == 0 || (needed as usize) < std::mem::size_of::<TokenUser>() {
+            return None;
+        }
+        let token_user = &*(buf.as_ptr() as *const TokenUser);
+        if token_user.user.sid.is_null() {
+            return None;
+        }
+        let mut sid_ptr: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(token_user.user.sid, &mut sid_ptr) == 0 || sid_ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while *sid_ptr.add(len) != 0 && len < 256 {
+            len += 1;
+        }
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(sid_ptr, len));
+        let _ = LocalFree(sid_ptr as *mut c_void);
+        (!sid.is_empty()).then_some(sid)
+    }
+}
+
+#[cfg(windows)]
 #[derive(Default)]
 struct RecycleBinMonitor {
     initialized: bool,
+    user_sid: Option<String>,
     sid_dirs: Vec<(PathBuf, Option<SystemTime>, i64)>,
     last_fallback_poll: Option<Instant>,
     last_fallback_count: Option<i64>,
@@ -257,8 +340,15 @@ fn count_recycle_bin_i_files(dir: &Path) -> Option<i64> {
 #[cfg(windows)]
 impl RecycleBinMonitor {
     fn discover_sid_dirs(&mut self) {
-        self.initialized = true;
         self.sid_dirs.clear();
+        if self.user_sid.is_none() {
+            self.user_sid = current_user_sid_string();
+        }
+        let Some(ref sid) = self.user_sid else {
+            self.initialized = false;
+            return;
+        };
+
         const DRIVE_FIXED: u32 = 3;
         let mask = unsafe { GetLogicalDrives() };
         let mut roots = Vec::new();
@@ -278,27 +368,31 @@ impl RecycleBinMonitor {
             }
         }
         for rb_root in roots {
-            let Ok(entries) = std::fs::read_dir(&rb_root) else {
+            let user_dir = rb_root.join(sid);
+            if !user_dir.is_dir() {
                 continue;
-            };
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if !path.is_dir() {
-                    continue;
-                }
-                if let Some(cnt) = count_recycle_bin_i_files(&path) {
-                    let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                    self.sid_dirs.push((path, mtime, cnt));
-                }
+            }
+            if let Some(cnt) = count_recycle_bin_i_files(&user_dir) {
+                let mtime = std::fs::metadata(&user_dir)
+                    .and_then(|m| m.modified())
+                    .ok();
+                self.sid_dirs.push((user_dir, mtime, cnt));
             }
         }
+        // Only latch initialized once at least one current-user $Recycle.Bin\<SID> dir exists.
+        self.initialized = !self.sid_dirs.is_empty();
     }
 
     fn poll(&mut self, now: Instant) -> Option<i64> {
         if !self.initialized {
-            self.discover_sid_dirs();
-            if !self.sid_dirs.is_empty() {
-                return Some(self.sid_dirs.iter().map(|(_, _, c)| *c).sum());
+            let should_probe = self
+                .last_fallback_poll
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_secs(10));
+            if should_probe {
+                self.discover_sid_dirs();
+                if !self.sid_dirs.is_empty() {
+                    return Some(self.sid_dirs.iter().map(|(_, _, c)| *c).sum());
+                }
             }
         }
         if !self.sid_dirs.is_empty() {
@@ -317,7 +411,7 @@ impl RecycleBinMonitor {
             }
             return Some(total);
         }
-        // Fallback only if no readable $Recycle.Bin\<SID> dir exists (throttled to 10s, never at startup)
+        // Fallback only if no readable current-user $Recycle.Bin\<SID> dir exists yet (throttled to 10s)
         if self
             .last_fallback_poll
             .is_some_and(|t| now.duration_since(t) < Duration::from_secs(10))
@@ -824,7 +918,14 @@ fn query_playing_media_cached(
         let mut skipped_current = false;
         for i in 0..count {
             if let Ok(session) = sessions.GetAt(i) {
-                if !skipped_current {
+                let is_playing = session
+                    .GetPlaybackInfo()
+                    .ok()
+                    .and_then(|pb| pb.PlaybackStatus().ok())
+                    == Some(GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                // Never skip a Playing session even if its source_app matches a paused current session
+                // (e.g. Chrome with one paused tab and one actively playing tab).
+                if !is_playing && !skipped_current {
                     if let Some(ref cur_app) = current_source_app {
                         let app = session
                             .SourceAppUserModelId()
@@ -836,8 +937,11 @@ fn query_playing_media_cached(
                         }
                     }
                 }
-                // Only inspect other sessions when Playing (or if no fallback_paused yet)
+                // Always inspect every Playing session; only inspect paused sessions if no fallback_paused yet.
                 let only_playing = fallback_paused.is_some();
+                if !is_playing && only_playing {
+                    continue;
+                }
                 if let Some(info) =
                     inspect_media_session(&session, cache, force_props_refresh, only_playing)
                 {
@@ -1101,7 +1205,20 @@ pub fn control_media(action: &str) -> Result<(), String> {
         .name("media-ctrl".into())
         .stack_size(256 * 1024)
         .spawn(move || {
+            let com_owned = unsafe {
+                let hr = windows::Win32::System::Com::CoInitializeEx(
+                    None,
+                    windows::Win32::System::Com::COINIT_MULTITHREADED,
+                );
+                hr == windows::Win32::Foundation::S_OK
+                    || hr == windows::Win32::Foundation::S_FALSE
+            };
             let res = execute_media_action_blocking(parsed);
+            if com_owned {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
             let _ = tx.send(res);
         })
         .map_err(|e| format!("Failed to spawn media control worker: {e}"))?;
@@ -1513,6 +1630,15 @@ mod tests {
             "Paused Video".into(),
             "YouTube".into(),
         );
+        // Same source_app with an active playing tab must not overwrite the paused tab entry
+        cache.upsert(
+            "chrome.exe".into(),
+            true,
+            240,
+            t0,
+            "Playing Tab".into(),
+            "YouTube Music".into(),
+        );
         cache.upsert(
             "Spotify.exe".into(),
             true,
@@ -1522,28 +1648,35 @@ mod tests {
             "Artist".into(),
         );
 
-        // Both sessions hit cache cleanly on subsequent polls without thrashing each other
+        // All sessions hit cache cleanly within the 4s TTL without thrashing each other
         assert_eq!(
-            cache.get_cached("chrome.exe", false, 180, false, t0 + Duration::from_secs(3)),
+            cache.get_cached("chrome.exe", false, 180, false, t0 + Duration::from_secs(2)),
             Some(("Paused Video", "YouTube"))
         );
         assert_eq!(
-            cache.get_cached("spotify.exe", true, 240, false, t0 + Duration::from_secs(3)),
+            cache.get_cached("chrome.exe", true, 240, false, t0 + Duration::from_secs(2)),
+            Some(("Playing Tab", "YouTube Music"))
+        );
+        assert_eq!(
+            cache.get_cached("spotify.exe", true, 240, false, t0 + Duration::from_secs(2)),
             Some(("Playing Track", "Artist"))
         );
-        // Track duration change or 8s elapsed while playing invalidates cache
+        // Track duration change or >=4s elapsed invalidates cache for BOTH playing and paused
         assert_eq!(
-            cache.get_cached("spotify.exe", true, 300, false, t0 + Duration::from_secs(3)),
+            cache.get_cached("spotify.exe", true, 300, false, t0 + Duration::from_secs(2)),
             None
         );
         assert_eq!(
-            cache.get_cached("spotify.exe", true, 240, false, t0 + Duration::from_secs(9)),
+            cache.get_cached("spotify.exe", true, 240, false, t0 + Duration::from_secs(4)),
             None
         );
-        // Paused session stays cached even past 8s
         assert_eq!(
-            cache.get_cached("chrome.exe", false, 180, false, t0 + Duration::from_secs(30)),
-            Some(("Paused Video", "YouTube"))
+            cache.get_cached("chrome.exe", false, 360, false, t0 + Duration::from_secs(2)),
+            None
+        );
+        assert_eq!(
+            cache.get_cached("chrome.exe", false, 180, false, t0 + Duration::from_secs(4)),
+            None
         );
     }
 }

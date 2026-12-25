@@ -13,6 +13,25 @@ use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFA
 
 const SAMPLE_RATE: u32 = 22050;
 const MAX_CUSTOM_SOUND_SECS: usize = 15;
+const MAX_CUSTOM_SOUND_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_DECODED_PCM_SAMPLES: usize = 48_000 * 2 * MAX_CUSTOM_SOUND_SECS;
+#[cfg(windows)]
+const MAX_MF_READ_ITERATIONS: usize = 4_096;
+#[cfg(windows)]
+const MAX_CONSECUTIVE_EMPTY_SAMPLES: usize = 32;
+
+fn validate_custom_sound_size(file_len: u64) -> Result<(), String> {
+    if file_len == 0 {
+        return Err("Audio file is empty".to_string());
+    }
+    if file_len > MAX_CUSTOM_SOUND_BYTES {
+        return Err(format!(
+            "Audio file is too large (max {} MB)",
+            MAX_CUSTOM_SOUND_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(())
+}
 
 static LAST_WAV: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
@@ -220,13 +239,14 @@ fn decode_pcm_wav_bytes(data: &[u8]) -> Option<(u32, u16, Vec<i16>)> {
     let bytes = raw_data?;
     let max_samples = (sample_rate as usize)
         .saturating_mul(channels as usize)
-        .saturating_mul(MAX_CUSTOM_SOUND_SECS);
+        .saturating_mul(MAX_CUSTOM_SOUND_SECS)
+        .min(MAX_DECODED_PCM_SAMPLES);
     let mut pcm = Vec::new();
     match bits_per_sample {
         16 => {
             let count = (bytes.len() / 2).min(max_samples);
             pcm.reserve(count);
-            for chunk in bytes.chunks_exact(2).take(count) {
+            for chunk in bytes.as_chunks::<2>().0.iter().take(count) {
                 pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
             }
         }
@@ -254,7 +274,8 @@ fn decode_with_media_foundation(path: &Path) -> Result<(u32, u16, Vec<i16>), Str
         IMFMediaType, IMFSourceReader, MFAudioFormat_PCM, MFCreateMediaType,
         MFCreateSourceReaderFromURL, MFMediaType_Audio, MFShutdown, MFStartup,
         MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
-        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_ENDOFSTREAM,
+        MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+        MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_SOURCE_READERF_STREAMTICK,
         MF_SOURCE_READER_ALL_STREAMS, MF_SOURCE_READER_FIRST_AUDIO_STREAM, MF_VERSION,
         MFSTARTUP_LITE,
     };
@@ -323,21 +344,25 @@ fn decode_with_media_foundation(path: &Path) -> Result<(u32, u16, Vec<i16>), Str
         let actual: IMFMediaType = reader
             .GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
             .map_err(|e| format!("GetCurrentMediaType failed: {e}"))?;
-        let sample_rate = actual
+        let mut sample_rate = actual
             .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
             .unwrap_or(44_100)
             .clamp(8_000, 192_000);
-        let raw_channels = actual
+        let mut raw_channels = actual
             .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
             .unwrap_or(1)
             .max(1) as usize;
-        let out_channels: u16 = if raw_channels >= 2 { 2 } else { 1 };
-        let max_samples = (sample_rate as usize)
+        let mut out_channels: u16 = if raw_channels >= 2 { 2 } else { 1 };
+        let mut max_samples = (sample_rate as usize)
             .saturating_mul(out_channels as usize)
-            .saturating_mul(MAX_CUSTOM_SOUND_SECS);
+            .saturating_mul(MAX_CUSTOM_SOUND_SECS)
+            .min(MAX_DECODED_PCM_SAMPLES);
 
         let mut pcm: Vec<i16> = Vec::new();
-        loop {
+        let mut iterations = 0usize;
+        let mut consecutive_empty = 0usize;
+        while iterations < MAX_MF_READ_ITERATIONS {
+            iterations += 1;
             let mut flags = 0u32;
             let mut sample_opt = None;
             reader
@@ -351,10 +376,53 @@ fn decode_with_media_foundation(path: &Path) -> Result<(u32, u16, Vec<i16>), Str
                 )
                 .map_err(|e| format!("ReadSample failed: {e}"))?;
 
+            if (flags & MF_SOURCE_READERF_ERROR.0 as u32) != 0 {
+                return Err("Media Foundation reported stream read error".to_string());
+            }
+            if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32) != 0 {
+                let updated: IMFMediaType = reader
+                    .GetCurrentMediaType(MF_SOURCE_READER_FIRST_AUDIO_STREAM.0 as u32)
+                    .map_err(|e| format!("GetCurrentMediaType after format change failed: {e}"))?;
+                let new_sr = updated
+                    .GetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND)
+                    .map_err(|e| format!("Invalid sample rate after format change: {e}"))?;
+                let new_ch = updated
+                    .GetUINT32(&MF_MT_AUDIO_NUM_CHANNELS)
+                    .map_err(|e| format!("Invalid channel count after format change: {e}"))?
+                    as usize;
+                if !(8_000..=192_000).contains(&new_sr) || new_ch == 0 {
+                    return Err("Unsupported audio stream parameters after format change".to_string());
+                }
+                let new_out_ch: u16 = if new_ch >= 2 { 2 } else { 1 };
+                if pcm.is_empty() {
+                    sample_rate = new_sr;
+                    raw_channels = new_ch;
+                    out_channels = new_out_ch;
+                    max_samples = (sample_rate as usize)
+                        .saturating_mul(out_channels as usize)
+                        .saturating_mul(MAX_CUSTOM_SOUND_SECS)
+                        .min(MAX_DECODED_PCM_SAMPLES);
+                } else if new_sr != sample_rate || new_out_ch != out_channels {
+                    return Err("Audio stream format changed mid-file".to_string());
+                } else {
+                    raw_channels = new_ch;
+                }
+            }
             if (flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32) != 0 {
                 break;
             }
+            if (flags & MF_SOURCE_READERF_STREAMTICK.0 as u32) != 0 {
+                consecutive_empty += 1;
+                if consecutive_empty >= MAX_CONSECUTIVE_EMPTY_SAMPLES {
+                    return Err("Audio stream stalled on stream ticks".to_string());
+                }
+                continue;
+            }
             let Some(sample) = sample_opt else {
+                consecutive_empty += 1;
+                if consecutive_empty >= MAX_CONSECUTIVE_EMPTY_SAMPLES {
+                    return Err("Audio decoder returned too many empty samples".to_string());
+                }
                 continue;
             };
             let buf = sample
@@ -365,11 +433,13 @@ fn decode_with_media_foundation(path: &Path) -> Result<(u32, u16, Vec<i16>), Str
             buf.Lock(&mut ptr, None, Some(&mut cur_len))
                 .map_err(|e| format!("Buffer Lock failed: {e}"))?;
 
+            let mut pushed_any = false;
             if !ptr.is_null() && cur_len >= 2 {
                 let bytes = std::slice::from_raw_parts(ptr, cur_len as usize);
+                let prev_len = pcm.len();
                 if raw_channels == out_channels as usize {
                     let rem = max_samples.saturating_sub(pcm.len());
-                    for chunk in bytes.chunks_exact(2).take(rem) {
+                    for chunk in bytes.as_chunks::<2>().0.iter().take(rem) {
                         pcm.push(i16::from_le_bytes([chunk[0], chunk[1]]));
                     }
                 } else {
@@ -385,8 +455,17 @@ fn decode_with_media_foundation(path: &Path) -> Result<(u32, u16, Vec<i16>), Str
                         pcm.push(r);
                     }
                 }
+                pushed_any = pcm.len() > prev_len;
             }
             let _ = buf.Unlock();
+            if pushed_any {
+                consecutive_empty = 0;
+            } else {
+                consecutive_empty += 1;
+                if consecutive_empty >= MAX_CONSECUTIVE_EMPTY_SAMPLES {
+                    return Err("Audio decoder produced no PCM data".to_string());
+                }
+            }
             if pcm.len() >= max_samples {
                 break;
             }
@@ -399,6 +478,21 @@ fn decode_with_media_foundation(path: &Path) -> Result<(u32, u16, Vec<i16>), Str
     }
 }
 
+fn lookup_cached_custom_sound(
+    path: &Path,
+    modified: Option<SystemTime>,
+    file_len: u64,
+) -> Option<(u32, u16, Vec<i16>)> {
+    if let Ok(cache) = CUSTOM_SOUND_CACHE.lock() {
+        if let Some(ref c) = *cache {
+            if c.path == path && c.modified == modified && c.file_len == file_len {
+                return Some((c.sample_rate, c.channels, c.pcm_i16.clone()));
+            }
+        }
+    }
+    None
+}
+
 fn load_or_decode_custom_sound(path: &Path) -> Result<(u32, u16, Vec<i16>), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read sound file: {e}"))?;
     if !meta.is_file() {
@@ -406,24 +500,17 @@ fn load_or_decode_custom_sound(path: &Path) -> Result<(u32, u16, Vec<i16>), Stri
     }
     let modified = meta.modified().ok();
     let file_len = meta.len();
-    if file_len == 0 {
-        return Err("Audio file is empty".to_string());
+    validate_custom_sound_size(file_len)?;
+
+    if let Some(hit) = lookup_cached_custom_sound(path, modified, file_len) {
+        return Ok(hit);
     }
 
-    if let Ok(cache) = CUSTOM_SOUND_CACHE.lock() {
-        if let Some(ref c) = *cache {
-            if c.path == path && c.modified == modified && c.file_len == file_len {
-                return Ok((c.sample_rate, c.channels, c.pcm_i16.clone()));
-            }
-        }
-    }
-
-    // Fast path for standard 8/16-bit PCM WAV files (<= 32 MB) without invoking Media Foundation.
-    let decoded = if file_len <= 32 * 1024 * 1024
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+    // Fast path for standard 8/16-bit PCM WAV files without invoking Media Foundation.
+    let decoded = if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
     {
         if let Ok(raw) = std::fs::read(path) {
             if let Some(wav) = decode_pcm_wav_bytes(&raw) {
@@ -470,6 +557,30 @@ fn load_or_decode_custom_sound(path: &Path) -> Result<(u32, u16, Vec<i16>), Stri
     Ok(decoded)
 }
 
+#[cfg(not(target_os = "macos"))]
+fn dispatch_custom_sound_playback(path: PathBuf, volume: u8) {
+    use std::sync::{mpsc, OnceLock};
+
+    static WORKER_TX: OnceLock<mpsc::SyncSender<(PathBuf, u8)>> = OnceLock::new();
+    let tx = WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(PathBuf, u8)>(4);
+        let _ = std::thread::Builder::new()
+            .name("sound-decode".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                while let Ok((p, vol)) = rx.recv() {
+                    if let Ok((sr, ch, pcm)) = load_or_decode_custom_sound(&p) {
+                        play_pcm_buffer(sr, ch, &pcm, vol);
+                    } else {
+                        play_sound(SoundKind::Notify, vol as u32);
+                    }
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send((path, volume));
+}
+
 #[cfg(windows)]
 fn play_pcm_buffer(sample_rate: u32, channels: u16, pcm_i16: &[i16], volume: u8) {
     if volume == 0 || pcm_i16.is_empty() {
@@ -508,9 +619,10 @@ fn play_pcm_buffer(sample_rate: u32, channels: u16, pcm_i16: &[i16], volume: u8)
 #[cfg(target_os = "macos")]
 fn is_supported_macos_audio_file(path: &Path) -> Result<(), String> {
     let meta = std::fs::metadata(path).map_err(|e| format!("Cannot read sound file: {e}"))?;
-    if !meta.is_file() || meta.len() == 0 {
-        return Err("Custom sound file is missing or empty".to_string());
+    if !meta.is_file() {
+        return Err("Custom sound file is missing".to_string());
     }
+    validate_custom_sound_size(meta.len())?;
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -526,15 +638,27 @@ fn is_supported_macos_audio_file(path: &Path) -> Result<(), String> {
 #[cfg(target_os = "macos")]
 fn spawn_macos_afplay(path: &Path, volume: u8) -> bool {
     let gain = format!("{:.2}", (volume.min(100) as f32) / 100.0);
-    std::process::Command::new("afplay")
-        .args(["-v", &gain])
+    match std::process::Command::new("/usr/bin/afplay")
+        .args(["-v", &gain, "--"])
         .arg(path)
         .spawn()
-        .is_ok()
+    {
+        Ok(mut child) => {
+            let _ = std::thread::Builder::new()
+                .name("afplay-reaper".into())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+            true
+        }
+        Err(_) => false,
+    }
 }
 
 /// Plays a notification sound: custom audio file if configured and decodable,
 /// otherwise falls back cleanly to the built-in 8-bit `SoundKind::Notify` chime.
+/// Never decodes via Media Foundation synchronously on the UI thread.
 pub fn play_notification_sound(volume: u8, custom_path: &str) {
     if volume == 0 {
         return;
@@ -555,15 +679,26 @@ pub fn play_notification_sound(volume: u8, custom_path: &str) {
     }
     #[cfg(not(target_os = "macos"))]
     {
-        if let Ok((sr, ch, pcm)) = load_or_decode_custom_sound(path) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            play_sound(SoundKind::Notify, volume as u32);
+            return;
+        };
+        if !meta.is_file() || validate_custom_sound_size(meta.len()).is_err() {
+            play_sound(SoundKind::Notify, volume as u32);
+            return;
+        }
+        if let Some((sr, ch, pcm)) =
+            lookup_cached_custom_sound(path, meta.modified().ok(), meta.len())
+        {
             play_pcm_buffer(sr, ch, &pcm, volume);
         } else {
-            play_sound(SoundKind::Notify, volume as u32);
+            dispatch_custom_sound_playback(path.to_path_buf(), volume);
         }
     }
 }
 
 /// Validates a custom notification audio file (populating the 1-entry cache) and previews it if `volume > 0`.
+/// Media Foundation decoding runs on a bounded MTA worker thread with timeout so the STA UI thread never hangs.
 pub fn validate_or_preview_custom_sound(path: &str, volume: u8) -> Result<(), String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -580,7 +715,66 @@ pub fn validate_or_preview_custom_sound(path: &str, volume: u8) -> Result<(), St
     }
     #[cfg(not(target_os = "macos"))]
     {
-        let (sr, ch, pcm) = load_or_decode_custom_sound(p)?;
+        let meta = std::fs::metadata(p).map_err(|e| format!("Cannot read sound file: {e}"))?;
+        if !meta.is_file() {
+            return Err("Custom sound path is not a file".to_string());
+        }
+        validate_custom_sound_size(meta.len())?;
+
+        // Fast path: cache hit or pure-Rust PCM WAV (no COM / Media Foundation needed).
+        if let Some((sr, ch, pcm)) =
+            lookup_cached_custom_sound(p, meta.modified().ok(), meta.len())
+        {
+            if volume > 0 {
+                play_pcm_buffer(sr, ch, &pcm, volume);
+            }
+            return Ok(());
+        }
+        if p.extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+        {
+            if let Ok(raw) = std::fs::read(p) {
+                if let Some((sr, ch, pcm)) = decode_pcm_wav_bytes(&raw) {
+                    if let Ok(mut cache) = CUSTOM_SOUND_CACHE.lock() {
+                        *cache = Some(CachedCustomSound {
+                            path: p.to_path_buf(),
+                            modified: meta.modified().ok(),
+                            file_len: meta.len(),
+                            sample_rate: sr,
+                            channels: ch,
+                            pcm_i16: pcm.clone(),
+                        });
+                    }
+                    if volume > 0 {
+                        play_pcm_buffer(sr, ch, &pcm, volume);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+
+        // Decode non-PCM/compressed formats on a bounded MTA background thread so the STA UI thread cannot hang.
+        let path_owned = p.to_path_buf();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .name("sound-validate".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                let res = load_or_decode_custom_sound(&path_owned);
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("Failed to spawn audio validation thread: {e}"))?;
+
+        let (sr, ch, pcm) = match rx.recv_timeout(std::time::Duration::from_secs(3)) {
+            Ok(res) => res?,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                return Err("Audio decoding timed out".to_string());
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("Audio validation worker terminated".to_string());
+            }
+        };
         if volume > 0 {
             play_pcm_buffer(sr, ch, &pcm, volume);
         }
@@ -773,7 +967,7 @@ mod tests {
     fn wav_gain_scales_the_final_samples() {
         let tone = [Tone::fixed(440., 0., 0.1, Wave::Sine, 0.6)];
         let peak = |volume| {
-            build_wav(&tone, volume)[44..].chunks_exact(2)
+            build_wav(&tone, volume)[44..].as_chunks::<2>().0.iter()
                 .map(|pair| i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs())
                 .max().unwrap()
         };
@@ -806,7 +1000,7 @@ mod tests {
         write_pcm_wav(&mut out_half, sr, ch, &pcm, 50);
         let max_sample = |buf: &[u8]| {
             buf[44..]
-                .chunks_exact(2)
+                .as_chunks::<2>().0.iter()
                 .map(|p| i16::from_le_bytes([p[0], p[1]]).unsigned_abs())
                 .max()
                 .unwrap_or(0)
@@ -815,5 +1009,13 @@ mod tests {
         assert!((max_sample(&out_half) as i32 - (max_sample(&out_full) as i32 / 2)).abs() <= 2);
 
         let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn custom_sound_size_limit_rejects_empty_and_oversized() {
+        assert!(validate_custom_sound_size(0).is_err());
+        assert!(validate_custom_sound_size(1).is_ok());
+        assert!(validate_custom_sound_size(MAX_CUSTOM_SOUND_BYTES).is_ok());
+        assert!(validate_custom_sound_size(MAX_CUSTOM_SOUND_BYTES + 1).is_err());
     }
 }

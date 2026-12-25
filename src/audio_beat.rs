@@ -115,6 +115,7 @@ unsafe fn run_loopback_session(
 
     let mix_fmt = audio_client.GetMixFormat()?;
     if mix_fmt.is_null() {
+        std::thread::sleep(Duration::from_millis(1500));
         return Ok(());
     }
 

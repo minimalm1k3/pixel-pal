@@ -300,7 +300,10 @@ struct PdhSession {
     /// Filtered GPU Engine counters (3D, VideoDecode, Compute scoped to primary adapter LUID when known),
     /// cutting PDH instance arrays from 1,200+ (~3.6 MB) down to ~60 instances (~180 KB).
     gpu_engines: Vec<isize>,
+    gpu_luid_scoped: bool,
     gpu_uses_unfiltered_fallback: bool,
+    empty_gpu_polls: u32,
+    opened_at: Instant,
     /// Reused scratch buffer for `PdhGetFormattedCounterArrayW` (zero per-second heap churn).
     array_scratch: Vec<PDH_FMT_COUNTERVALUE_ITEM_W>,
     /// Reused map only used if unfiltered fallback counter is active.
@@ -309,6 +312,33 @@ struct PdhSession {
 
 impl PdhSession {
     fn open(want_disk_io: bool, want_gpu: bool, primary_luid: Option<&str>) -> Option<Self> {
+        Self::open_internal(want_disk_io, want_gpu, primary_luid, false)
+    }
+
+    fn open_unfiltered_gpu(want_disk_io: bool, want_gpu: bool) -> Option<Self> {
+        Self::open_internal(want_disk_io, want_gpu, None, true)
+    }
+
+    unsafe fn counter_definitely_empty(counter: isize) -> bool {
+        const PDH_NO_DATA: u32 = 0x8000_07D5;
+        let mut buf_size: u32 = 0;
+        let mut item_count: u32 = 0;
+        let status = PdhGetFormattedCounterArrayW(
+            counter,
+            PDH_FMT_DOUBLE,
+            &mut buf_size,
+            &mut item_count,
+            None,
+        );
+        status == PDH_NO_DATA || ((status == 0 || status == PDH_MORE_DATA) && item_count == 0)
+    }
+
+    fn open_internal(
+        want_disk_io: bool,
+        want_gpu: bool,
+        primary_luid: Option<&str>,
+        force_unfiltered_gpu: bool,
+    ) -> Option<Self> {
         if !want_disk_io && !want_gpu {
             return None;
         }
@@ -317,10 +347,10 @@ impl PdhSession {
             if PdhOpenQueryW(PCWSTR::null(), 0, &mut query) != 0 || query == 0 {
                 return None;
             }
-            let add = |path: &str| -> Option<isize> {
+            let add = |q: isize, path: &str| -> Option<isize> {
                 let w = to_wide(path);
                 let mut counter: isize = 0;
-                if PdhAddEnglishCounterW(query, PCWSTR(w.as_ptr()), 0, &mut counter) == 0
+                if PdhAddEnglishCounterW(q, PCWSTR(w.as_ptr()), 0, &mut counter) == 0
                     && counter != 0
                 {
                     Some(counter)
@@ -329,44 +359,70 @@ impl PdhSession {
                 }
             };
             let disk_read = if want_disk_io {
-                add(r"\PhysicalDisk(_Total)\Disk Read Bytes/sec")
+                add(query, r"\PhysicalDisk(_Total)\Disk Read Bytes/sec")
             } else {
                 None
             };
             let disk_write = if want_disk_io {
-                add(r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")
+                add(query, r"\PhysicalDisk(_Total)\Disk Write Bytes/sec")
             } else {
                 None
             };
             let mut gpu_engines = Vec::new();
+            let mut gpu_luid_scoped = false;
             let mut gpu_uses_unfiltered_fallback = false;
             if want_gpu {
-                let patterns: [String; 3] = if let Some(luid) = primary_luid {
-                    [
-                        format!(r"\GPU Engine(*{luid}*engtype_3D)\Utilization Percentage"),
-                        format!(r"\GPU Engine(*{luid}*engtype_VideoDecode)\Utilization Percentage"),
-                        format!(r"\GPU Engine(*{luid}*engtype_Compute*)\Utilization Percentage"),
-                    ]
-                } else {
-                    [
-                        r"\GPU Engine(*engtype_3D)\Utilization Percentage".to_string(),
-                        r"\GPU Engine(*engtype_VideoDecode)\Utilization Percentage".to_string(),
-                        r"\GPU Engine(*engtype_Compute*)\Utilization Percentage".to_string(),
-                    ]
-                };
-                for pat in &patterns {
-                    if let Some(c) = add(pat) {
-                        gpu_engines.push(c);
-                    }
-                }
-                if gpu_engines.is_empty() {
-                    if let Some(c) = add(r"\GPU Engine(*)\Utilization Percentage") {
+                if force_unfiltered_gpu {
+                    if let Some(c) = add(query, r"\GPU Engine(*)\Utilization Percentage") {
                         gpu_engines.push(c);
                         gpu_uses_unfiltered_fallback = true;
+                    }
+                } else {
+                    let patterns: [String; 3] = if let Some(luid) = primary_luid {
+                        gpu_luid_scoped = true;
+                        [
+                            format!(r"\GPU Engine(*{luid}*engtype_3D*)\Utilization Percentage"),
+                            format!(
+                                r"\GPU Engine(*{luid}*engtype_VideoDecode*)\Utilization Percentage"
+                            ),
+                            format!(r"\GPU Engine(*{luid}*engtype_Compute*)\Utilization Percentage"),
+                        ]
+                    } else {
+                        [
+                            r"\GPU Engine(*engtype_3D*)\Utilization Percentage".to_string(),
+                            r"\GPU Engine(*engtype_VideoDecode*)\Utilization Percentage".to_string(),
+                            r"\GPU Engine(*engtype_Compute*)\Utilization Percentage".to_string(),
+                        ]
+                    };
+                    for pat in &patterns {
+                        if let Some(c) = add(query, pat) {
+                            gpu_engines.push(c);
+                        }
+                    }
+                    if gpu_engines.is_empty() {
+                        gpu_luid_scoped = false;
+                        if let Some(c) = add(query, r"\GPU Engine(*)\Utilization Percentage") {
+                            gpu_engines.push(c);
+                            gpu_uses_unfiltered_fallback = true;
+                        }
                     }
                 }
             }
             let _ = PdhCollectQueryData(query);
+
+            // Verify LUID-filtered wildcards actually expand to >0 instances; if all counters
+            // definitively report 0 instances (e.g. hybrid GPU / driver LUID mismatch), immediately
+            // fall back to non-LUID engine wildcards.
+            if want_gpu && gpu_luid_scoped && !gpu_engines.is_empty() {
+                let all_empty = gpu_engines
+                    .iter()
+                    .all(|&c| Self::counter_definitely_empty(c));
+                if all_empty {
+                    let _ = PdhCloseQuery(query);
+                    return Self::open_internal(want_disk_io, want_gpu, None, false);
+                }
+            }
+
             Some(Self {
                 query,
                 has_disk_io: want_disk_io,
@@ -374,7 +430,10 @@ impl PdhSession {
                 disk_read,
                 disk_write,
                 gpu_engines,
+                gpu_luid_scoped,
                 gpu_uses_unfiltered_fallback,
+                empty_gpu_polls: 0,
+                opened_at: Instant::now(),
                 array_scratch: Vec::new(),
                 gpu_engine_totals: HashMap::new(),
             })
@@ -419,7 +478,7 @@ impl PdhSession {
             return 0;
         }
         let elem_size = std::mem::size_of::<PDH_FMT_COUNTERVALUE_ITEM_W>().max(1);
-        let mut needed = (buf_size as usize + elem_size - 1) / elem_size + 16;
+        let mut needed = (buf_size as usize).div_ceil(elem_size) + 16;
         if self.array_scratch.capacity() > needed.saturating_mul(4)
             && self.array_scratch.capacity() > 128
         {
@@ -438,7 +497,7 @@ impl PdhSession {
             Some(self.array_scratch.as_mut_ptr()),
         );
         if status2 == PDH_MORE_DATA && buf_size > 0 {
-            needed = (buf_size as usize + elem_size - 1) / elem_size + 16;
+            needed = (buf_size as usize).div_ceil(elem_size) + 16;
             self.array_scratch.resize(needed, std::mem::zeroed());
             buf_size = (self.array_scratch.len() * elem_size) as u32;
             status2 = PdhGetFormattedCounterArrayW(
@@ -461,18 +520,21 @@ impl PdhSession {
         }
         unsafe {
             if !self.gpu_uses_unfiltered_fallback {
+                let mut total_items_seen = 0usize;
                 let mut any_valid = false;
                 let mut max_engine_pct = 0.0f64;
                 let counters = self.gpu_engines.clone();
                 for c in counters {
                     let count = self.read_counter_array(c);
+                    total_items_seen += count;
                     if count == 0 {
                         continue;
                     }
                     let mut engine_sum = 0.0f64;
                     let mut engine_valid = false;
                     for item in &self.array_scratch[..count] {
-                        if item.FmtValue.CStatus != 0 {
+                        // Accept both PDH_CSTATUS_VALID_DATA (0x0) and PDH_CSTATUS_NEW_DATA (0x1).
+                        if item.FmtValue.CStatus > 1 {
                             continue;
                         }
                         let val = item.FmtValue.Anonymous.doubleValue;
@@ -488,6 +550,11 @@ impl PdhSession {
                         }
                     }
                 }
+                if total_items_seen == 0 {
+                    self.empty_gpu_polls = self.empty_gpu_polls.saturating_add(1);
+                } else {
+                    self.empty_gpu_polls = 0;
+                }
                 return if any_valid {
                     Some(max_engine_pct.clamp(0.0, 100.0) as f32)
                 } else {
@@ -498,13 +565,15 @@ impl PdhSession {
             let c = self.gpu_engines[0];
             let count = self.read_counter_array(c);
             if count == 0 {
+                self.empty_gpu_polls = self.empty_gpu_polls.saturating_add(1);
                 return None;
             }
+            self.empty_gpu_polls = 0;
             let items = &self.array_scratch[..count];
             let has_primary = primary_luid
                 .map(|tok| {
                     items.iter().any(|item| {
-                        item.FmtValue.CStatus == 0
+                        item.FmtValue.CStatus <= 1
                             && !item.szName.is_null()
                             && item
                                 .szName
@@ -519,7 +588,7 @@ impl PdhSession {
             self.gpu_engine_totals.clear();
             let mut any_valid = false;
             for item in items {
-                if item.FmtValue.CStatus != 0 {
+                if item.FmtValue.CStatus > 1 {
                     continue;
                 }
                 let val = item.FmtValue.Anonymous.doubleValue;
@@ -649,7 +718,7 @@ impl SamplerState {
         // RAM
         let (ram_pct, ram_used_gb, ram_total_gb) = sample_ram();
 
-        // PDH counters (lazy: ONLY GPU engine / Disk IO if requested; auto-reopen on sleep/resume failure)
+        // PDH counters (lazy: ONLY GPU engine / Disk IO if requested; auto-reopen on sleep/resume/TDR)
         let primary_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
         let mut pdh_failed = false;
         let (gpu_pct, disk_read_mbs, disk_write_mbs) = if let Some(pdh) = self.pdh.as_mut() {
@@ -673,7 +742,58 @@ impl SamplerState {
             (None, 0.0, 0.0)
         };
         if pdh_failed {
-            self.pdh = PdhSession::open(want_disk_io, want_gpu, primary_luid);
+            if want_gpu || want_vram {
+                self.primary_gpu = detect_primary_gpu();
+            }
+            let refreshed_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
+            self.pdh = PdhSession::open(want_disk_io, want_gpu, refreshed_luid);
+        } else if want_gpu {
+            enum GpuReopen {
+                None,
+                FallbackUnscoped,
+                FallbackUnfiltered,
+                ReprobeAdapter,
+            }
+            let action = match self.pdh.as_ref() {
+                Some(pdh) if pdh.gpu_luid_scoped && pdh.empty_gpu_polls >= 1 => {
+                    GpuReopen::FallbackUnscoped
+                }
+                Some(pdh)
+                    if !pdh.gpu_luid_scoped
+                        && !pdh.gpu_uses_unfiltered_fallback
+                        && pdh.empty_gpu_polls >= 2 =>
+                {
+                    GpuReopen::FallbackUnfiltered
+                }
+                Some(pdh)
+                    if gpu_pct.is_none()
+                        && pdh.opened_at.elapsed() >= Duration::from_secs(60) =>
+                {
+                    GpuReopen::ReprobeAdapter
+                }
+                _ => GpuReopen::None,
+            };
+            match action {
+                GpuReopen::FallbackUnscoped => {
+                    let prev_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.clone());
+                    self.primary_gpu = detect_primary_gpu();
+                    let new_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
+                    if new_luid.is_some() && new_luid != prev_luid.as_deref() {
+                        self.pdh = PdhSession::open(want_disk_io, want_gpu, new_luid);
+                    } else {
+                        self.pdh = PdhSession::open(want_disk_io, want_gpu, None);
+                    }
+                }
+                GpuReopen::FallbackUnfiltered => {
+                    self.pdh = PdhSession::open_unfiltered_gpu(want_disk_io, want_gpu);
+                }
+                GpuReopen::ReprobeAdapter => {
+                    self.primary_gpu = detect_primary_gpu();
+                    let new_luid = self.primary_gpu.as_ref().map(|g| g.luid_token.as_str());
+                    self.pdh = PdhSession::open(want_disk_io, want_gpu, new_luid);
+                }
+                GpuReopen::None => {}
+            }
         }
 
         // VRAM via zero-PDH DXGI IDXGIAdapter3::QueryVideoMemoryInfo

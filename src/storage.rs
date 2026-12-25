@@ -140,7 +140,7 @@ pub struct AppSettings {
     pub replace_windows_toasts: bool,
     #[serde(default)]
     pub custom_notification_sound: String,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub mute_system_notification_sound: bool,
     #[serde(default)]
     pub disable_system_prtsc: bool,
@@ -148,7 +148,7 @@ pub struct AppSettings {
     pub ios_pwa_enabled: bool,
     #[serde(default)]
     pub smoke_timer_enabled: bool,
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub smoke_prompt_answered: bool,
     #[serde(default = "default_smoke_daily_limit")]
     pub smoke_daily_limit: u32,
@@ -327,11 +327,11 @@ impl Default for AppSettings {
             auto_check_updates: true,
             replace_windows_toasts: false,
             custom_notification_sound: String::new(),
-            mute_system_notification_sound: true,
+            mute_system_notification_sound: false,
             disable_system_prtsc: false,
             ios_pwa_enabled: false,
             smoke_timer_enabled: false,
-            smoke_prompt_answered: false,
+            smoke_prompt_answered: true,
             smoke_daily_limit: default_smoke_daily_limit(),
             smoke_wake_hour: default_smoke_wake_hour(),
             smoke_sleep_hour: default_smoke_sleep_hour(),
@@ -561,20 +561,97 @@ pub fn load_settings() -> AppSettings {
     settings
 }
 
+#[cfg(windows)]
+fn replace_file_atomic(tmp: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let src_w: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    for attempt in 0..3 {
+        let ok = unsafe {
+            MoveFileExW(
+                src_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok != 0 {
+            return Ok(());
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    }
+    Err(format!(
+        "MoveFileExW failed: {}",
+        std::io::Error::last_os_error()
+    ))
+}
+
+#[cfg(not(windows))]
+fn replace_file_atomic(tmp: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    fs::rename(tmp, dst).map_err(|e| e.to_string())
+}
+
+/// Atomically writes `bytes` to `path` via a unique sibling temp file, `sync_all`, and
+/// atomic replacement (`MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH`
+/// on Windows, `fs::rename` on Unix). Never falls back to non-atomic direct `fs::write`.
+pub(crate) fn write_bytes_atomic(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_file_name(format!("{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut f = fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    if let Err(e) = replace_file_atomic(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
 pub fn save_settings_file(settings: &AppSettings) -> Result<(), String> {
     let dir = data_dir()?;
     let path = dir.join("settings.json");
     let json = serde_json::to_string_pretty(settings).map_err(|e| e.to_string())?;
-    let tmp = dir.join("settings.json.tmp");
-    if fs::write(&tmp, &json).is_ok() {
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            fs::write(&path, &json).map_err(|e| e.to_string())?;
-        }
-    } else {
-        fs::write(&path, &json).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    write_bytes_atomic(&path, json.as_bytes())
 }
 
 pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
@@ -669,16 +746,7 @@ pub fn save_achievements(data: &AchievementsData) -> Result<(), String> {
     let dir = data_dir()?;
     let path = dir.join("achievements.json");
     let json = serde_json::to_string_pretty(data).map_err(|e| e.to_string())?;
-    let tmp = dir.join("achievements.json.tmp");
-    if fs::write(&tmp, &json).is_ok() {
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            fs::write(&path, &json).map_err(|e| e.to_string())?;
-        }
-    } else {
-        fs::write(&path, &json).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    write_bytes_atomic(&path, json.as_bytes())
 }
 
 pub fn load_daily_stats_raw() -> Option<String> {
@@ -689,16 +757,7 @@ pub fn load_daily_stats_raw() -> Option<String> {
 pub fn save_daily_stats_raw(json: &str) -> Result<(), String> {
     let dir = data_dir()?;
     let path = dir.join("daily_stats.json");
-    let tmp = dir.join("daily_stats.json.tmp");
-    if fs::write(&tmp, json).is_ok() {
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
-            fs::write(&path, json).map_err(|e| e.to_string())?;
-        }
-    } else {
-        fs::write(&path, json).map_err(|e| e.to_string())?;
-    }
-    Ok(())
+    write_bytes_atomic(&path, json.as_bytes())
 }
 
 #[cfg(test)]
@@ -727,14 +786,8 @@ pub fn read_local<T: serde::de::DeserializeOwned + Default>(name: &str) -> T {
 }
 pub fn write_local<T: Serialize>(name: &str, value: &T) -> Result<(), String> {
     let file = data_dir()?.join(name);
-    let temp = file.with_extension("tmp");
     let bytes = serde_json::to_vec(value).map_err(|e| e.to_string())?;
-    fs::write(&temp, &bytes).map_err(|e| e.to_string())?;
-    if let Err(e) = fs::rename(&temp, &file) {
-        let _ = fs::remove_file(&temp);
-        return Err(e.to_string());
-    }
-    Ok(())
+    write_bytes_atomic(&file, &bytes)
 }
 
 #[test]
@@ -777,13 +830,17 @@ fn new_r1_settings_defaults_and_clamping() {
     let mut s: AppSettings = serde_json::from_str(old_json).unwrap();
     assert!(!s.ios_pwa_enabled);
     assert_eq!(s.custom_notification_sound, "");
-    assert!(s.mute_system_notification_sound);
+    assert!(!s.mute_system_notification_sound);
     assert!(!s.disable_system_prtsc);
     assert!(!s.smoke_timer_enabled);
-    assert!(!s.smoke_prompt_answered);
+    assert!(s.smoke_prompt_answered);
     assert_eq!(s.smoke_daily_limit, 10);
     assert_eq!(s.smoke_wake_hour, 9);
     assert_eq!(s.smoke_sleep_hour, 23);
+
+    let fresh = AppSettings::default();
+    assert!(!fresh.mute_system_notification_sound);
+    assert!(fresh.smoke_prompt_answered);
 
     s.smoke_daily_limit = 999;
     s.smoke_wake_hour = 99;
@@ -829,4 +886,36 @@ fn hide_on_screenshot_defaults_true_and_roundtrips_false() {
     assert!(json.contains("\"hideOnScreenshot\":false"));
     let roundtripped: AppSettings = serde_json::from_str(&json).unwrap();
     assert!(!roundtripped.hide_on_screenshot);
+}
+
+#[test]
+fn atomic_save_replaces_existing_file_without_leaving_temp() {
+    // Test atomic replacement in an isolated subdirectory so parallel unit tests writing
+    // `settings.json` / `smoke_timer.json` in the shared test `data_dir()` cannot race.
+    let dir = data_dir().unwrap().join("atomic_save_test");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let settings_path = dir.join("settings.json");
+    let mut s = AppSettings::default();
+    s.active_skin_id = "clawd".to_string();
+    write_bytes_atomic(&settings_path, serde_json::to_string_pretty(&s).unwrap().as_bytes()).unwrap();
+    s.active_skin_id = "friendly-ghost".to_string();
+    write_bytes_atomic(&settings_path, serde_json::to_string_pretty(&s).unwrap().as_bytes()).unwrap();
+    let raw = fs::read_to_string(&settings_path).unwrap();
+    let loaded: AppSettings = serde_json::from_str(&raw).unwrap();
+    assert_eq!(loaded.active_skin_id, "friendly-ghost");
+
+    let stats_path = dir.join("daily_stats.json");
+    write_bytes_atomic(&stats_path, br#"{"v":1}"#).unwrap();
+    write_bytes_atomic(&stats_path, br#"{"v":2}"#).unwrap();
+    assert_eq!(fs::read_to_string(&stats_path).unwrap(), r#"{"v":2}"#);
+
+    let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty(), "atomic save must not leave .tmp files");
+    let _ = fs::remove_dir_all(&dir);
 }

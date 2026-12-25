@@ -228,24 +228,19 @@ fn parse_toast_xml(payload: &[u8]) -> ParsedToast {
     }
 }
 
-fn get_max_id(db_path: &PathBuf) -> i64 {
-    let Ok(conn) = open_wpn_readonly(db_path) else {
-        return 0;
-    };
+fn get_max_id(db_path: &PathBuf) -> Result<i64, rusqlite::Error> {
+    let conn = open_wpn_readonly(db_path)?;
     conn.query_row("SELECT COALESCE(MAX(Id), 0) FROM Notification", [], |row| {
         row.get::<_, i64>(0)
     })
-    .unwrap_or(0)
 }
 
 fn fetch_new_notifications(
     db_path: &PathBuf,
     last_id: i64,
     is_en: bool,
-) -> (Vec<(WinNotification, String)>, i64) {
-    let Ok(conn) = open_wpn_readonly(db_path) else {
-        return (Vec::new(), last_id);
-    };
+) -> Result<(Vec<(WinNotification, String)>, i64), rusqlite::Error> {
+    let conn = open_wpn_readonly(db_path)?;
     let sql = "
         SELECT n.Id, COALESCE(h.PrimaryId, ''), n.Payload
         FROM Notification n
@@ -254,26 +249,22 @@ fn fetch_new_notifications(
         ORDER BY n.Id ASC
         LIMIT 20
     ";
-    let Ok(mut stmt) = conn.prepare(sql) else {
-        return (Vec::new(), last_id);
-    };
+    let mut stmt = conn.prepare(sql)?;
 
     let mut cursor = last_id;
     let mut out = Vec::new();
     for _batch in 0..10 {
-        let Ok(rows) = stmt.query_map([cursor], |row| {
+        let rows = stmt.query_map([cursor], |row| {
             let id: i64 = row.get(0)?;
             let primary_id: String = row.get(1)?;
             let payload: Option<Vec<u8>> = row.get(2)?;
             Ok((id, primary_id, payload))
-        }) else {
-            break;
-        };
+        })?;
 
         let mut row_count = 0usize;
-        for item in rows.flatten() {
+        for row_res in rows {
+            let (id, primary_id, payload_opt) = row_res?;
             row_count += 1;
-            let (id, primary_id, payload_opt) = item;
             if id > cursor {
                 cursor = id;
             }
@@ -319,7 +310,7 @@ fn fetch_new_notifications(
             break;
         }
     }
-    (out, cursor)
+    Ok((out, cursor))
 }
 
 pub fn spawn_notification_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
@@ -328,9 +319,8 @@ pub fn spawn_notification_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings
         .stack_size(256 * 1024)
         .spawn(move || {
             let mut db_path: Option<PathBuf> = None;
-            let mut last_id: i64 = 0;
+            let mut last_id: Option<i64> = None;
             let mut last_sig: Option<DbSignature> = None;
-            let mut initialized = false;
 
             loop {
                 let (enabled, replace_toasts, is_en) = settings
@@ -339,14 +329,16 @@ pub fn spawn_notification_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings
                     .unwrap_or((false, false, false));
 
                 if !enabled {
-                    initialized = false;
+                    last_id = None;
+                    last_sig = None;
                     std::thread::sleep(Duration::from_millis(1000));
                     continue;
                 }
 
                 if db_path.as_ref().is_none_or(|p| !p.exists()) {
                     db_path = wpn_db_path();
-                    initialized = false;
+                    last_id = None;
+                    last_sig = None;
                     if db_path.is_none() {
                         std::thread::sleep(Duration::from_secs(2));
                         continue;
@@ -354,30 +346,32 @@ pub fn spawn_notification_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings
                 }
                 let path = db_path.as_ref().unwrap();
 
-                if !initialized {
-                    last_id = get_max_id(path);
-                    last_sig = db_signature(path);
-                    initialized = true;
+                let Some(cur_last_id) = last_id else {
+                    if let Ok(max_id) = get_max_id(path) {
+                        last_id = Some(max_id);
+                        last_sig = db_signature(path);
+                    }
                     std::thread::sleep(Duration::from_millis(700));
                     continue;
-                }
+                };
 
                 std::thread::sleep(Duration::from_millis(700));
                 let current_sig = db_signature(path);
                 if current_sig == last_sig {
                     continue;
                 }
-                last_sig = current_sig;
 
-                let (new_items, next_id) = fetch_new_notifications(path, last_id, is_en);
-                if next_id > last_id {
-                    last_id = next_id;
-                }
-                for (notif, primary_id) in new_items {
-                    if replace_toasts {
-                        crate::win_monitor::suppress_app_banner_if_new(&primary_id);
+                if let Ok((new_items, next_id)) = fetch_new_notifications(path, cur_last_id, is_en) {
+                    last_sig = current_sig;
+                    if next_id > cur_last_id {
+                        last_id = Some(next_id);
                     }
-                    bus.send(AppEvent::WinNotification(notif));
+                    for (notif, primary_id) in new_items {
+                        if replace_toasts {
+                            crate::win_monitor::suppress_app_banner_if_new(&primary_id);
+                        }
+                        bus.send(AppEvent::WinNotification(notif));
+                    }
                 }
             }
         });

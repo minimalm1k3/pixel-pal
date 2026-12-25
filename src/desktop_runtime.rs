@@ -49,15 +49,31 @@ pub fn dispatch_cli(bus: &EventBus) {
 pub fn spawn_activity_monitor(bus: EventBus) {
     let _ = std::thread::Builder::new()
         .name("activity-mon".into())
-        .stack_size(256 * 1024)
+        .stack_size(512 * 1024)
         .spawn(move || {
             #[cfg(windows)]
-            unsafe {
-                let _ = windows::Win32::System::Com::CoInitializeEx(
+            struct ComGuard(bool);
+            #[cfg(windows)]
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    if self.0 {
+                        unsafe {
+                            windows::Win32::System::Com::CoUninitialize();
+                        }
+                    }
+                }
+            }
+            #[cfg(windows)]
+            let _com_guard = unsafe {
+                let hr = windows::Win32::System::Com::CoInitializeEx(
                     None,
                     windows::Win32::System::Com::COINIT_MULTITHREADED,
                 );
-            }
+                ComGuard(
+                    hr == windows::Win32::Foundation::S_OK
+                        || hr == windows::Win32::Foundation::S_FALSE,
+                )
+            };
             let mut tracker = activity::ActivityTracker::new();
             let mut last_activity: Option<activity::ActivityPayload> = None;
             let mut tick = 0u32;
@@ -68,7 +84,7 @@ pub fn spawn_activity_monitor(bus: EventBus) {
                 if let Some(ts) = tracker.take_typing_session() {
                     bus.send(AppEvent::TypingSession(ts));
                 }
-                if tick % 8 == 0 || (tick % 3 == 0 && activity::has_pending_media_refresh()) {
+                if tick.is_multiple_of(8) || (tick.is_multiple_of(3) && activity::has_pending_media_refresh()) {
                     let payload = tracker.sample();
                     if last_activity.as_ref() != Some(&payload) {
                         last_activity = Some(payload.clone());
@@ -84,7 +100,9 @@ impl CompanionState {
         let glow_anim = self.file_drag_over || (self.drop_glow > 0.001 && self.drop_glow < 0.999);
         let radial_pending = self.hovered_pet && !self.is_radial_active() && self.hover_pet_since.is_some();
         let radial_anim = radial.is_animating(self.is_radial_active());
-        let desired_ms = if cfg!(target_os = "macos") && radial_anim {
+        
+
+        if cfg!(target_os = "macos") && radial_anim {
             8
         } else if self.flying {
             10
@@ -108,8 +126,6 @@ impl CompanionState {
             33
         } else {
             55
-        };
-
-        desired_ms
+        }
     }
 }

@@ -59,7 +59,6 @@ const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_DIBV5: u32 = 17;
 const MAX_CLIP_UTF16_UNITS: usize = 65_536;
-#[cfg(windows)]
 const MAX_CLIP_PNG_BYTES: usize = 24 * 1024 * 1024;
 
 static SELF_CLIP_SEQS: [AtomicU32; 4] = [
@@ -175,7 +174,6 @@ pub enum ClipboardHistoryPayload {
         height: u32,
         bgra: Vec<u8>,
     },
-    #[cfg_attr(not(windows), allow(dead_code))]
     EncodedImage(crate::clip_spool::EncodedClipImage),
 }
 
@@ -202,8 +200,11 @@ const WATCHED_PROCESSES: &[(&str, &str)] = &[
     ("resolve.exe", "DaVinci Resolve"),
 ];
 
-#[cfg(windows)]
-fn expand_env_vars(raw: &str) -> String {
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expand_env_vars_with<F>(raw: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
     while let Some(start) = rest.find('%') {
@@ -211,16 +212,19 @@ fn expand_env_vars(raw: &str) -> String {
         let after = &rest[start + 1..];
         if let Some(end) = after.find('%') {
             let var = &after[..end];
-            if !var.is_empty() {
-                if let Ok(val) = std::env::var(var) {
-                    out.push_str(&val);
-                } else {
-                    out.push('%');
-                    out.push_str(var);
-                    out.push('%');
-                }
+            if var.is_empty() {
+                // Keep literal '%' and advance by 1 so `%%VAR%` still expands `%VAR%`.
+                out.push('%');
+                rest = after;
+            } else if let Some(val) = lookup(var) {
+                out.push_str(&val);
+                rest = &after[end + 1..];
+            } else {
+                // Unknown `%FOO%`: do NOT consume the second '%' so `%FOO%BAR%` can expand `%BAR%`.
+                out.push('%');
+                out.push_str(var);
+                rest = &after[end..];
             }
-            rest = &after[end + 1..];
         } else {
             out.push('%');
             rest = after;
@@ -229,6 +233,11 @@ fn expand_env_vars(raw: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn expand_env_vars(raw: &str) -> String {
+    expand_env_vars_with(raw, |k| std::env::var(k).ok())
 }
 
 #[cfg(windows)]
@@ -264,11 +273,10 @@ fn downloads_dir_from_registry() -> Option<PathBuf> {
             Some(&mut bytes_len),
         );
         let result = if query_sz.is_ok()
-            && bytes_len >= 2
-            && bytes_len <= 8192
+            && (2..=8192).contains(&bytes_len)
             && (reg_type == REG_SZ || reg_type == REG_EXPAND_SZ)
         {
-            let mut buf = vec![0u16; (bytes_len as usize + 1) / 2];
+            let mut buf = vec![0u16; (bytes_len as usize).div_ceil(2)];
             if RegQueryValueExW(
                 hkey,
                 PCWSTR(value_name.as_ptr()),
@@ -281,7 +289,12 @@ fn downloads_dir_from_registry() -> Option<PathBuf> {
             {
                 let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
                 let raw = String::from_utf16_lossy(&buf[..len]);
-                let expanded = expand_env_vars(raw.trim());
+                let trimmed = raw.trim();
+                let expanded = if reg_type == REG_EXPAND_SZ {
+                    expand_env_vars(trimmed)
+                } else {
+                    trimmed.to_string()
+                };
                 let p = PathBuf::from(expanded);
                 if p.is_dir() {
                     Some(p)
@@ -406,7 +419,6 @@ enum ClipboardSnapshot {
         height: u32,
         bgra: Option<Vec<u8>>,
     },
-    #[cfg_attr(not(windows), allow(dead_code))]
     EncodedImage(crate::clip_spool::EncodedClipImage),
 }
 
@@ -521,15 +533,15 @@ pub fn parse_dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 if standard_bgra {
                     dst_row.copy_from_slice(src_row);
                     if !has_alpha_mask {
-                        for px in dst_row.chunks_exact_mut(4) {
+                        for px in dst_row.as_chunks_mut::<4>().0 {
                             px[3] = 255;
                         }
                         any_nonzero_alpha = true;
                     } else if !any_nonzero_alpha {
-                        any_nonzero_alpha = dst_row.chunks_exact(4).any(|p| p[3] != 0);
+                        any_nonzero_alpha = dst_row.as_chunks::<4>().0.iter().any(|p| p[3] != 0);
                     }
                 } else {
-                    for (spx, dpx) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    for (spx, dpx) in src_row.as_chunks::<4>().0.iter().zip(dst_row.as_chunks_mut::<4>().0) {
                         let word = u32::from_le_bytes([spx[0], spx[1], spx[2], spx[3]]);
                         dpx[0] = extract_masked_channel(word, b_mask);
                         dpx[1] = extract_masked_channel(word, g_mask);
@@ -547,7 +559,7 @@ pub fn parse_dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 }
             }
             if !any_nonzero_alpha {
-                for px in bgra.chunks_exact_mut(4) {
+                for px in bgra.as_chunks_mut::<4>().0 {
                     px[3] = 255;
                 }
             }
@@ -570,7 +582,7 @@ pub fn parse_dib_to_bgra(dib: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
                 let dst_y = if top_down { y } else { hi - 1 - y };
                 let src_row = &pixels[y * src_stride..y * src_stride + wi * 3];
                 let dst_row = &mut bgra[dst_y * dst_stride..(dst_y + 1) * dst_stride];
-                for (spx, dpx) in src_row.chunks_exact(3).zip(dst_row.chunks_exact_mut(4)) {
+                for (spx, dpx) in src_row.as_chunks::<3>().0.iter().zip(dst_row.as_chunks_mut::<4>().0) {
                     dpx[0] = spx[0];
                     dpx[1] = spx[1];
                     dpx[2] = spx[2];
@@ -633,7 +645,6 @@ fn read_dib_format_from_clipboard(format: u32) -> Option<ClipboardSnapshot> {
     }
 }
 
-#[cfg(windows)]
 #[inline]
 fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
     for &b in bytes {
@@ -646,8 +657,9 @@ fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
 /// Streams a `"PNG"` clipboard payload row-by-row (1-row buffer <= 32 KB) to extract
 /// dimensions, incremental FNV-1a hash, and compact premultiplied BGRA thumbnail without
 /// ever allocating a full-frame BGRA buffer.
-#[cfg(windows)]
-fn encode_png_bytes_streaming(mut png_bytes: Vec<u8>) -> Option<crate::clip_spool::EncodedClipImage> {
+pub(crate) fn encode_png_bytes_streaming(
+    mut png_bytes: Vec<u8>,
+) -> Option<crate::clip_spool::EncodedClipImage> {
     if png_bytes.len() < 40 || png_bytes.len() > MAX_CLIP_PNG_BYTES {
         return None;
     }
@@ -686,7 +698,7 @@ fn encode_png_bytes_streaming(mut png_bytes: Vec<u8>) -> Option<crate::clip_spoo
         }
         let data = row.data();
         thumb.push_row_png(y, data, color_type);
-        if y % row_hash_step == 0 || y + 1 == h {
+        if y.is_multiple_of(row_hash_step) || y + 1 == h {
             hash = fnv1a_step(hash, data);
         }
         y += 1;
@@ -708,8 +720,32 @@ fn encode_png_bytes_streaming(mut png_bytes: Vec<u8>) -> Option<crate::clip_spoo
     })
 }
 
+#[cfg(windows)]
+struct BoundedVecWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    max_bytes: usize,
+}
+
+#[cfg(windows)]
+impl Write for BoundedVecWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(data.len()) > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "encoded PNG exceeded maximum clipboard size",
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Streams a native Win32 `CF_BITMAP` (`HBITMAP`) in 64-row `GetDIBits` chunks directly into
-/// a fast RGB PNG byte vector + streaming area-box thumbnail.
+/// a fast RGB/RGBA PNG byte vector + streaming area-box thumbnail.
 /// Never calls `GetClipboardData(CF_DIBV5 / CF_DIB)` (preventing `user32!ConvertMemHandle`
 /// from pinning a 16–33 MB synthesized DIB in process memory) and never allocates a full-frame `Vec<u8>`.
 #[cfg(windows)]
@@ -751,9 +787,81 @@ pub fn encode_hbitmap_streaming(hbmp: HBITMAP) -> Option<crate::clip_spool::Enco
     }
 
     let wi = w as usize;
+    let row_stride = wi.checked_mul(4)?;
+    let fetch_band = |y_top: u32, cur_h: u32, dst: &mut [u8]| -> bool {
+        // Positive biHeight => bottom-up scanlines: top-down band [y_top .. y_top + cur_h)
+        // maps to bottom-up scanline index `start_scan = h - (y_top + cur_h)`.
+        let start_scan = h - (y_top + cur_h);
+        let mut bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w as i32,
+                biHeight: h as i32,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let lines = unsafe {
+            GetDIBits(
+                mem_dc.0,
+                hbmp,
+                start_scan,
+                cur_h,
+                Some(dst.as_mut_ptr().cast()),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            )
+        };
+        lines == cur_h as i32
+    };
+
     let chunk_rows = 64u32.min(h);
-    let mut chunk_buf = vec![0u8; (chunk_rows as usize).checked_mul(wi)?.checked_mul(4)?];
-    let mut rgb_row = vec![0u8; wi.checked_mul(3)?];
+    let mut chunk_buf = vec![0u8; (chunk_rows as usize).checked_mul(row_stride)?];
+    if !fetch_band(0, chunk_rows, &mut chunk_buf) {
+        return None;
+    }
+
+    // GDI BitBlt screenshots leave alpha == 0 everywhere, while opaque 32-bpp DIBs have alpha == 255.
+    // Preserve RGBA when a 32-bpp HBITMAP has partial alpha (0 < a < 255) or mixed transparent/opaque pixels.
+    let mut preserve_alpha = false;
+    if bm.bmBitsPixel == 32 {
+        let mut any_zero = false;
+        let mut any_nonzero = false;
+        let mut any_partial = false;
+        let mut inspect_bgra = |slice: &[u8]| -> bool {
+            for px in slice.as_chunks::<4>().0 {
+                let a = px[3];
+                if a == 0 {
+                    any_zero = true;
+                } else {
+                    any_nonzero = true;
+                    if a < 255 {
+                        any_partial = true;
+                    }
+                }
+                if any_partial || (any_zero && any_nonzero) {
+                    return true;
+                }
+            }
+            false
+        };
+        preserve_alpha = inspect_bgra(&chunk_buf);
+        if !preserve_alpha && h > chunk_rows {
+            let mut probe_row = vec![0u8; row_stride];
+            for probe_y in [h / 2, h - 1] {
+                if probe_y >= chunk_rows && fetch_band(probe_y, 1, &mut probe_row)
+                    && inspect_bgra(&probe_row) {
+                        preserve_alpha = true;
+                        break;
+                    }
+            }
+        }
+    }
+
+    let mut row_buf = vec![0u8; wi.checked_mul(if preserve_alpha { 4 } else { 3 })?];
     let mut png_bytes = Vec::new();
     let mut thumb = crate::clip_spool::StreamingThumbBuilder::new(w, h);
     let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -762,8 +870,16 @@ pub fn encode_hbitmap_streaming(hbmp: HBITMAP) -> Option<crate::clip_spool::Enco
     let row_hash_step = (h / 64).max(1);
 
     {
-        let mut enc = png::Encoder::new(&mut png_bytes, w, h);
-        enc.set_color(png::ColorType::Rgb);
+        let bounded = BoundedVecWriter {
+            buf: &mut png_bytes,
+            max_bytes: MAX_CLIP_PNG_BYTES,
+        };
+        let mut enc = png::Encoder::new(bounded, w, h);
+        enc.set_color(if preserve_alpha {
+            png::ColorType::Rgba
+        } else {
+            png::ColorType::Rgb
+        });
         enc.set_depth(png::BitDepth::Eight);
         enc.set_compression(png::Compression::Fast);
         let mut writer = enc.write_header().ok()?;
@@ -772,49 +888,31 @@ pub fn encode_hbitmap_streaming(hbmp: HBITMAP) -> Option<crate::clip_spool::Enco
         let mut y_top = 0u32;
         while y_top < h {
             let cur_h = 64u32.min(h - y_top);
-            // Positive biHeight => bottom-up scanlines: top-down band [y_top .. y_top + cur_h)
-            // maps to bottom-up scanline index `start_scan = h - (y_top + cur_h)`.
-            let start_scan = h - (y_top + cur_h);
-            let mut bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w as i32,
-                    biHeight: h as i32,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let lines = unsafe {
-                GetDIBits(
-                    mem_dc.0,
-                    hbmp,
-                    start_scan,
-                    cur_h,
-                    Some(chunk_buf.as_mut_ptr().cast()),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                )
-            };
-            if lines != cur_h as i32 {
+            if y_top > 0 && !fetch_band(y_top, cur_h, &mut chunk_buf) {
                 return None;
             }
-            let row_stride = wi * 4;
             // Reverse rows within the bottom-up chunk to emit exact top-down scanlines.
             for r in (0..cur_h as usize).rev() {
                 let y = y_top + (cur_h - 1 - r as u32);
                 let src_row = &chunk_buf[r * row_stride..(r + 1) * row_stride];
-                for (spx, dpx) in src_row.chunks_exact(4).zip(rgb_row.chunks_exact_mut(3)) {
-                    dpx[0] = spx[2];
-                    dpx[1] = spx[1];
-                    dpx[2] = spx[0];
+                if preserve_alpha {
+                    for (spx, dpx) in src_row.as_chunks::<4>().0.iter().zip(row_buf.as_chunks_mut::<4>().0) {
+                        dpx[0] = spx[2];
+                        dpx[1] = spx[1];
+                        dpx[2] = spx[0];
+                        dpx[3] = spx[3];
+                    }
+                } else {
+                    for (spx, dpx) in src_row.as_chunks::<4>().0.iter().zip(row_buf.as_chunks_mut::<3>().0) {
+                        dpx[0] = spx[2];
+                        dpx[1] = spx[1];
+                        dpx[2] = spx[0];
+                    }
                 }
-                stream.write_all(&rgb_row).ok()?;
-                thumb.push_row_bgra(y, src_row, true);
-                if y % row_hash_step == 0 || y + 1 == h {
-                    hash = fnv1a_step(hash, &rgb_row);
+                stream.write_all(&row_buf).ok()?;
+                thumb.push_row_bgra(y, src_row, !preserve_alpha);
+                if y.is_multiple_of(row_hash_step) || y + 1 == h {
+                    hash = fnv1a_step(hash, &row_buf);
                 }
             }
             y_top += cur_h;
@@ -823,8 +921,11 @@ pub fn encode_hbitmap_streaming(hbmp: HBITMAP) -> Option<crate::clip_spool::Enco
     }
 
     drop(chunk_buf);
-    drop(rgb_row);
+    drop(row_buf);
     drop(mem_dc);
+    if png_bytes.is_empty() || png_bytes.len() > MAX_CLIP_PNG_BYTES {
+        return None;
+    }
     let (thumb_pbgra, thumb_w, thumb_h) = thumb.finish();
     png_bytes.shrink_to_fit();
     Some(crate::clip_spool::EncodedClipImage {
@@ -839,7 +940,7 @@ pub fn encode_hbitmap_streaming(hbmp: HBITMAP) -> Option<crate::clip_spool::Enco
 }
 
 #[cfg(windows)]
-fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
+fn read_clipboard_snapshot(expected_seq: u32) -> Option<ClipboardSnapshot> {
     let mut deferred_png_bytes: Option<Vec<u8>> = None;
     let snap = unsafe {
         if OpenClipboard(None).is_err() {
@@ -938,19 +1039,24 @@ fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
         if let Some(encoded) = encode_png_bytes_streaming(png_bytes) {
             return Some(ClipboardSnapshot::EncodedImage(encoded));
         }
-        // Malformed "PNG" format: fall back once to CF_BITMAP / CF_DIB.
+        // Malformed "PNG" format: fall back once to CF_BITMAP / CF_DIB only if clipboard
+        // contents have not changed since `expected_seq`.
         unsafe {
             if OpenClipboard(None).is_ok() {
-                let fallback = if IsClipboardFormatAvailable(CF_BITMAP).is_ok() {
-                    GetClipboardData(CF_BITMAP)
-                        .ok()
-                        .and_then(|h| encode_hbitmap_streaming(HBITMAP(h.0)))
-                        .map(ClipboardSnapshot::EncodedImage)
+                let fallback = if GetClipboardSequenceNumber() == expected_seq {
+                    if IsClipboardFormatAvailable(CF_BITMAP).is_ok() {
+                        GetClipboardData(CF_BITMAP)
+                            .ok()
+                            .and_then(|h| encode_hbitmap_streaming(HBITMAP(h.0)))
+                            .map(ClipboardSnapshot::EncodedImage)
+                    } else {
+                        None
+                    }
+                    .or_else(|| read_dib_format_from_clipboard(CF_DIB))
+                    .or_else(|| read_dib_format_from_clipboard(CF_DIBV5))
                 } else {
                     None
-                }
-                .or_else(|| read_dib_format_from_clipboard(CF_DIB))
-                .or_else(|| read_dib_format_from_clipboard(CF_DIBV5));
+                };
                 let _ = CloseClipboard();
                 return fallback;
             }
@@ -1065,36 +1171,462 @@ fn parse_color(trimmed: &str) -> Option<ClipboardReactionPayload> {
     None
 }
 
-fn detect_secret(trimmed: &str) -> Option<ClipboardReactionPayload> {
-    if trimmed.contains("-----BEGIN ") && trimmed.contains("PRIVATE KEY-----") {
-        return Some(make_clip("secret", "", "private_key".to_string(), None, None));
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum SecretKind {
+    PrivateKey,
+    ApiKey,
+    Jwt,
+}
+
+fn is_base64url_segment(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'='))
+}
+
+fn is_raw_jwt_token(tok: &str) -> bool {
+    let mut parts = tok.split('.');
+    let (Some(seg1), Some(seg2), Some(seg3), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    seg1.starts_with("eyJ")
+        && seg2.starts_with("eyJ")
+        && seg1.len() >= 10
+        && seg2.len() >= 10
+        && seg3.len() >= 10
+        && is_base64url_segment(seg1)
+        && is_base64url_segment(seg2)
+        && is_base64url_segment(seg3)
+}
+
+fn is_secret_token_charset(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn is_api_key_token(tok: &str) -> bool {
+    let tok = tok.trim_end_matches('.');
+    if tok.len() < 16 {
+        return false;
     }
-    if trimmed.contains('\n') || trimmed.contains(' ') {
-        return None;
+
+    // AWS Access Key IDs: AKIA / ASIA + 16 uppercase ASCII letters / digits = 20 chars
+    if (tok.starts_with("AKIA") || tok.starts_with("ASIA"))
+        && tok.len() == 20
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    {
+        return true;
     }
-    let prefixes = [
+
+    // Google API key & OAuth access token
+    if tok.starts_with("AIza") && tok.len() >= 35 && is_secret_token_charset(tok) {
+        return true;
+    }
+    if tok.starts_with("ya29.")
+        && tok.len() >= 24
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return true;
+    }
+
+    // SendGrid: SG.<part1>.<part2>, len >= 40 containing a second '.'
+    if tok.starts_with("SG.")
+        && tok.len() >= 40
+        && tok[3..].contains('.')
+        && tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return true;
+    }
+
+    // HuggingFace: hf_ (>= 27 total chars, alphanumeric suffix)
+    if let Some(rest) = tok.strip_prefix("hf_") {
+        if tok.len() >= 27 && rest.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return true;
+        }
+    }
+
+    // npm: npm_ (>= 30 total chars, alphanumeric suffix)
+    if let Some(rest) = tok.strip_prefix("npm_") {
+        if tok.len() >= 30 && rest.bytes().all(|b| b.is_ascii_alphanumeric()) {
+            return true;
+        }
+    }
+
+    // PyPI: pypi- (>= 36 chars)
+    if tok.starts_with("pypi-") && tok.len() >= 36 && is_secret_token_charset(tok) {
+        return true;
+    }
+
+    // OpenAI / Anthropic / GitHub prefixes
+    let prefixed_20 = [
         "sk-ant-",
         "sk-proj-",
-        "sk-live-",
-        "sk-test-",
+        "sk-svcacct-",
         "ghp_",
         "gho_",
         "ghu_",
         "ghs_",
         "github_pat_",
-        "AKIA",
-        "AIza",
+    ];
+    if tok.len() >= 20
+        && is_secret_token_charset(tok)
+        && prefixed_20.iter().any(|p| tok.starts_with(p))
+    {
+        return true;
+    }
+
+    // Stripe / Slack / GitLab prefixes
+    let prefixed_16 = [
+        "sk_live_",
+        "sk_test_",
+        "rk_live_",
+        "rk_test_",
+        "sk-live-",
+        "sk-test-",
         "xoxb-",
         "xoxp-",
+        "xoxe-",
+        "xoxr-",
+        "xapp-",
         "glpat-",
     ];
-    if trimmed.len() >= 20 && prefixes.iter().any(|p| trimmed.starts_with(p)) {
-        return Some(make_clip("secret", "", "api_key".to_string(), None, None));
+    if tok.len() >= 16
+        && is_secret_token_charset(tok)
+        && prefixed_16.iter().any(|p| tok.starts_with(p))
+    {
+        return true;
     }
-    if trimmed.starts_with("sk-") && trimmed.len() >= 32 {
-        return Some(make_clip("secret", "", "api_key".to_string(), None, None));
+
+    // Generic sk- key (>= 32 chars [A-Za-z0-9_-])
+    if tok.starts_with("sk-") && tok.len() >= 32 && is_secret_token_charset(tok) {
+        return true;
     }
-    None
+
+    false
+}
+
+fn is_template_placeholder(val: &str) -> bool {
+    let v = val.trim();
+    v.is_empty()
+        || v.starts_with('$')
+        || v.starts_with("${")
+        || (v.starts_with('<') && v.ends_with('>'))
+        || (v.starts_with('%') && v.ends_with('%') && v.len() >= 3)
+        || (v.starts_with("{{") && v.ends_with("}}"))
+}
+
+fn is_placeholder_value(val: &str) -> bool {
+    let v = val.trim();
+    if v.len() < 6 || is_template_placeholder(v) {
+        return true;
+    }
+    let low = v.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "null"
+            | "none"
+            | "true"
+            | "false"
+            | "undefined"
+            | "changeme"
+            | "change_me"
+            | "change-me"
+            | "example"
+            | "placeholder"
+            | "replace_me"
+            | "replace-me"
+            | "your_key"
+            | "your-key"
+            | "your_api_key"
+            | "your-api-key"
+            | "your_secret"
+            | "your-secret"
+            | "your_token"
+            | "your-token"
+            | "your_password"
+            | "your-password"
+    ) {
+        return true;
+    }
+    let first = low.as_bytes()[0];
+    low.bytes().all(|b| b == first)
+}
+
+fn has_credential_url(s: &str) -> bool {
+    const SCHEMES: &[&str] = &[
+        "http://",
+        "https://",
+        "postgres://",
+        "postgresql://",
+        "mysql://",
+        "mongodb://",
+        "mongodb+srv://",
+        "redis://",
+        "rediss://",
+        "amqp://",
+        "amqps://",
+        "ftp://",
+        "sftp://",
+    ];
+    let low = s.to_ascii_lowercase();
+    for scheme in SCHEMES {
+        let mut search_from = 0usize;
+        while let Some(rel) = low[search_from..].find(scheme) {
+            let start = search_from + rel + scheme.len();
+            let rest = &s[start..];
+            let auth_end = rest
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(
+                            c,
+                            '/' | '?' | '#' | '"' | '\'' | '`' | ')' | ']' | '}' | '>' | ',' | ';'
+                        )
+                })
+                .unwrap_or(rest.len());
+            let authority = &rest[..auth_end];
+            if let Some(at_pos) = authority.rfind('@') {
+                let userinfo = &authority[..at_pos];
+                let host = &authority[at_pos + 1..];
+                if !host.is_empty() {
+                    if let Some((_user, pass)) = userinfo.split_once(':') {
+                        let pass_trimmed = pass.trim();
+                        if !pass_trimmed.is_empty() && !is_template_placeholder(pass_trimmed) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            search_from = start;
+        }
+    }
+    false
+}
+
+fn is_sensitive_key_name(raw_key: &str) -> bool {
+    let key = raw_key
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .trim();
+    if key.is_empty() || key.len() > 64 {
+        return false;
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return false;
+    }
+    let compact: String = key
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_uppercase())
+        .collect();
+    const SENSITIVE_SUFFIXES: &[&str] = &[
+        "PASSWORD",
+        "PASSWD",
+        "SECRET",
+        "SECRETKEY",
+        "CLIENTSECRET",
+        "APIKEY",
+        "ACCESSTOKEN",
+        "AUTHTOKEN",
+        "REFRESHTOKEN",
+        "PRIVATEKEY",
+        "DATABASEURL",
+    ];
+    SENSITIVE_SUFFIXES
+        .iter()
+        .any(|suffix| compact == *suffix || compact.ends_with(suffix))
+}
+
+fn strip_assignment_value(raw_val: &str) -> &str {
+    let mut v = raw_val.trim();
+    v = v.trim_end_matches([',', ';']).trim();
+    if let Some(first) = v.as_bytes().first().copied() {
+        if matches!(first, b'"' | b'\'' | b'`') {
+            let quote = first as char;
+            if let Some(end_idx) = v[1..].find(quote) {
+                return v[1..1 + end_idx].trim();
+            }
+            return v.trim_matches(quote).trim();
+        }
+    }
+    if let Some(comment_pos) = v.find(" #") {
+        v = v[..comment_pos].trim();
+    } else if let Some(comment_pos) = v.find("\t#") {
+        v = v[..comment_pos].trim();
+    }
+    v.trim_end_matches([',', ';', '}', ']']).trim()
+}
+
+fn is_sensitive_assignment_line(line: &str) -> bool {
+    let mut s = line.trim();
+    if s.is_empty() || s.starts_with('#') || s.starts_with("//") {
+        return false;
+    }
+    s = s.trim_start_matches('{').trim();
+    if s.get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("export "))
+    {
+        s = s[7..].trim_start();
+    } else if s
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("set "))
+    {
+        s = s[4..].trim_start();
+    }
+
+    if let Some((lhs, rhs)) = s.split_once('=') {
+        if is_sensitive_key_name(lhs) {
+            let val = strip_assignment_value(rhs);
+            if !is_placeholder_value(val) {
+                return true;
+            }
+        }
+    }
+
+    for segment in s.split(',') {
+        let seg = segment.trim().trim_start_matches('{').trim();
+        if let Some((lhs, rhs)) = seg.split_once(':') {
+            if rhs.starts_with("//") {
+                continue;
+            }
+            if is_sensitive_key_name(lhs) {
+                let val = strip_assignment_value(rhs);
+                if !is_placeholder_value(val) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn scan_auth_header_line(line: &str) -> Option<SecretKind> {
+    let low = line.to_ascii_lowercase();
+    let idx = low.find("authorization:")?;
+    let after = line[idx + "authorization:".len()..].trim_start();
+    let rest_low = after.to_ascii_lowercase();
+    let token_start = if rest_low.starts_with("bearer ") {
+        "bearer ".len()
+    } else if rest_low.starts_with("basic ") {
+        "basic ".len()
+    } else if rest_low.starts_with("token ") {
+        "token ".len()
+    } else {
+        return None;
+    };
+    let tok_part = after[token_start..].trim_start();
+    let tok_end = tok_part
+        .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ',' | ';' | ')'))
+        .unwrap_or(tok_part.len());
+    let tok = &tok_part[..tok_end];
+    if tok.len() < 12 || is_placeholder_value(tok) {
+        return None;
+    }
+    if is_raw_jwt_token(tok) {
+        Some(SecretKind::Jwt)
+    } else {
+        Some(SecretKind::ApiKey)
+    }
+}
+
+fn scan_secret(text: &str) -> Option<SecretKind> {
+    if (text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----"))
+        || text.contains("-----BEGIN PGP PRIVATE KEY BLOCK-----")
+        || text.contains("-----END PGP PRIVATE KEY BLOCK-----")
+    {
+        return Some(SecretKind::PrivateKey);
+    }
+
+    let mut found_jwt = false;
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+
+        if has_credential_url(trimmed) {
+            return Some(SecretKind::ApiKey);
+        }
+
+        for word in trimmed.split_whitespace() {
+            for tok in word.split(|c: char| {
+                matches!(
+                    c,
+                    '=' | ':' | ',' | ';' | '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}'
+                        | '<' | '>' | '&' | '?'
+                )
+            }) {
+                if tok.len() < 16 {
+                    continue;
+                }
+                if is_api_key_token(tok) {
+                    return Some(SecretKind::ApiKey);
+                }
+                if is_raw_jwt_token(tok.trim_end_matches('.')) {
+                    found_jwt = true;
+                }
+            }
+        }
+
+        if let Some(kind) = scan_auth_header_line(trimmed) {
+            match kind {
+                SecretKind::Jwt => found_jwt = true,
+                other => return Some(other),
+            }
+        }
+
+        if is_sensitive_assignment_line(trimmed) {
+            return Some(SecretKind::ApiKey);
+        }
+    }
+
+    if found_jwt {
+        Some(SecretKind::Jwt)
+    } else {
+        None
+    }
+}
+
+/// Returns `true` if `text` contains any private key, API key/token, credential URL,
+/// sensitive `.env`/config secret assignment, or raw JWT token.
+pub fn contains_secret(text: &str) -> bool {
+    scan_secret(text).is_some()
+}
+
+/// Returns `true` if `text` must never be stored in clipboard history (RAM or disk spool).
+/// Blocks all secrets and raw JWT tokens.
+pub fn should_exclude_from_clipboard_history(text: &str) -> bool {
+    contains_secret(text) || parse_jwt(text.trim()).is_some()
+}
+
+fn detect_secret(trimmed: &str) -> Option<ClipboardReactionPayload> {
+    match scan_secret(trimmed)? {
+        SecretKind::PrivateKey => {
+            Some(make_clip("secret", "", "private_key".to_string(), None, None))
+        }
+        SecretKind::ApiKey => Some(make_clip("secret", "", "api_key".to_string(), None, None)),
+        SecretKind::Jwt => {
+            // Let standalone JWTs fall through to `parse_jwt` for a safe non-leaking expiry reaction;
+            // embedded JWTs (e.g. `Authorization: Bearer eyJ...` or multi-line blocks) trigger "secret".
+            if parse_jwt(trimmed).is_some() {
+                None
+            } else {
+                Some(make_clip("secret", "", "jwt".to_string(), None, None))
+            }
+        }
+    }
 }
 
 fn decode_base64_bytes(input: &str, url_safe: bool) -> Option<Vec<u8>> {
@@ -1547,7 +2079,7 @@ fn parse_json_snippet(trimmed: &str) -> Option<ClipboardReactionPayload> {
 }
 
 fn parse_base64(trimmed: &str) -> Option<ClipboardReactionPayload> {
-    if trimmed.len() < 12 || trimmed.len() > 240 || trimmed.len() % 4 != 0 {
+    if trimmed.len() < 12 || trimmed.len() > 240 || !trimmed.len().is_multiple_of(4) {
         return None;
     }
     if trimmed.contains(' ') || trimmed.contains('\n') {
@@ -1891,11 +2423,13 @@ pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
                         bus.send(AppEvent::TakeScreenshot { full });
                         continue;
                     }
-                    if let Some(mut snap) = read_clipboard_snapshot() {
+                    if let Some(mut snap) = read_clipboard_snapshot(seq) {
                         let reaction_snap = match &mut snap {
                             ClipboardSnapshot::Text { ref text, .. } => {
                                 let trimmed = text.trim();
-                                if !trimmed.is_empty() && detect_secret(trimmed).is_none() {
+                                if !trimmed.is_empty()
+                                    && !should_exclude_from_clipboard_history(text)
+                                {
                                     bus.send(AppEvent::ClipboardHistoryAdd(
                                         ClipboardHistoryPayload::Text(text.clone()),
                                     ));
@@ -1945,7 +2479,7 @@ pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
             }
 
             // 2. Downloads, heavy processes, battery & USB devices check every ~2.5s
-            if tick % 5 != 0 {
+            if !tick.is_multiple_of(5) {
                 continue;
             }
 
@@ -2300,7 +2834,6 @@ mod dib_tests {
         assert_eq!(px_at(w as usize - 1, h as usize - 1), [0, 255, 255, 255], "BR must be Yellow");
     }
 
-    #[cfg(windows)]
     #[test]
     fn encode_png_bytes_streaming_expands_indexed_palette_png() {
         let w = 24u32;
@@ -2330,5 +2863,153 @@ mod dib_tests {
         // Bottom-right thumbnail pixel should be Green (BGRA 0, 255, 0, 255)
         let br = ((encoded.thumb_h as usize - 1) * encoded.thumb_w as usize + (encoded.thumb_w as usize - 1)) * 4;
         assert_eq!(&encoded.thumb_pbgra[br..br + 4], &[0, 255, 0, 255]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encode_hbitmap_streaming_preserves_32bpp_translucent_alpha() {
+        use windows::Win32::Graphics::Gdi::{CreateDIBSection, DeleteObject};
+
+        let w = 32i32;
+        let h = 32i32;
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+            .expect("CreateDIBSection");
+        let slice = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize) };
+        for (i, px) in slice.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            // Mix transparent (a=0) and translucent (a=128) pixels
+            let a = if i % 2 == 0 { 0u8 } else { 128u8 };
+            px.copy_from_slice(&[40, 80, 120, a]);
+        }
+
+        let encoded = encode_hbitmap_streaming(hbmp).expect("encode translucent HBITMAP");
+        unsafe {
+            let _ = DeleteObject(hbmp);
+        }
+
+        let mut spool = crate::clip_spool::ClipSpool::new_for_tests();
+        assert!(spool.push_encoded_image(encoded, "12:00".to_string()));
+        let (bgra, dw, dh) = spool.get_image_bgra(0).expect("decode translucent PNG");
+        assert_eq!((dw, dh), (w as u32, h as u32));
+        assert_eq!(&bgra[0..4], &[40, 80, 120, 0]);
+        assert_eq!(&bgra[4..8], &[40, 80, 120, 128]);
+    }
+
+    #[test]
+    fn expand_env_vars_does_not_consume_second_percent_on_unknown_var() {
+        let lookup = |name: &str| match name {
+            "KNOWN" => Some("C:\\Users\\Alice".to_string()),
+            "USERPROFILE" => Some("C:\\Users\\Bob".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            expand_env_vars_with("%UNKNOWN%KNOWN%\\Downloads", lookup),
+            "%UNKNOWNC:\\Users\\Alice\\Downloads"
+        );
+        assert_eq!(
+            expand_env_vars_with("%UNKNOWN_XYZ%%USERPROFILE%\\Downloads", lookup),
+            "%UNKNOWN_XYZ%C:\\Users\\Bob\\Downloads"
+        );
+        assert_eq!(
+            expand_env_vars_with("%UNKNOWN%\\Downloads", lookup),
+            "%UNKNOWN%\\Downloads"
+        );
+        assert_eq!(
+            expand_env_vars_with("literal 100% path", lookup),
+            "literal 100% path"
+        );
+    }
+
+    #[test]
+    fn secret_filter_detects_env_headers_urls_tokens_pgp_and_jwts() {
+        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwiZXhwIjoxOTAwMDAwMDAwfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let must_block = [
+            "APP_ENV=prod\nPORT=8080\nDB_PASSWORD=super_secret_pw",
+            "export CLIENT_SECRET=\"prod_client_secret_99\"",
+            "{\"apiKey\": \"my_super_secret_key_123\"}",
+            "Bearer sk_live_51Hxyz1234567890abcdef",
+            "curl -H \"Authorization: Bearer sk_live_51Hxyz1234567890abcdef\" https://api.stripe.com/v1/charges",
+            "curl -H \"Authorization: Bearer opaque_secret_token_987654\" https://api.example.com",
+            "ASIAIOSFODNN7EXAMPLE",
+            "AKIAIOSFODNN7EXAMPLE",
+            "hf_abcdefghijklmnopqrstuvwxyz12345678",
+            "npm_1234567890abcdefghijklmnopqrstuvwxyz",
+            "SG.1234567890abcdefghij.1234567890abcdefghijklmno",
+            "ya29.a0AfH6SMBx1234567890abcdefghij",
+            "pypi-AgEIcHlwaS5vcmcCJDEyMzQ1Njc4LTkwYWItY2RlZi0xMjM0",
+            "-----END PGP PRIVATE KEY BLOCK-----",
+            "-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA",
+            "postgres://admin:s3cr3t@db:5432/app",
+            "redis://:my_redis_pw@127.0.0.1:6379/0",
+            jwt,
+        ];
+        for sample in must_block {
+            assert!(
+                contains_secret(sample),
+                "contains_secret must detect: {sample}"
+            );
+            assert!(
+                should_exclude_from_clipboard_history(sample),
+                "should_exclude_from_clipboard_history must exclude: {sample}"
+            );
+        }
+
+        // Standalone JWT still produces the safe non-leaking "jwt" micro-reaction
+        let reaction = parse_clipboard_reaction(ClipboardSnapshot::Text {
+            text: jwt.to_string(),
+            total_chars: jwt.len(),
+            word_count: 1,
+        })
+        .expect("standalone JWT should produce safe jwt reaction");
+        assert_eq!(reaction.kind, "jwt");
+        assert!(reaction.raw.is_empty());
+        assert_eq!(reaction.display, "exp:1900000000");
+
+        // Embedded JWT in curl header triggers "secret" reaction
+        let embedded_jwt = format!("curl -H \"Authorization: Bearer {jwt}\" https://api.example.com");
+        let embedded_reaction = parse_clipboard_reaction(ClipboardSnapshot::Text {
+            text: embedded_jwt.clone(),
+            total_chars: embedded_jwt.len(),
+            word_count: 4,
+        })
+        .expect("embedded JWT must trigger secret reaction");
+        assert_eq!(embedded_reaction.kind, "secret");
+        assert_eq!(embedded_reaction.display, "jwt");
+
+        // Safe text & placeholders must NOT be flagged (including Cyrillic UTF-8 text)
+        let safe_samples = [
+            "Hello, world!",
+            "Привет, мир! Это обычный текст.",
+            "https://github.com/vaban-ru/pixel-pal",
+            "https://user@example.com/no-password",
+            "DB_PASSWORD=changeme",
+            "API_KEY=example",
+            "SECRET=\"\"",
+            "AUTH_TOKEN=false",
+            "MAX_PASSWORD_LENGTH=128",
+            "{\"name\": \"pixel-pal\", \"version\": \"2.1.2\"}",
+        ];
+        for safe in safe_samples {
+            assert!(
+                !contains_secret(safe),
+                "contains_secret must NOT flag safe text: {safe}"
+            );
+            assert!(
+                !should_exclude_from_clipboard_history(safe),
+                "should_exclude_from_clipboard_history must NOT exclude safe text: {safe}"
+            );
+        }
     }
 }
