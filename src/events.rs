@@ -59,6 +59,10 @@ pub enum AppEvent {
     FileFeedback(String, bool),
     UpdateAvailable(UpdateInfo),
     RemoteCommand(RemoteCommand),
+    SmokeLogOffSchedule,
+    SmokePromptTrigger,
+    SmokeStateChanged,
+    CopyDailyCard,
     Quit,
 }
 

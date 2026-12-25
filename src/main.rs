@@ -32,6 +32,7 @@ mod screenshot_ui;
 mod settings_ui;
 mod skin_engine;
 mod skins;
+mod smoke_timer;
 mod sound;
 mod storage;
 #[cfg_attr(target_os = "macos", path = "macos/sys_monitor.rs")]
@@ -39,6 +40,7 @@ mod sys_monitor;
 mod sys_monitor_fmt;
 mod sys_volume;
 mod updater;
+mod viral_cards;
 mod watcher;
 #[cfg_attr(target_os = "macos", path = "macos/win_monitor.rs")]
 mod win_monitor;
@@ -839,6 +841,7 @@ impl AppRuntime {
         let wa = win_monitor::get_monitor_work_area_for_point(bounds.0, bounds.1);
         let top_occupied = self.companion.overlay_occupies_top();
         let bottom_occupied = self.companion.overlay_occupies_bottom();
+        let overlay_bottom_y = self.companion.overlay_bottom_screen_y();
         if self
             .radial
             .render(
@@ -853,6 +856,7 @@ impl AppRuntime {
                 self.companion.away_started_at.is_some(),
                 top_occupied,
                 bottom_occupied,
+                overlay_bottom_y,
             )
             .is_ok()
         {
@@ -1195,6 +1199,17 @@ impl AppRuntime {
                     settings_ui::push_achievements(data);
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     self.companion.handle_event(ev, wa);
+                }
+                AppEvent::SmokeStateChanged => {
+                    let mut s = self.shared_settings.lock().unwrap();
+                    s.smoke_timer_enabled = self.companion.settings.smoke_timer_enabled;
+                    s.smoke_prompt_answered = self.companion.settings.smoke_prompt_answered;
+                    s.smoke_daily_limit = self.companion.settings.smoke_daily_limit;
+                    s.smoke_wake_hour = self.companion.settings.smoke_wake_hour;
+                    s.smoke_sleep_hour = self.companion.settings.smoke_sleep_hour;
+                    drop(s);
+                    let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
+                    self.companion.handle_event(AppEvent::SmokeStateChanged, wa);
                 }
                 other => {
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
@@ -2019,7 +2034,7 @@ unsafe extern "system" fn main_wnd_proc(
                         app.companion.hub_open = !app.companion.hub_open;
                         if app.companion.hub_open {
                             app.hide_radial_immediate();
-                            app.companion.bubbles.retain(|b| b.is_break);
+                            app.companion.dismiss_transient_bubbles_for_hub();
                             app.companion.hub_scroll = 0.0;
                         }
                         app.present_main();

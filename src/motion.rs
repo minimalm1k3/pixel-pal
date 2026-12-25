@@ -1,7 +1,7 @@
 //! Declarative movement vocabulary shared by import, Studio and both desktops.
 use crate::{
     i18n::rand_u64,
-    skin_engine::{CompiledSkin, IdleSceneKind, PixelStage, Rgba, STAGE_H, STAGE_W},
+    skin_engine::{CompiledSkin, IdleSceneKind, PixelStage, Rgba, STAGE_CX, STAGE_CY, STAGE_H, STAGE_W},
     skins::SkinJson,
 };
 use serde::{Deserialize, Serialize};
@@ -338,11 +338,11 @@ impl Default for Cue {
 }
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Pose {
-    dx: f32,
-    dy: f32,
-    tilt: f32,
-    angle: f32,
-    squash: f32,
+    pub(crate) dx: f32,
+    pub(crate) dy: f32,
+    pub(crate) tilt: f32,
+    pub(crate) angle: f32,
+    pub(crate) squash: f32,
     wave: f32,
     feet: f32,
     fade: f32,
@@ -712,11 +712,10 @@ impl Animation {
                     let sx = px + (dx * cos + j as f32 * sin).round() as i32;
                     let sy = py + (j as f32 * cos - dx * sin).round() as i32;
                     if (0..frame.width).contains(&sx) && (0..frame.height).contains(&sy) {
-                        stage.blend_px(
-                            x + i,
-                            y + j,
-                            frame.pixels[(sy * frame.width + sx) as usize].with_alpha(opacity),
-                        )
+                        let px = sp.pixel_at(frame, sx, sy);
+                        if px.3 != 0 {
+                            stage.blend_px(x + i, y + j, px.with_alpha(opacity))
+                        }
                     }
                 }
             }
@@ -823,7 +822,8 @@ impl Animation {
         for x in 0..STAGE_W {
             let dx = x as f32 - cx as f32;
             let phase = dx * 0.15 - time * speed;
-            let step = if dx.abs() > 30. { 1. } else { -1. } * dx.signum() * (time * 12.).sin();
+            // Smooth ramp across |dx| = 30 avoids a vertical tear seam during dance/step motion.
+            let step = ((dx.abs() - 30.0) / 8.0).clamp(-1.0, 1.0) * dx.signum() * (time * 12.).sin();
             lifts[x] = phase.sin() * a.wave + step.max(0.) * a.feet;
             bends[x] = a.fold * (dx * 0.12).sin();
         }
@@ -834,7 +834,7 @@ impl Animation {
                 let ix = x - origin + ((bends[x as usize] - wave) * f).round() as i32;
                 let iy = y + (lifts[x as usize] * f).round() as i32;
                 if (0..frame.width).contains(&ix) && (0..frame.height).contains(&iy) {
-                    let src = frame.pixels[(iy * frame.width + ix) as usize];
+                    let src = sp.pixel_at(frame, ix, iy);
                     if src.3 != 0 {
                         stage.blend_px(x, cy + y - ay, src.with_alpha(alpha))
                     }
@@ -842,7 +842,8 @@ impl Animation {
             }
         }
     }
-    // Keep pixel art 1:1 crisp: translate by whole pixels without affine stretching/shearing.
+    // Keep pixel art 1:1 crisp: translate by whole pixels, and apply crisp nearest-neighbor
+    // rotation around (STAGE_CX, STAGE_CY) whenever `pose.angle` is at least 0.5 degrees.
     // The background buffer retains the floor shadow, wall slime, and particles.
     pub fn composite(
         &self,
@@ -851,23 +852,34 @@ impl Animation {
         _cx: i32,
         _cy: i32,
         _time: f32,
+        docked_floor: bool,
     ) {
         let a = self.pose;
         let ox = (a.dx + a.tilt * 8.0).round() as i32;
-        let oy = (a.dy + a.squash * 4.0).round() as i32;
+        let raw_oy = (a.dy + a.squash * 4.0).round() as i32;
+        // When docked on the taskbar, never push feet below foot_floor_y where clip_max_y would slice them off.
+        let oy = if docked_floor { raw_oy.min(0) } else { raw_oy };
         let opacity = (1. - a.fade).clamp(0.06, 1.);
+        let use_rot = a.angle.abs() >= 0.5_f32.to_radians();
+        let (sin_a, cos_a) = if use_rot { a.angle.sin_cos() } else { (0.0, 1.0) };
+        let pcx = STAGE_CX as f32;
+        let pcy = STAGE_CY as f32;
+
         for y in 0..STAGE_H as i32 {
-            let iy = y - oy;
-            if !(0..STAGE_H as i32).contains(&iy) {
-                continue;
-            }
-            let row_off = iy as usize * STAGE_W;
+            let dy_rot = (y - oy) as f32 - pcy;
             for x in 0..STAGE_W as i32 {
-                let ix = x - ox;
-                if !(0..STAGE_W as i32).contains(&ix) {
+                let (ix, iy) = if use_rot {
+                    let dx_rot = (x - ox) as f32 - pcx;
+                    let sx = pcx + dx_rot * cos_a + dy_rot * sin_a;
+                    let sy = pcy - dx_rot * sin_a + dy_rot * cos_a;
+                    (sx.round() as i32, sy.round() as i32)
+                } else {
+                    (x - ox, y - oy)
+                };
+                if !(0..STAGE_W as i32).contains(&ix) || !(0..STAGE_H as i32).contains(&iy) {
                     continue;
                 }
-                let mut col = stage.layer[row_off + ix as usize];
+                let mut col = stage.layer[iy as usize * STAGE_W + ix as usize];
                 if col.3 == 0 {
                     continue;
                 }
@@ -914,6 +926,7 @@ pub struct Runtime {
     edge: bool,
     pub double_blink: bool,
     start: Instant,
+    last_visual_sig: u64,
 }
 impl Runtime {
     pub fn new(now: Instant) -> Self {
@@ -936,6 +949,7 @@ impl Runtime {
             edge: false,
             double_blink: false,
             start: now,
+            last_visual_sig: 0,
         }
     }
     pub fn fire(&mut self, event: &'static str, now: Instant) {
@@ -1235,12 +1249,13 @@ impl CompanionState {
         let beat =
             (self.audio_bands[0] * 0.55 + self.audio_bands[1] * 0.3 + self.beat_bounce * 0.09)
                 .clamp(0., 1.);
+        let now_sec = now.duration_since(self.start_time).as_secs_f32();
         m.advance(
             &self.compiled_skin.motion,
             event,
             now,
             dt,
-            now.duration_since(self.start_time).as_secs_f32(),
+            now_sec,
             dir.signum(),
             (self.last_typing_cpm.max(160.) / 520.).min(1.),
             beat,
@@ -1257,8 +1272,81 @@ impl CompanionState {
             // Suspend the entire skin (including its face and accessories) from the lines.
             m.anim.pose.angle = -self.parachute.tilt();
         }
-        self.needs_redraw |= !self.is_desktop_hidden() || self.remote_hidden;
+        let anim = m.anim;
+        let prev_sig = m.last_visual_sig;
+        let remote_connected = self.remote_handle.as_ref().is_some_and(|r| r.is_connected());
+        let visible_anywhere = !self.is_desktop_hidden() || remote_connected;
+        if visible_anywhere {
+            let sig = motion_visual_signature(
+                &self.compiled_skin,
+                anim,
+                now_sec,
+                self.settings.dock_to_taskbar,
+            );
+            let continuous_vfx = anim.has_local_motion()
+                || anim.pose.scan > 0.02
+                || anim.pose.drop > 0.1
+                || anim.pose.spark > 0.1
+                || self.has_continuous_stage_vfx(now);
+            if sig != prev_sig || continuous_vfx {
+                self.motion.last_visual_sig = sig;
+                self.needs_redraw = true;
+            }
+        }
     }
+}
+
+fn motion_visual_signature(
+    skin: &CompiledSkin,
+    anim: Animation,
+    now_sec: f32,
+    docked_floor: bool,
+) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    let a = anim.pose;
+    let ox = (a.dx + a.tilt * 8.0).round() as i32;
+    let raw_oy = (a.dy + a.squash * 4.0).round() as i32;
+    let oy = if docked_floor { raw_oy.min(0) } else { raw_oy };
+    mix(ox as u64);
+    mix(oy as u64);
+    let ang_q = if a.angle.abs() >= 0.5_f32.to_radians() {
+        (a.angle * 200.0).round() as i32
+    } else {
+        0
+    };
+    mix(ang_q as u64);
+    mix(((1.0 - a.fade).clamp(0.06, 1.0) * 64.0).round() as u64);
+    mix((a.hot.max(0.0) * 32.0).round() as u64);
+    mix((a.glow.max(0.0) * 32.0).round() as u64);
+    mix((a.trail.max(0.0) * 32.0).round() as u64);
+    mix((a.light.max(0.0) * 32.0).round() as u64);
+    mix((a.heart.max(0.0) * 32.0).round() as u64);
+    // Body breathing toggle bucket (base <-> idle2 every ~526ms)
+    mix(((now_sec * 1.9) as i32) as u64);
+    if let Some(seq_frame) = skin.motion.frame(&anim.cue) {
+        for b in seq_frame.bytes() {
+            mix(b as u64);
+        }
+    }
+    // Quantize animated skin parts so moving ears/tails/wings trigger redraws only when pixels shift.
+    let quiet = if anim.cue.event == "sleep" { 0.12 } else { 1.0 };
+    for p in &skin.motion.parts {
+        let phase = now_sec * TAU * 1000.0 / p.period_ms.max(1) as f32 + p.phase.to_radians();
+        let strength = p.amplitude * anim.cue.gain * quiet;
+        let m = phase.sin() * strength;
+        match p.motion.as_str() {
+            "slide" | "lift" => mix(m.round() as i32 as u64),
+            "rotate" => mix((m * 2.0).round() as i32 as u64),
+            "wave" => mix((phase * 4.0).round() as i32 as u64),
+            "pulse" => mix((((0.55 + 0.4 * phase.sin()) + a.light * 0.4).min(1.0) * 32.0).round() as u64),
+            _ => {}
+        }
+    }
+    h
 }
 
 pub fn preview(st: &mut crate::skin_engine::RenderState, skin: &CompiledSkin, cue: Cue) {
@@ -1490,9 +1578,10 @@ mod tests {
     fn builtin_motion_coverage() {
         let mut stage = PixelStage::new();
         for id in builtin_ids() {
-            let skin = CompiledSkin::compile(load_single_skin(id));
-            let mut p = skin.skin.motion.clone().unwrap();
-            assert_eq!(p.check(&skin.skin), Vec::<String>::new(), "{id}");
+            let raw_skin = load_single_skin(id);
+            let mut p = raw_skin.motion.clone().unwrap();
+            assert_eq!(p.check(&raw_skin), Vec::<String>::new(), "{id}");
+            let skin = CompiledSkin::compile(raw_skin);
             assert!(p.idle_gestures.len() >= 6 && !p.parts.is_empty());
             for &(event, _, _) in EVENTS {
                 if event != "idle" {
@@ -1586,5 +1675,81 @@ mod tests {
                 file.write_all(&row).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn pose_angle_rotates_composited_pixels_and_docked_floor_clamps_feet() {
+        let clawd = CompiledSkin::compile(load_single_skin("clawd"));
+        let mut st_upright = RenderState::default();
+        st_upright.animation = Some(Animation {
+            cue: Cue::default(),
+            pose: Pose::default(),
+        });
+        let mut upright = PixelStage::new();
+        render_skin(&mut upright, &clawd, &st_upright);
+
+        let mut st_rot = RenderState::default();
+        st_rot.animation = Some(Animation {
+            cue: Cue::default(),
+            pose: Pose {
+                angle: 0.45,
+                ..Default::default()
+            },
+        });
+        let mut rotated = PixelStage::new();
+        render_skin(&mut rotated, &clawd, &st_rot);
+        let diff = upright
+            .pixels
+            .iter()
+            .zip(rotated.pixels.iter())
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(diff > 100, "Pose.angle=0.45 rad must visibly rotate pixels (diff={diff})");
+
+        // Downward pose.dy while docked_floor must NOT slice feet below foot_floor_y
+        let mut st_dock_0 = RenderState::default();
+        st_dock_0.docked_floor = true;
+        st_dock_0.animation = Some(Animation::default());
+        let mut dock0 = PixelStage::new();
+        render_skin(&mut dock0, &clawd, &st_dock_0);
+
+        let mut st_dock_down = RenderState::default();
+        st_dock_down.docked_floor = true;
+        st_dock_down.animation = Some(Animation {
+            cue: Cue::default(),
+            pose: Pose {
+                dy: 8.0,
+                squash: 1.0,
+                ..Default::default()
+            },
+        });
+        let mut dock_down = PixelStage::new();
+        render_skin(&mut dock_down, &clawd, &st_dock_down);
+        assert_eq!(
+            dock0.pixels, dock_down.pixels,
+            "docked_floor must clamp downward composite oy <= 0 so feet are never sliced off"
+        );
+    }
+
+    #[test]
+    fn remote_hidden_without_connection_does_not_force_redraws() {
+        let (bus, _rx) = EventBus::new();
+        let mut settings = AppSettings::default();
+        settings.remote_display_mode = "phone_only".to_string();
+        let mut c = crate::companion::CompanionState::new(
+            bus,
+            settings,
+            AchievementsData::default(),
+            1.0,
+        );
+        c.remote_hidden = true;
+        c.needs_redraw = false;
+        let area = MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+        let wa = crate::win_monitor::MonitorWorkArea { monitor: area, work: area };
+        c.motion_tick(wa, (500, 500), 0, Instant::now(), 0.03);
+        assert!(
+            !c.needs_redraw,
+            "phone_only with no connected remote must not force idle redraws"
+        );
     }
 }

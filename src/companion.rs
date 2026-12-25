@@ -22,12 +22,14 @@ use crate::skin_engine::{
     RenderState, WallStickSide, STAGE_CX, STAGE_CY, STAGE_H, STAGE_W, WALL_SLIME_MAX_STRETCH_V,
     WALL_SLIME_PAD_V,
 };
-use crate::skins::{is_builtin_skin, load_single_skin, validate_skin_json};
+use crate::skins::{extract_skin_json_from_png, is_builtin_skin, load_single_skin, validate_skin_json};
+use crate::smoke_timer::SmokeTimer;
 use crate::sound::{self, SoundKind};
 use crate::storage::{self, AchievementsData, AppSettings};
 use crate::sys_monitor::SysMetricsPayload;
 use crate::sys_monitor_fmt::{build_hud_rows, has_any_enabled_metric, LevelClass};
 use crate::updater::UpdateInfo;
+use crate::viral_cards::{self, DailyWrappedInput};
 use crate::watcher::{
     ClipboardReactionPayload, SystemEventPayload, WatcherStatusPayload,
 };
@@ -414,6 +416,7 @@ pub struct FloatingParticle {
 
 #[derive(Clone, Debug)]
 pub struct BubbleState {
+    pub id: u64,
     pub badge: String,
     pub title: String,
     pub text: String,
@@ -437,6 +440,17 @@ enum BubbleAnchor {
 impl BubbleState {
     pub fn is_away_countdown(&self) -> bool {
         self.actions.iter().any(|a| a.id == "away_cancel")
+    }
+
+    pub fn is_smoke_prompt(&self) -> bool {
+        self.actions.iter().any(|a| a.id.starts_with("smoke:"))
+    }
+
+    pub fn is_persistent_prompt(&self) -> bool {
+        self.is_break
+            || self.is_away_countdown()
+            || self.alarm().is_some()
+            || self.is_smoke_prompt()
     }
 
     pub fn style(&self) -> BubbleStyle {
@@ -502,7 +516,8 @@ pub struct CompanionState {
     pub last_typing_cpm: f32,
     pub last_typing_at: Option<Instant>,
     pub bubble_hovered: bool,
-    pub bubbles_paused_rem: Vec<(usize, Duration)>,
+    pub next_bubble_uid: u64,
+    pub bubbles_paused_rem: Vec<(u64, Duration)>,
     pub cursor_local: Option<(f32, f32)>,
     pub last_wa: MonitorWorkArea,
     pub dragging: bool,
@@ -522,6 +537,7 @@ pub struct CompanionState {
     pub fly_impact_until: Option<Instant>,
     pub last_bounce_sfx_at: Option<Instant>,
     pub flying: bool,
+    pub punishment_flight: bool,
     pub(crate) parachute: Parachute,
     pub(crate) chute_layer: Option<PixelStage>,
     pub gravity_dropping: bool,
@@ -632,6 +648,10 @@ pub struct CompanionState {
     pub bubbles: Vec<BubbleState>,
     pub copied_bubble: Option<(usize, Instant)>,
     pub overlay_below_pet: bool,
+    pub last_top_overlay_bottom_y: Option<i32>,
+    pub smoke_timer: SmokeTimer,
+    pub smoke_break_until: Option<Instant>,
+    pub smoke_onboard_active_sec: u32,
     pub hub_open: bool,
     pub hub_tab: HubTab,
     pub hub_scroll: f32,
@@ -701,6 +721,7 @@ impl CompanionState {
             last_typing_cpm: 0.0,
             last_typing_at: None,
             bubble_hovered: false,
+            next_bubble_uid: 1,
             bubbles_paused_rem: Vec::new(),
             cursor_local: None,
             last_wa: MonitorWorkArea::default(),
@@ -721,6 +742,7 @@ impl CompanionState {
             fly_impact_until: None,
             last_bounce_sfx_at: None,
             flying: false,
+            punishment_flight: false,
             parachute: Parachute::Off,
             chute_layer: None,
             gravity_dropping: false,
@@ -843,6 +865,10 @@ impl CompanionState {
             bubbles: Vec::new(),
             copied_bubble: None,
             overlay_below_pet: false,
+            last_top_overlay_bottom_y: None,
+            smoke_timer: SmokeTimer::load(),
+            smoke_break_until: None,
+            smoke_onboard_active_sec: 0,
             hub_open: false,
             hub_tab: HubTab::Notifs,
             hub_scroll: 0.0,
@@ -916,7 +942,14 @@ impl CompanionState {
                 return;
             }
         }
-        sound::play_sound(kind, volume);
+        if matches!(kind, SoundKind::Notify) {
+            sound::play_notification_sound(
+                volume as u8,
+                &self.settings.custom_notification_sound,
+            );
+        } else {
+            sound::play_sound(kind, volume);
+        }
     }
 
     fn play_bounce_sfx(&mut self, impact_speed: f32, now: Instant) {
@@ -977,9 +1010,101 @@ impl CompanionState {
         if self.rest_timer_seconds(Instant::now()).is_some() {
             true
         } else if self.is_radial_active() {
-            self.bubbles.iter().any(|b| b.is_break || b.alarm().is_some())
+            self.bubbles.iter().any(|b| b.is_persistent_prompt())
         } else {
             !self.bubbles.is_empty()
+        }
+    }
+
+    pub fn is_effectively_asleep(&self) -> bool {
+        self.sleeping || self.settings.dnd
+    }
+
+    pub fn wearing_headphones(&self) -> bool {
+        !self.is_effectively_asleep()
+            && (self.activity.is_music
+                || self.activity.activity == "music"
+                || self.activity.activity == "gaming")
+    }
+
+    pub fn head_top_virtual_y(&self) -> i32 {
+        let base = self.compiled_skin.head_top_virtual_y(
+            achievements::equipped_in(&self.achievements, achievements::EquipSlot::Head),
+            self.wearing_headphones(),
+        );
+        let motion_lift = self.motion.anim.pose.dy.min(0.0).round() as i32;
+        let levitate_pad = if !self.is_effectively_asleep()
+            && !self.break_reminded
+            && achievements::equipped_in(&self.achievements, achievements::EquipSlot::Aura)
+                == Some("aura_levitate")
+        {
+            -7
+        } else {
+            0
+        };
+        (base + motion_lift + levitate_pad).max(4)
+    }
+
+    pub fn overlay_bottom_screen_y(&self) -> Option<i32> {
+        if self.overlay_occupies_top() {
+            self.last_top_overlay_bottom_y
+        } else {
+            None
+        }
+    }
+
+    pub fn dismiss_transient_bubbles_for_hub(&mut self) {
+        self.bubbles.retain(|b| b.is_persistent_prompt());
+    }
+
+    pub(crate) fn has_continuous_stage_vfx(&self, now: Instant) -> bool {
+        let is_asleep = self.is_effectively_asleep();
+        let has_active_aura = !is_asleep
+            && achievements::equipped_in(&self.achievements, achievements::EquipSlot::Aura).is_some();
+        let animated_mood = matches!(
+            self.mood,
+            CompanionMood::Sleepy
+                | CompanionMood::Angry
+                | CompanionMood::Dizzy
+                | CompanionMood::Thinking
+                | CompanionMood::Heart
+                | CompanionMood::Excited
+                | CompanionMood::Wink
+                | CompanionMood::Suspicious
+                | CompanionMood::Glitch
+        );
+        let audio_active = !is_asleep && self.audio_bands.iter().any(|&b| b > 0.03);
+        let smoke_active = !is_asleep && self.smoke_break_until.is_some_and(|u| now < u);
+        let cursor_eat = self.eating_cursor_until.is_some_and(|u| now < u);
+        let glitch_active = self.glitch_until.is_some_and(|u| now < u);
+        has_active_aura
+            || animated_mood
+            || audio_active
+            || smoke_active
+            || cursor_eat
+            || glitch_active
+            || (!is_asleep && self.activity.is_in_call)
+            || (!is_asleep && self.idle_scene != IdleSceneKind::None)
+            || self.active_trick.is_some()
+            || self.stuck_wall.is_some()
+            || self.flying
+            || self.parachute.visible()
+            || self.break_escalated
+            || (!is_asleep && self.activity.is_cleaning)
+            || (!is_asleep && self.activity.is_typing)
+            || (!is_asleep && (self.activity.is_music || self.activity.activity == "music"))
+    }
+
+    fn free_parachute_buffers_if_inactive(&mut self) {
+        if !self.parachute.visible() {
+            if self.chute_layer.is_some() {
+                self.chute_layer = None;
+            }
+            let normal_bytes = STAGE_W * STAGE_H * 4;
+            if self.pbgra_buf.capacity() > normal_bytes * 2 {
+                self.pbgra_buf.truncate(normal_bytes);
+                self.pbgra_buf.shrink_to(normal_bytes);
+            }
         }
     }
 
@@ -1131,10 +1256,7 @@ impl CompanionState {
     /// Returns `(cx, cy, left, top, right, bottom)` of the pet's opaque body in physical screen coordinates.
     pub fn pet_screen_bounds(&self) -> (i32, i32, i32, i32, i32, i32) {
         let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
-        let head_top_v = self.compiled_skin.head_top_virtual_y(
-            achievements::equipped_in(&self.achievements, achievements::EquipSlot::Head),
-            self.activity.is_music,
-        ) as f32;
+        let head_top_v = self.head_top_virtual_y() as f32;
         let foot_v = self.compiled_skin.foot_floor_virtual_y() as f32;
         let l = self.win_x
             + (lay.pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_left as f32) * lay.px_scale).round() as i32;
@@ -1145,12 +1267,20 @@ impl CompanionState {
         ((l + r) / 2, (t + b) / 2, l, t, r, b)
     }
 
+    fn alloc_bubble_id(&mut self) -> u64 {
+        let id = self.next_bubble_uid.max(1);
+        self.next_bubble_uid = id.wrapping_add(1).max(1);
+        id
+    }
+
     pub fn show_bubble(&mut self, mut bubble: BubbleState) {
         if self.strike_until.map(|t| Instant::now() < t).unwrap_or(false)
-            && !bubble.is_break
-            && bubble.alarm().is_none()
+            && !bubble.is_persistent_prompt()
         {
             return;
+        }
+        if bubble.id == 0 {
+            bubble.id = self.alloc_bubble_id();
         }
         self.hub_open = false;
         let words = bubble.text.split_whitespace().count();
@@ -1203,7 +1333,8 @@ impl CompanionState {
     }
 
     pub fn clear_bubble(&mut self) {
-        self.bubbles.retain(|b| !self.settings.dnd && b.alarm().is_some());
+        self.bubbles
+            .retain(|b| !self.settings.dnd && b.is_persistent_prompt());
         self.copied_bubble = None;
         self.bubbles_paused_rem.clear();
         self.pending_trash_files.clear();
@@ -1240,7 +1371,8 @@ impl CompanionState {
     pub fn is_mini_player_visible(&self) -> bool {
         !self.hub_open
             && !self.has_visible_bubbles()
-            && (self.hovered_pet || self.hovered_ui || self.hovered_radial || self.radial_bridge)
+            && !self.is_radial_active()
+            && (self.hovered_pet || self.hovered_ui)
             && self.settings.mini_player_enabled
             && self.activity.has_media_session
             && !self.sleeping
@@ -1301,7 +1433,7 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
                 expires_at: Some(Instant::now() + Duration::from_secs(8)),
-                is_break: false,
+                id: 0, is_break: false,
             });
             return;
         }
@@ -1336,7 +1468,7 @@ impl CompanionState {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: Some(Instant::now() + Duration::from_secs(5)),
-            is_break: false,
+            id: 0, is_break: false,
         });
     }
 
@@ -1378,10 +1510,12 @@ impl CompanionState {
 
     pub(crate) fn cancel_flight(&mut self) {
         self.flying = false;
+        self.punishment_flight = false;
         self.parachute = Parachute::Off;
         self.fly_vx = 0.;
         self.fly_vy = 0.;
         self.fly_impact_until = None;
+        self.free_parachute_buffers_if_inactive();
     }
 
     /// Launch a throw or gravity drop when docked to the taskbar.
@@ -1453,7 +1587,20 @@ impl CompanionState {
                 let skin_changed = new_s.active_skin_id != self.settings.active_skin_id;
                 let scale_changed = (new_s.scale - self.settings.scale).abs() > 0.001;
                 let dock_turned_on = new_s.dock_to_taskbar && !self.settings.dock_to_taskbar;
+                let smoke_changed = new_s.smoke_timer_enabled != self.settings.smoke_timer_enabled
+                    || new_s.smoke_daily_limit != self.settings.smoke_daily_limit
+                    || new_s.smoke_wake_hour != self.settings.smoke_wake_hour
+                    || new_s.smoke_sleep_hour != self.settings.smoke_sleep_hour;
                 self.settings = new_s;
+                if smoke_changed {
+                    self.smoke_timer.recalculate_for_settings(
+                        chrono::Local::now(),
+                        self.settings.smoke_timer_enabled,
+                        self.settings.smoke_daily_limit,
+                        self.settings.smoke_wake_hour,
+                        self.settings.smoke_sleep_hour,
+                    );
+                }
                 if skin_changed {
                     self.reload_skin();
                     if !is_builtin_skin(&self.settings.active_skin_id) {
@@ -1528,7 +1675,7 @@ impl CompanionState {
                         click_open_settings_tab: None,
                         click_open_hub_tab: None,
                         expires_at: Some(now + Duration::from_secs(3)),
-                        is_break: false,
+                        id: 0, is_break: false,
                     });
                 }
                 self.needs_redraw = true;
@@ -1569,7 +1716,7 @@ impl CompanionState {
                         click_open_settings_tab: None,
                         click_open_hub_tab: None,
                         expires_at: Some(now + Duration::from_secs(6)),
-                        is_break: false,
+                        id: 0, is_break: false,
                     });
                 }
             }
@@ -1640,7 +1787,7 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(3)),
-                    is_break: false,
+                    id: 0, is_break: false,
                 });
             }
             AppEvent::ToggleAwayBreak => {
@@ -1693,7 +1840,7 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(4)),
-                    is_break: false,
+                    id: 0, is_break: false,
                 });
             }
             AppEvent::FileFeedback(text, success) => {
@@ -1711,7 +1858,7 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(6)),
-                    is_break: false,
+                    id: 0, is_break: false,
                 });
             }
             AppEvent::FilesDropped(paths) | AppEvent::ConfirmTrash(paths) => {
@@ -1748,9 +1895,24 @@ impl CompanionState {
                         click_open_settings_tab: Some("updates".to_string()),
                         click_open_hub_tab: None,
                         expires_at: Some(now + Duration::from_secs(18)),
-                        is_break: false,
+                        id: 0, is_break: false,
                     });
                 }
+            }
+            AppEvent::SmokeLogOffSchedule => {
+                self.log_smoke_off_schedule();
+            }
+            AppEvent::SmokePromptTrigger => {
+                self.settings.smoke_prompt_answered = false;
+                let _ = storage::save_settings_file(&self.settings);
+                self.bus.send(AppEvent::SmokeStateChanged);
+                self.show_smoke_onboarding_bubble();
+            }
+            AppEvent::SmokeStateChanged => {
+                self.needs_redraw = true;
+            }
+            AppEvent::CopyDailyCard => {
+                self.copy_daily_wrapped_card();
             }
             AppEvent::OpenSettings(_)
             | AppEvent::TakeScreenshot { .. }
@@ -1816,7 +1978,7 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
                 expires_at: Some(now + Duration::from_secs(5)),
-                is_break: false,
+                id: 0, is_break: false,
             });
             self.last_activity_remark = now;
             return;
@@ -1922,7 +2084,7 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
                 expires_at: Some(now + Duration::from_secs(5)),
-                is_break: false,
+                id: 0, is_break: false,
             });
         }
         self.needs_redraw = true;
@@ -1954,7 +2116,7 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: Some(HubTab::Typing),
                 expires_at: Some(Instant::now() + Duration::from_secs(6)),
-                is_break: false,
+                id: 0, is_break: false,
             });
         }
     }
@@ -2045,7 +2207,7 @@ impl CompanionState {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: Some(now + Duration::from_secs(self.settings.notification_duration_sec.clamp(2, 30) as u64)),
-            is_break: false,
+            id: 0, is_break: false,
         });
     }
 
@@ -2228,7 +2390,7 @@ impl CompanionState {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: Some(now + Duration::from_secs(5)),
-            is_break: false,
+            id: 0, is_break: false,
         });
     }
 
@@ -2313,7 +2475,7 @@ impl CompanionState {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: Some(now + Duration::from_secs(5)),
-            is_break: false,
+            id: 0, is_break: false,
         });
     }
 
@@ -2377,7 +2539,7 @@ impl CompanionState {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: Some(Instant::now() + Duration::from_secs(15)),
-            is_break: false,
+            id: 0, is_break: false,
         });
     }
 
@@ -2387,9 +2549,30 @@ impl CompanionState {
         }
         let now = Instant::now();
         let lang = self.lang();
-        // Check if single .json skin file
+        // Check if single .json skin file or .png Pixel Pal Skin Trading Card
         if paths.len() == 1 {
             if let Some(ext) = paths[0].extension().and_then(|e| e.to_str()) {
+                if ext.eq_ignore_ascii_case("png") {
+                    if let Ok(meta) = std::fs::metadata(&paths[0]) {
+                        if meta.is_file() && meta.len() <= 16 * 1024 * 1024 {
+                            if let Ok(bytes) = std::fs::read(&paths[0]) {
+                                if let Some(raw) = extract_skin_json_from_png(&bytes) {
+                                    let val = validate_skin_json(&raw);
+                                    if val.valid {
+                                        if let Some(skin) = val.skin {
+                                            self.apply_dropped_skin(
+                                                &skin.id,
+                                                &skin.name,
+                                                &val.cleaned_json,
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if ext.eq_ignore_ascii_case("json") {
                     if let Ok(raw) = std::fs::read_to_string(&paths[0]) {
                         let val = validate_skin_json(&raw);
@@ -2417,7 +2600,7 @@ impl CompanionState {
                                 click_open_settings_tab: None,
                                 click_open_hub_tab: None,
                                 expires_at: Some(now + Duration::from_secs(5)),
-                                is_break: false,
+                                id: 0, is_break: false,
                             });
                             return;
                         }
@@ -2479,7 +2662,7 @@ impl CompanionState {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: Some(now + Duration::from_secs(15)),
-            is_break: false,
+            id: 0, is_break: false,
         });
     }
 
@@ -2544,7 +2727,7 @@ impl CompanionState {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: None,
-            is_break: true,
+            id: 0, is_break: true,
         });
     }
 
@@ -2608,7 +2791,7 @@ impl CompanionState {
                 click_open_settings_tab: Some("achievements".to_string()),
                 click_open_hub_tab: None,
                 expires_at: Some(Instant::now() + Duration::from_secs(12)),
-                is_break: false,
+                id: 0, is_break: false,
             });
         } else {
             let count = notices.len();
@@ -2629,7 +2812,7 @@ impl CompanionState {
                 click_open_settings_tab: Some("achievements".to_string()),
                 click_open_hub_tab: None,
                 expires_at: Some(Instant::now() + Duration::from_secs(12)),
-                is_break: false,
+                id: 0, is_break: false,
             });
         }
     }
@@ -2725,14 +2908,32 @@ impl CompanionState {
             }
         }
 
+        if self.strike_until.is_some_and(|t| now >= t) {
+            self.strike_until = None;
+            self.needs_redraw = true;
+        }
+        if self.smoke_break_until.is_some_and(|t| now >= t) {
+            self.smoke_break_until = None;
+            self.needs_redraw = true;
+        }
         if let Some(until) = self.punish_end {
             if now >= until {
                 self.punish_end = None;
                 if self.temp_scale.is_some() {
+                    let old_w = self.win_w;
+                    let old_h = self.win_h;
                     self.temp_scale = None;
                     let (nw, nh) = compute_main_window_size(self.effective_scale(), self.dpi_scale);
+                    self.win_x += (old_w - nw) / 2;
+                    self.win_y += old_h - nh;
                     self.win_w = nw;
                     self.win_h = nh;
+                    let (min_x, max_x, min_y, max_y) = self.drag_bounds(wa);
+                    self.win_x = self.win_x.clamp(min_x, max_x);
+                    self.win_y = self.win_y.clamp(min_y, max_y);
+                    if self.settings.dock_to_taskbar && self.stuck_wall.is_none() {
+                        self.snap_to_taskbar(wa);
+                    }
                     pos_changed = true;
                 }
                 self.needs_redraw = true;
@@ -2759,19 +2960,22 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(4)),
-                    is_break: false,
+                    id: 0, is_break: false,
                 });
             }
         }
 
-        // 3. Gaze tracking toward cursor
+        let dt = now.duration_since(self.last_tick_at).as_secs_f32().clamp(0.004, 0.05);
+        self.last_tick_at = now;
+
+        // 3. Gaze tracking toward cursor (DPI-normalized & frame-rate independent)
         if self.settings.follow_cursor && !self.sleeping && !self.settings.dnd {
             let pet_cx = self.win_x + self.win_w / 2;
             let pet_cy = self.win_y + self.win_h - (PET_BASE_H * self.effective_scale() as f32 * self.dpi_scale * 0.5) as i32;
             let dx = (cursor_pos.0 - pet_cx) as f32;
             let dy = (cursor_pos.1 - pet_cy) as f32;
             let dist = dx.hypot(dy).max(1.0);
-            let norm = (dist / 220.0).min(1.0);
+            let norm = (dist / (220.0 * self.dpi_scale.max(1.0))).min(1.0);
             self.target_gaze_x = (dx / dist) * norm;
             self.target_gaze_y = (dy / dist) * norm;
         } else {
@@ -2781,8 +2985,9 @@ impl CompanionState {
         let gx_diff = self.target_gaze_x - self.gaze_x;
         let gy_diff = self.target_gaze_y - self.gaze_y;
         if gx_diff.abs() > 0.01 || gy_diff.abs() > 0.01 {
-            self.gaze_x += gx_diff * 0.25;
-            self.gaze_y += gy_diff * 0.25;
+            let gaze_alpha = 1.0 - (-12.0 * dt).exp();
+            self.gaze_x += gx_diff * gaze_alpha;
+            self.gaze_y += gy_diff * gaze_alpha;
             self.needs_redraw = true;
         }
 
@@ -2820,24 +3025,40 @@ impl CompanionState {
             }
         }
 
-        // 6. Prop 2-frame animation flip (~400ms)
+        // 6. Prop 2-frame animation flip (~400ms) — only mark dirty if an activity prop is visible
         if now.duration_since(self.last_anim_flip) >= Duration::from_millis(380) {
             self.last_anim_flip = now;
             self.anim_frame = self.anim_frame.wrapping_add(1);
-            self.needs_redraw = true;
+            let prop_visible = !self.is_effectively_asleep()
+                && (self.activity.is_cleaning
+                    || self.activity.is_typing
+                    || self.activity.is_watching
+                    || self.watcher_status.active
+                    || matches!(
+                        self.activity.activity.as_str(),
+                        "cleaning"
+                            | "gaming"
+                            | "watching"
+                            | "coding"
+                            | "vibecoding"
+                            | "typing"
+                            | "chatting"
+                            | "reading"
+                    ));
+            if prop_visible {
+                self.needs_redraw = true;
+            }
         }
 
-        // 7. Audio beat bounce decay
+        // 7. Audio beat bounce decay (frame-rate independent)
         if self.beat_bounce > 0.05 {
-            self.beat_bounce *= 0.78;
+            self.beat_bounce *= (-9.0 * dt).exp();
             self.needs_redraw = true;
         } else {
             self.beat_bounce = 0.0;
         }
 
         // 8. Gravity hop, whole-pixel bobbing, shake, particles & all 8 idle mini-scenes (1-to-1 with companion.ts)
-        let dt = now.duration_since(self.last_tick_at).as_secs_f32().clamp(0.004, 0.05);
-        self.last_tick_at = now;
         let t = now.duration_since(self.start_time).as_secs_f32();
         let now_ms = now.duration_since(self.start_time).as_millis() as u64;
         let is_asleep = self.sleeping || self.settings.dnd;
@@ -3197,8 +3418,9 @@ impl CompanionState {
 
         // 9. Throw physics and gravity docking.
         self.parachute.fold(dt);
+        self.free_parachute_buffers_if_inactive();
         if self.flying {
-            if !self.settings.dock_to_taskbar {
+            if !self.settings.dock_to_taskbar && !self.punishment_flight {
                 self.cancel_flight();
             } else {
                 let d = self.dpi_scale.max(1.0);
@@ -3323,11 +3545,13 @@ impl CompanionState {
 
                     if on_floor && self.fly_vy.abs() < 1.0 && self.fly_vx.abs() < 18.0 * d {
                         self.flying = false;
+                        self.punishment_flight = false;
                         self.fly_vx = 0.0;
                         self.fly_vy = 0.0;
                         self.fly_impact_until = None;
                         self.win_y = floor_y.round() as i32;
                         self.save_position();
+                        self.free_parachute_buffers_if_inactive();
                     }
                     pos_changed = true;
                     self.needs_redraw = true;
@@ -3559,7 +3783,7 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
                 expires_at: None,
-                is_break: false,
+                id: 0, is_break: false,
             });
         }
         self.needs_redraw = true;
@@ -3595,7 +3819,7 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
                 expires_at: Some(now + Duration::from_secs(3)),
-                is_break: false,
+                id: 0, is_break: false,
             });
             self.needs_redraw = true;
             self.hud_needs_redraw = true;
@@ -3723,7 +3947,7 @@ impl CompanionState {
                             click_open_settings_tab: None,
                             click_open_hub_tab: None,
                             expires_at: Some(now + Duration::from_secs(6)),
-                            is_break: false,
+                            id: 0, is_break: false,
                         });
                     }
                 } else {
@@ -3753,7 +3977,7 @@ impl CompanionState {
                             click_open_settings_tab: None,
                             click_open_hub_tab: None,
                             expires_at: Some(now + Duration::from_secs(6)),
-                            is_break: false,
+                            id: 0, is_break: false,
                         });
                     }
                 }
@@ -3786,7 +4010,7 @@ impl CompanionState {
                         click_open_settings_tab: None,
                         click_open_hub_tab: None,
                         expires_at: Some(now + Duration::from_secs(5)),
-                        is_break: false,
+                        id: 0, is_break: false,
                     });
                 }
             }
@@ -3819,7 +4043,7 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(5)),
-                    is_break: false,
+                    id: 0, is_break: false,
                 });
             }
 
@@ -3852,6 +4076,38 @@ impl CompanionState {
         }
 
         self.flush_pending_achievements();
+
+        // Smoke Timer onboarding (~60s calm active desktop presence) & scheduled smoke-break permissions
+        let smoke_quiet = self.settings.dnd
+            || self.activity.is_in_call
+            || self.fullscreen
+            || self.activity.activity == "gaming"
+            || self.is_menu_open();
+        if !self.settings.smoke_prompt_answered && !self.settings.smoke_timer_enabled {
+            let calm_active = idle_sec < 60
+                && !smoke_quiet
+                && !self.sleeping
+                && !self.is_desktop_hidden()
+                && !self.bubbles.iter().any(|b| b.is_persistent_prompt());
+            if calm_active {
+                self.smoke_onboard_active_sec = self.smoke_onboard_active_sec.saturating_add(1);
+                if self.smoke_onboard_active_sec >= 60 && self.bubbles.is_empty() && self.greeted {
+                    self.show_smoke_onboarding_bubble();
+                }
+            }
+        } else if self.settings.smoke_timer_enabled
+            && !smoke_quiet
+            && !self.bubbles.iter().any(|b| b.is_smoke_prompt())
+            && self.smoke_timer.is_due(
+                chrono::Local::now(),
+                true,
+                self.settings.smoke_daily_limit,
+                self.settings.smoke_wake_hour,
+                self.settings.smoke_sleep_hour,
+            )
+        {
+            self.show_smoke_permission_bubble();
+        }
 
         // Daily summary check
         if self.can_speak()
@@ -3891,13 +4147,17 @@ impl CompanionState {
                 text,
                 color_swatch: None,
                 accent_border: Some(ColorF::rgb(56, 189, 248)),
-                actions: Vec::new(),
+                actions: vec![BubbleActionBtn {
+                    id: "share_daily_card".to_string(),
+                    label: i18n::tr(lang, "Чек дня", "Daily Card").to_string(),
+                    primary: true,
+                }],
                 copyable_text: None,
                 click_notif: None,
                 click_open_settings_tab: None,
                 click_open_hub_tab: Some(HubTab::Stats),
                 expires_at: Some(now + Duration::from_secs(14)),
-                is_break: false,
+                id: 0, is_break: false,
             });
         }
 
@@ -3928,7 +4188,7 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
                 expires_at: Some(now + Duration::from_secs(7)),
-                is_break: false,
+                id: 0, is_break: false,
             });
         }
     }
@@ -3964,7 +4224,8 @@ impl CompanionState {
             return;
         }
         let lang = self.lang();
-        achievements::record_poke(&mut self.achievements, &local_date_key());
+        let newly_poke = achievements::record_poke(&mut self.achievements, &local_date_key());
+        self.handle_achievement_unlocks(newly_poke);
         self.idle_scene = IdleSceneKind::None;
         self.play_sfx(SoundKind::Click);
         self.poke_times.push_back(now);
@@ -4017,7 +4278,7 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
                 expires_at: Some(now + Duration::from_secs(3)),
-                is_break: false,
+                id: 0, is_break: false,
             });
             self.needs_redraw = true;
             return;
@@ -4066,7 +4327,7 @@ impl CompanionState {
                 click_open_settings_tab: None,
                 click_open_hub_tab: None,
                 expires_at: Some(now + Duration::from_secs(3)),
-                is_break: false,
+                id: 0, is_break: false,
             });
         }
     }
@@ -4113,19 +4374,25 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(4)),
-                    is_break: false,
+                    id: 0, is_break: false,
                 });
             }
             1 => {
                 // runaway
-                let target_x = if self.win_x < wa.work.x + wa.work.w / 2 {
-                    wa.work.x + wa.work.w - self.win_w - 40
+                let d = self.dpi_scale.max(1.0);
+                let dir = if self.win_x < wa.work.x + wa.work.w / 2 {
+                    1.0f32
                 } else {
-                    wa.work.x + 40
+                    -1.0f32
                 };
-                self.fly_vx = ((target_x - self.win_x) as f32 / 14.0).clamp(-45.0, 45.0);
-                self.fly_vy = -18.0;
+                self.fly_x = self.win_x as f32;
+                self.fly_y = self.win_y as f32;
+                self.fly_vx = dir * (320.0 + (i18n::rand_u64() % 201) as f32) * d;
+                self.fly_vy = -480.0 * d;
+                self.fly_bounces = 0;
+                self.fly_impact_until = None;
                 self.flying = true;
+                self.punishment_flight = true;
                 self.set_mood(CompanionMood::Angry, 3500);
                 self.show_bubble(BubbleState {
                     badge: i18n::tr(lang, "Возмездие!", "Payback!").to_string(),
@@ -4144,15 +4411,25 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(4)),
-                    is_break: false,
+                    id: 0, is_break: false,
                 });
             }
             2 => {
                 // tiny
+                let old_w = self.win_w;
+                let old_h = self.win_h;
                 self.temp_scale = Some(0.5);
                 let (nw, nh) = compute_main_window_size(0.5, self.dpi_scale);
+                self.win_x += (old_w - nw) / 2;
+                self.win_y += old_h - nh;
                 self.win_w = nw;
                 self.win_h = nh;
+                let (min_x, max_x, min_y, max_y) = self.drag_bounds(wa);
+                self.win_x = self.win_x.clamp(min_x, max_x);
+                self.win_y = self.win_y.clamp(min_y, max_y);
+                if self.settings.dock_to_taskbar && self.stuck_wall.is_none() {
+                    self.snap_to_taskbar(wa);
+                }
                 self.punish_end = Some(now + Duration::from_secs(6));
                 self.set_mood(CompanionMood::Smug, 6000);
                 self.show_bubble(BubbleState {
@@ -4172,7 +4449,7 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(5)),
-                    is_break: false,
+                    id: 0, is_break: false,
                 });
             }
             3 => {
@@ -4196,13 +4473,14 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(5)),
-                    is_break: false,
+                    id: 0, is_break: false,
                 });
             }
             4 => {
                 // strike
                 self.strike_until = Some(now + Duration::from_secs(10));
                 self.set_mood(CompanionMood::Bored, 10_000);
+                let strike_id = self.alloc_bubble_id();
                 self.bubbles.insert(0, BubbleState {
                     badge: i18n::tr(lang, "Возмездие!", "Payback!").to_string(),
                     title: String::new(),
@@ -4220,7 +4498,7 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(5)),
-                    is_break: false,
+                    id: strike_id, is_break: false,
                 });
                 if self.bubbles.len() > 4 {
                     self.trim_bubbles();
@@ -4248,7 +4526,7 @@ impl CompanionState {
                     click_open_settings_tab: None,
                     click_open_hub_tab: None,
                     expires_at: Some(now + Duration::from_secs(5)),
-                    is_break: false,
+                    id: 0, is_break: false,
                 });
             }
         }
@@ -4263,17 +4541,23 @@ impl CompanionState {
         let now = Instant::now();
         if hovered {
             self.bubbles_paused_rem.clear();
-            for (idx, b) in self.bubbles.iter_mut().enumerate() {
-                if let Some(exp) = b.expires_at.take() {
+            for i in 0..self.bubbles.len() {
+                if self.bubbles[i].id == 0 {
+                    let uid = self.alloc_bubble_id();
+                    self.bubbles[i].id = uid;
+                }
+                if let Some(exp) = self.bubbles[i].expires_at.take() {
                     self.bubbles_paused_rem
-                        .push((idx, exp.saturating_duration_since(now)));
+                        .push((self.bubbles[i].id, exp.saturating_duration_since(now)));
                 }
             }
         } else {
             let paused = std::mem::take(&mut self.bubbles_paused_rem);
-            for (idx, rem) in paused {
-                if let Some(b) = self.bubbles.get_mut(idx) {
-                    let resume = rem.min(Duration::from_millis(2200)).max(Duration::from_millis(400));
+            for (bid, rem) in paused {
+                if let Some(b) = self.bubbles.iter_mut().find(|b| b.id == bid) {
+                    let resume = rem
+                        .min(Duration::from_millis(2200))
+                        .max(Duration::from_millis(400));
                     b.expires_at = Some(now + resume);
                 }
             }
@@ -4329,6 +4613,9 @@ impl CompanionState {
                 }
             }
             HitAction::BubbleAction(idx, id) if id.starts_with("alarm:") => self.alarm_action(idx, &id),
+            HitAction::BubbleAction(idx, id) if id.starts_with("smoke:") => {
+                self.handle_smoke_action(idx, &id);
+            }
             HitAction::BubbleAction(b_idx, id) if id.starts_with("ach_equip:") => {
                 let item_id = &id["ach_equip:".len()..];
                 let newly = achievements::equip_item(&mut self.achievements, item_id);
@@ -4341,6 +4628,10 @@ impl CompanionState {
             HitAction::BubbleAction(b_idx, id) => match id.as_str() {
                 "ach_later" => {
                     self.clear_bubble_at(b_idx);
+                }
+                "share_daily_card" => {
+                    self.clear_bubble_at(b_idx);
+                    self.copy_daily_wrapped_card();
                 }
                 "break_done" => {
                     // Clicking "Я ушёл" on the break reminder starts the N-second grace countdown
@@ -4379,7 +4670,7 @@ impl CompanionState {
                         click_open_settings_tab: None,
                         click_open_hub_tab: None,
                         expires_at: Some(now + Duration::from_secs(4)),
-                        is_break: false,
+                        id: 0, is_break: false,
                     });
                 }
                 "drop_skin_undo" => {
@@ -4429,7 +4720,7 @@ impl CompanionState {
                             click_open_settings_tab: None,
                             click_open_hub_tab: None,
                             expires_at: Some(now + Duration::from_secs(4)),
-                            is_break: false,
+                            id: 0, is_break: false,
                         });
                     } else {
                         self.clear_bubble();
@@ -4662,7 +4953,7 @@ impl CompanionState {
             },
             is_watching_task: !is_asleep && self.watcher_status.active,
             anim_frame: self.anim_frame,
-            show_headphones: !is_asleep && (self.activity.is_music || self.activity.activity == "music" || self.activity.activity == "gaming"),
+            show_headphones: self.wearing_headphones(),
             audio_bands: if is_asleep { [0.0; 5] } else { self.audio_bands },
             equipped: EquippedSlots::from_map(&self.achievements.equipped),
             aura_frozen: is_asleep || self.settings.dnd,
@@ -4705,6 +4996,7 @@ impl CompanionState {
             },
             trick_cursor_juggle: matches!(self.active_trick, Some((ClickTrick::CursorJuggle, _, _))),
             wall_stick: self.stuck_wall.map(|side| (side, self.stuck_pull)),
+            smoke_break_active: !is_asleep && self.smoke_break_until.is_some_and(|u| now < u),
         };
 
         if self.parachute.visible() {
@@ -4757,7 +5049,7 @@ impl CompanionState {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: Some(now + Duration::from_secs(4)),
-            is_break: false,
+            id: 0, is_break: false,
         });
     }
 
@@ -5083,6 +5375,7 @@ impl CompanionState {
     pub fn render_main(&mut self, ctx: &D2dContext, surf: &mut LayeredSurface) {
         self.hit_zones.clear();
         self.overlay_below_pet = false;
+        self.last_top_overlay_bottom_y = None;
         let w = surf.width as f32;
         let h = self.win_h as f32;
         let now = Instant::now();
@@ -5099,10 +5392,8 @@ impl CompanionState {
         let pet_x = lay.pet_x + offset_x;
         let pet_y = lay.pet_y;
 
-        let head_top_v = self.compiled_skin.head_top_virtual_y(
-            achievements::equipped_in(&self.achievements, achievements::EquipSlot::Head),
-            !is_asleep && (self.activity.is_music || self.activity.activity == "music" || self.activity.activity == "gaming"),
-        ) as f32;
+        let _ = is_asleep;
+        let head_top_v = self.head_top_virtual_y() as f32;
         let head_top_px = if chute.is_some() {
             (pet_y - PAD_Y as f32 * px_scale).round()
         } else {
@@ -5225,7 +5516,7 @@ impl CompanionState {
                 .bubbles
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| !radial_active || b.is_break || b.alarm().is_some())
+                .filter(|(_, b)| !radial_active || b.is_persistent_prompt())
                 .map(|(i, b)| (i, b.clone()))
                 .collect();
 
@@ -5433,6 +5724,13 @@ impl CompanionState {
             return None;
         }
         let (card_x, _) = self.overlay_x_and_max_w(win_w, card_w);
+        if !below {
+            let bot_screen = self.win_y + (card_y + card_h).round() as i32;
+            self.last_top_overlay_bottom_y = Some(
+                self.last_top_overlay_bottom_y
+                    .map_or(bot_screen, |prev| prev.max(bot_screen)),
+            );
+        }
         let card_rect = UiRect {
             x: card_x,
             y: card_y,
@@ -5658,12 +5956,17 @@ impl CompanionState {
                 .collect();
             let nat_sum: f32 = nat_ws.iter().sum::<f32>().max(1.0);
             let mut bx = card_x + pad_x;
+            let min_bw = if b.actions.len() >= 4 { 26.0 * d } else { 48.0 * d };
+            let max_right = card_x + card_w - pad_x;
             for (i, act) in b.actions.iter().enumerate() {
-                let bw = if b.actions.len() == 1 {
+                let raw_bw = if b.actions.len() == 1 {
                     total_avail
+                } else if i + 1 == b.actions.len() {
+                    (max_right - bx).max(min_bw)
                 } else {
-                    (total_avail * (nat_ws[i] / nat_sum)).floor().max(48.0 * d)
+                    (total_avail * (nat_ws[i] / nat_sum)).floor().max(min_bw)
                 };
+                let bw = raw_bw.min((max_right - bx).max(16.0 * d));
                 let r = UiRect { x: bx, y: cy, w: bw, h: bh };
                 let hov = self.is_hovered(r);
                 if act.primary {
@@ -6997,10 +7300,7 @@ impl CompanionState {
     /// Computes exact screen coordinates for the click-through HUD window above (or below) the pet's head.
     pub fn compute_hud_pos(&self, hud_w: i32, hud_h: i32, wa: MonitorWorkArea) -> (i32, i32, bool) {
         let lay = self.pet_stage_layout(self.win_w as f32, self.win_h as f32);
-        let head_top_v = self.compiled_skin.head_top_virtual_y(
-            achievements::equipped_in(&self.achievements, achievements::EquipSlot::Head),
-            self.activity.is_music,
-        ) as f32;
+        let head_top_v = self.head_top_virtual_y() as f32;
         let head_screen_y = self.win_y + (lay.pet_y + head_top_v * lay.px_scale).round() as i32;
         let foot_screen_y = self.win_y + (lay.pet_y + self.compiled_skin.foot_floor_virtual_y() as f32 * lay.px_scale).round() as i32;
 
@@ -7723,7 +8023,7 @@ mod tests {
         let bounds = comp.pet_screen_bounds();
         for side in [RadialSide::Top, RadialSide::Bottom, RadialSide::Left, RadialSide::Right] {
             let mut menu = RadialMenuState { side, side_locked: true, progress: 1.0, ..Default::default() };
-            menu.render(&ctx, &mut surf, bounds, wa, 1.25, Lang::Ru, false, false, false, false, false).unwrap();
+            menu.render(&ctx, &mut surf, bounds, wa, 1.25, Lang::Ru, false, false, false, false, false, None).unwrap();
             surf.end_draw_to_dib().unwrap();
             let center = ((bounds.0 - menu.win_x) as f32, (bounds.1 - menu.win_y) as f32);
             let screen = |x: f32, y: f32| (menu.win_x + x.round() as i32, menu.win_y + y.round() as i32);
@@ -7820,7 +8120,7 @@ mod tests {
         comp.activity.has_media_session = true;
         comp.activity.media_artist = "Apocalyptica".into();
         comp.activity.media_title = "Not Strong Enough".into();
-        comp.hovered_pet = true;
+        comp.hovered_ui = true;
 
         // Place pet near the top edge of the monitor.
         (comp.win_x, comp.win_y) = comp.wall_stick_anchor(comp.last_wa, WallStickSide::Top);
@@ -7952,7 +8252,7 @@ mod tests {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: Some(now + Duration::from_secs(10)),
-            is_break: false,
+            id: 0, is_break: false,
         });
         comp.show_bubble(BubbleState {
             badge: "Хватит сидеть!".to_string(),
@@ -7969,7 +8269,7 @@ mod tests {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: None,
-            is_break: true,
+            id: 0, is_break: true,
         });
         assert_eq!(comp.bubbles.len(), 2, "Two bubbles must stack");
         comp.render_main(&d2d, &mut surf);
@@ -8024,7 +8324,7 @@ mod tests {
         rad.hovered_action = Some(RadialAction::AwayBreak);
         let mut rad_surf = LayeredSurface::new(&d2d, 260, 260).expect("rad_surf");
         let bounds = comp.pet_screen_bounds();
-        rad.render(&d2d, &mut rad_surf, bounds, wa, 1.25, Lang::Ru, true, true, false, false, false).expect("radial render");
+        rad.render(&d2d, &mut rad_surf, bounds, wa, 1.25, Lang::Ru, true, true, false, false, false, None).expect("radial render");
         assert_eq!(rad.hits.len(), 5);
         assert!(rad.hits.iter().any(|b| b.action == RadialAction::Reminder));
         for (i, b) in rad.hits.iter().enumerate() {
@@ -8262,7 +8562,7 @@ impl BubbleState {
             click_open_settings_tab: None,
             click_open_hub_tab: None,
             expires_at: Some(Instant::now() + Duration::from_secs(8)),
-            is_break: false,
+            id: 0, is_break: false,
         }
     }
 }
@@ -8272,11 +8572,494 @@ impl CompanionState {
             if let Some(i) = self
                 .bubbles
                 .iter()
-                .rposition(|b| b.alarm().is_none() && !b.is_break)
+                .rposition(|b| !b.is_persistent_prompt())
             {
                 self.bubbles.remove(i);
             }
         }
+    }
+
+    pub fn show_smoke_onboarding_bubble(&mut self) {
+        let lang = self.lang();
+        self.bubbles.retain(|b| !b.is_smoke_prompt());
+        self.set_mood(CompanionMood::Thinking, 5000);
+        self.show_bubble(BubbleState {
+            id: 0,
+            badge: i18n::tr(lang, "Перекуры", "Smoke Timer").to_string(),
+            title: String::new(),
+            text: i18n::tr(
+                lang,
+                "Кстати, ты куришь? Могу как с перерывами выдавать разрешения на перекур в течение дня.",
+                "By the way, do you smoke? I can pace and approve your smoke breaks across the day.",
+            )
+            .to_string(),
+            color_swatch: None,
+            accent_border: Some(ColorF::rgb(56, 189, 248)),
+            actions: vec![
+                BubbleActionBtn {
+                    id: "smoke:yes".to_string(),
+                    label: i18n::tr(lang, "Да", "Yes").to_string(),
+                    primary: true,
+                },
+                BubbleActionBtn {
+                    id: "smoke:no".to_string(),
+                    label: i18n::tr(lang, "Нет", "No").to_string(),
+                    primary: false,
+                },
+            ],
+            copyable_text: None,
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: None,
+            is_break: false,
+        });
+    }
+
+    pub fn show_smoke_permission_bubble(&mut self) {
+        let lang = self.lang();
+        let limit = self.settings.smoke_daily_limit.clamp(1, 60);
+        let next_num = self.smoke_timer.data.smoked_today.saturating_add(1);
+        self.bubbles.retain(|b| !b.is_smoke_prompt());
+        self.set_mood(CompanionMood::Happy, 4000);
+        self.play_sfx(SoundKind::Reminder);
+        let text = match lang {
+            Lang::Ru => format!("Можно на перекур! ({next_num}/{limit} на сегодня)"),
+            Lang::En => format!("Smoke break allowed! ({next_num}/{limit} today)"),
+        };
+        self.show_bubble(BubbleState {
+            id: 0,
+            badge: i18n::tr(lang, "Перекур", "Smoke Break").to_string(),
+            title: String::new(),
+            text,
+            color_swatch: None,
+            accent_border: Some(ColorF::rgb(251, 191, 36)),
+            actions: vec![
+                BubbleActionBtn {
+                    id: "smoke:done".to_string(),
+                    label: i18n::tr(lang, "Покурил", "Smoked").to_string(),
+                    primary: true,
+                },
+                BubbleActionBtn {
+                    id: "smoke:delay:15".to_string(),
+                    label: i18n::tr(lang, "Потерплю +15м", "Wait +15m").to_string(),
+                    primary: false,
+                },
+                BubbleActionBtn {
+                    id: "smoke:skip".to_string(),
+                    label: i18n::tr(lang, "Пропустил!", "Skipped!").to_string(),
+                    primary: false,
+                },
+            ],
+            copyable_text: None,
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: None,
+            is_break: false,
+        });
+    }
+
+    pub fn handle_smoke_action(&mut self, b_idx: usize, id: &str) {
+        let now = Instant::now();
+        let now_dt = chrono::Local::now();
+        let lang = self.lang();
+        self.clear_bubble_at(b_idx);
+
+        if id == "smoke:no" {
+            self.settings.smoke_prompt_answered = true;
+            self.settings.smoke_timer_enabled = false;
+            let _ = storage::save_settings_file(&self.settings);
+            self.bus.send(AppEvent::SmokeStateChanged);
+            self.set_mood(CompanionMood::Happy, 4000);
+            self.show_bubble(BubbleState {
+                id: 0,
+                badge: i18n::tr(lang, "Перекуры", "Smoke Timer").to_string(),
+                title: String::new(),
+                text: i18n::tr(
+                    lang,
+                    "Отлично, лёгкие скажут спасибо!",
+                    "Awesome, your lungs thank you!",
+                )
+                .to_string(),
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(74, 222, 128)),
+                actions: Vec::new(),
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: None,
+                click_open_hub_tab: None,
+                expires_at: Some(now + Duration::from_secs(5)),
+                is_break: false,
+            });
+            return;
+        }
+
+        if id == "smoke:yes" {
+            self.settings.smoke_prompt_answered = true;
+            let _ = storage::save_settings_file(&self.settings);
+            self.bus.send(AppEvent::SmokeStateChanged);
+            self.set_mood(CompanionMood::Thinking, 4000);
+            self.show_bubble(BubbleState {
+                id: 0,
+                badge: i18n::tr(lang, "Лимит перекуров", "Daily Smoke Limit").to_string(),
+                title: String::new(),
+                text: i18n::tr(
+                    lang,
+                    "Сколько максимум раз за день разрешать покурить?",
+                    "How many smoke breaks per day max?",
+                )
+                .to_string(),
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(56, 189, 248)),
+                actions: vec![
+                    BubbleActionBtn {
+                        id: "smoke:set:5".to_string(),
+                        label: "5".to_string(),
+                        primary: false,
+                    },
+                    BubbleActionBtn {
+                        id: "smoke:set:10".to_string(),
+                        label: "10".to_string(),
+                        primary: true,
+                    },
+                    BubbleActionBtn {
+                        id: "smoke:set:15".to_string(),
+                        label: "15".to_string(),
+                        primary: false,
+                    },
+                    BubbleActionBtn {
+                        id: "smoke:custom".to_string(),
+                        label: i18n::tr(lang, "Настроить…", "Custom…").to_string(),
+                        primary: false,
+                    },
+                ],
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: None,
+                click_open_hub_tab: None,
+                expires_at: None,
+                is_break: false,
+            });
+            return;
+        }
+
+        if let Some(num_str) = id.strip_prefix("smoke:set:") {
+            let limit = num_str.parse::<u32>().unwrap_or(10).clamp(1, 60);
+            self.settings.smoke_prompt_answered = true;
+            self.settings.smoke_timer_enabled = true;
+            self.settings.smoke_daily_limit = limit;
+            let _ = storage::save_settings_file(&self.settings);
+            self.smoke_timer.recalculate_for_settings(
+                now_dt,
+                true,
+                limit,
+                self.settings.smoke_wake_hour,
+                self.settings.smoke_sleep_hour,
+            );
+            self.bus.send(AppEvent::SmokeStateChanged);
+            let next_str = self
+                .smoke_timer
+                .data
+                .next_due_ts
+                .map(crate::smoke_timer::format_time_hhmm)
+                .unwrap_or_else(|| "--:--".to_string());
+            let text = match lang {
+                Lang::Ru => format!("Договорились: лимит {limit}/день. Первый перекур примерно в {next_str}."),
+                Lang::En => format!("Deal: {limit}/day max. Next smoke break around {next_str}."),
+            };
+            self.set_mood(CompanionMood::Happy, 4000);
+            self.show_bubble(BubbleState {
+                id: 0,
+                badge: i18n::tr(lang, "Перекуры", "Smoke Timer").to_string(),
+                title: String::new(),
+                text,
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(56, 189, 248)),
+                actions: Vec::new(),
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: Some("breaks".to_string()),
+                click_open_hub_tab: None,
+                expires_at: Some(now + Duration::from_secs(6)),
+                is_break: false,
+            });
+            return;
+        }
+
+        if id == "smoke:custom" {
+            self.settings.smoke_prompt_answered = true;
+            self.settings.smoke_timer_enabled = true;
+            self.settings.smoke_daily_limit = 10;
+            let _ = storage::save_settings_file(&self.settings);
+            self.smoke_timer.recalculate_for_settings(
+                now_dt,
+                true,
+                10,
+                self.settings.smoke_wake_hour,
+                self.settings.smoke_sleep_hour,
+            );
+            self.bus.send(AppEvent::SmokeStateChanged);
+            self.bus.send(AppEvent::OpenSettings(Some("breaks".to_string())));
+            return;
+        }
+
+        if id == "smoke:done" {
+            let limit = self.settings.smoke_daily_limit.clamp(1, 60);
+            let snap = self.smoke_timer.record_smoked(
+                now_dt,
+                limit,
+                self.settings.smoke_wake_hour,
+                self.settings.smoke_sleep_hour,
+            );
+            self.smoke_break_until = Some(now + Duration::from_secs(20));
+            self.bus.send(AppEvent::SmokeStateChanged);
+            self.set_mood(CompanionMood::Neutral, 4000);
+            let text = if let Some(ts) = snap.next_due_ts {
+                let hhmm = crate::smoke_timer::format_time_hhmm(ts);
+                match lang {
+                    Lang::Ru => format!("Записал ({}/{limit}). Следующий перекур примерно в {hhmm}.", snap.smoked_today),
+                    Lang::En => format!("Logged ({}/{limit}). Next smoke break around {hhmm}.", snap.smoked_today),
+                }
+            } else {
+                match lang {
+                    Lang::Ru => format!("Записал ({}/{limit}). Лимит на сегодня исчерпан — держись до завтра!", snap.smoked_today),
+                    Lang::En => format!("Logged ({}/{limit}). Daily limit reached — stay strong until tomorrow!", snap.smoked_today),
+                }
+            };
+            self.show_bubble(BubbleState {
+                id: 0,
+                badge: i18n::tr(lang, "Перекур", "Smoke Break").to_string(),
+                title: String::new(),
+                text,
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(56, 189, 248)),
+                actions: Vec::new(),
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: None,
+                click_open_hub_tab: None,
+                expires_at: Some(now + Duration::from_secs(6)),
+                is_break: false,
+            });
+            return;
+        }
+
+        if let Some(mins_str) = id.strip_prefix("smoke:delay:") {
+            let mins = mins_str.parse::<u32>().unwrap_or(15).clamp(1, 180);
+            let snap = self.smoke_timer.delay_minutes(now_dt, mins);
+            self.bus.send(AppEvent::SmokeStateChanged);
+            let hhmm = snap
+                .next_due_ts
+                .map(crate::smoke_timer::format_time_hhmm)
+                .unwrap_or_else(|| "--:--".to_string());
+            self.set_mood(CompanionMood::Happy, 3500);
+            let text = match lang {
+                Lang::Ru => format!("Отличная выдержка! Отложил перекур на +{mins} мин (до {hhmm})."),
+                Lang::En => format!("Great willpower! Postponed smoke break by +{mins}m (until {hhmm})."),
+            };
+            self.show_bubble(BubbleState {
+                id: 0,
+                badge: i18n::tr(lang, "Выдержка!", "Willpower!").to_string(),
+                title: String::new(),
+                text,
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(74, 222, 128)),
+                actions: Vec::new(),
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: None,
+                click_open_hub_tab: None,
+                expires_at: Some(now + Duration::from_secs(5)),
+                is_break: false,
+            });
+            return;
+        }
+
+        if id == "smoke:skip" {
+            let limit = self.settings.smoke_daily_limit.clamp(1, 60);
+            let snap = self.smoke_timer.record_skipped(
+                now_dt,
+                limit,
+                self.settings.smoke_wake_hour,
+                self.settings.smoke_sleep_hour,
+            );
+            self.bus.send(AppEvent::SmokeStateChanged);
+            self.set_mood(CompanionMood::Excited, 4500);
+            self.trigger_hop(110.0, 1);
+            self.spawn_particle("✨", ColorF::rgb(74, 222, 128));
+            self.spawn_particle("★", ColorF::rgb(251, 191, 36));
+            let text = match lang {
+                Lang::Ru => format!(
+                    "Красава! Минус одна сигарета (сэкономлено всего: {})!",
+                    snap.total_skipped
+                ),
+                Lang::En => format!(
+                    "Awesome! One less cigarette (total skipped: {})!",
+                    snap.total_skipped
+                ),
+            };
+            self.show_bubble(BubbleState {
+                id: 0,
+                badge: i18n::tr(lang, "Победа!", "Nice!").to_string(),
+                title: String::new(),
+                text,
+                color_swatch: None,
+                accent_border: Some(ColorF::rgb(74, 222, 128)),
+                actions: Vec::new(),
+                copyable_text: None,
+                click_notif: None,
+                click_open_settings_tab: None,
+                click_open_hub_tab: None,
+                expires_at: Some(now + Duration::from_secs(6)),
+                is_break: false,
+            });
+        }
+    }
+
+    pub fn log_smoke_off_schedule(&mut self) {
+        let now = Instant::now();
+        let now_dt = chrono::Local::now();
+        let lang = self.lang();
+        let limit = self.settings.smoke_daily_limit.clamp(1, 60);
+        self.bubbles.retain(|b| !b.is_smoke_prompt());
+        let snap = self.smoke_timer.record_smoked(
+            now_dt,
+            limit,
+            self.settings.smoke_wake_hour,
+            self.settings.smoke_sleep_hour,
+        );
+        self.smoke_break_until = Some(now + Duration::from_secs(20));
+        self.bus.send(AppEvent::SmokeStateChanged);
+
+        let (mood, border, text) = if snap.smoked_today >= limit {
+            (
+                CompanionMood::Sad,
+                ColorF::rgb(248, 113, 113),
+                match lang {
+                    Lang::Ru => format!(
+                        "Записал вне графика ({}/{limit}). Дневной лимит уже достигнут — побереги себя до завтра!",
+                        snap.smoked_today
+                    ),
+                    Lang::En => format!(
+                        "Logged off-schedule ({}/{limit}). Daily limit reached — take care of yourself until tomorrow!",
+                        snap.smoked_today
+                    ),
+                },
+            )
+        } else {
+            let hhmm = snap
+                .next_due_ts
+                .map(crate::smoke_timer::format_time_hhmm)
+                .unwrap_or_else(|| "--:--".to_string());
+            (
+                CompanionMood::Neutral,
+                ColorF::rgb(251, 191, 36),
+                match lang {
+                    Lang::Ru => format!(
+                        "Записал вне графика ({}/{limit}). Растянул остаток — следующий перекур в {hhmm}.",
+                        snap.smoked_today
+                    ),
+                    Lang::En => format!(
+                        "Logged off-schedule ({}/{limit}). Stretched remaining quota — next break at {hhmm}.",
+                        snap.smoked_today
+                    ),
+                },
+            )
+        };
+        self.set_mood(mood, 4500);
+        self.show_bubble(BubbleState {
+            id: 0,
+            badge: i18n::tr(lang, "Вне графика", "Off-Schedule").to_string(),
+            title: String::new(),
+            text,
+            color_swatch: None,
+            accent_border: Some(border),
+            actions: Vec::new(),
+            copyable_text: None,
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: Some(now + Duration::from_secs(7)),
+            is_break: false,
+        });
+    }
+
+    pub fn build_daily_wrapped_input(&self) -> DailyWrappedInput {
+        let lang = self.lang();
+        let today = &self.daily_stats.data.today;
+        let date_label = crate::daily_stats::format_day_label(&today.date, lang.as_str());
+        let top_act = if self.achievements.today.vibe_sec >= 600 {
+            "vibecoding".to_string()
+        } else if self.achievements.today.music_sec >= 600 {
+            "music".to_string()
+        } else if !self.activity.activity.is_empty() && self.activity.activity != "idle" {
+            self.activity.activity.clone()
+        } else {
+            "coding".to_string()
+        };
+        DailyWrappedInput {
+            lang,
+            date_label,
+            skin_name: self.compiled_skin.skin.name.clone(),
+            work_sec: today.work_sec,
+            rest_sec: today.rest_sec,
+            breaks: today.breaks,
+            top_activity: top_act,
+            peak_cpm: today.best_cpm,
+            avg_cpm: avg_cpm(today),
+            night_work_sec: self.achievements.today.night_work_sec,
+            smoke_enabled: self.settings.smoke_timer_enabled,
+            smoke_smoked: self.smoke_timer.data.smoked_today,
+            smoke_limit: self.settings.smoke_daily_limit,
+            smoke_skipped: self.smoke_timer.data.skipped_today,
+        }
+    }
+
+    pub fn copy_daily_wrapped_card(&mut self) {
+        let now = Instant::now();
+        let lang = self.lang();
+        let input = self.build_daily_wrapped_input();
+        let equipped = EquippedSlots::from_map(&self.achievements.equipped);
+        let (bgra, w, h) = viral_cards::render_daily_wrapped_bgra(&self.compiled_skin, &equipped, &input);
+        let ok = viral_cards::copy_bgra_card_to_clipboard(&bgra, w as u32, h as u32).is_ok();
+        self.set_mood(if ok { CompanionMood::Excited } else { CompanionMood::Sad }, 3500);
+        if ok {
+            self.spawn_particle("📋", ColorF::rgb(56, 189, 248));
+            self.spawn_particle("✨", ColorF::rgb(251, 191, 36));
+        }
+        self.show_bubble(BubbleState {
+            id: 0,
+            badge: i18n::tr(lang, "Чек дня", "Pixel Wrapped").to_string(),
+            title: String::new(),
+            text: if ok {
+                i18n::tr(
+                    lang,
+                    "Чек дня скопирован в буфер — вставляй в чат или соцсети!",
+                    "Daily card copied to clipboard — paste it anywhere!",
+                )
+            } else {
+                i18n::tr(
+                    lang,
+                    "Не удалось скопировать чек дня в буфер.",
+                    "Could not copy daily card to clipboard.",
+                )
+            }
+            .to_string(),
+            color_swatch: None,
+            accent_border: Some(if ok {
+                ColorF::rgb(74, 222, 128)
+            } else {
+                ColorF::rgb(248, 113, 113)
+            }),
+            actions: Vec::new(),
+            copyable_text: None,
+            click_notif: None,
+            click_open_settings_tab: None,
+            click_open_hub_tab: None,
+            expires_at: Some(now + Duration::from_secs(5)),
+            is_break: false,
+        });
     }
     pub fn found_cursor(&mut self, p: (i32, i32)) {
         if self.settings.dnd || !self.settings.finder.reaction {
@@ -8790,4 +9573,144 @@ fn watcher_done_notifies_only_for_downloads_not_processes() {
     );
     assert_eq!(comp.bubbles.len(), 1, "Download completion must still show a bubble");
     assert!(comp.bubbles[0].text.contains("archive.zip"));
+}
+
+#[test]
+fn mini_player_hides_when_radial_is_active_and_bubble_pause_uses_unique_id() {
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    settings.radial_hover_delay_ms = 250;
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+    comp.activity.has_media_session = true;
+    comp.bubbles.clear();
+
+    // Immediately after hovering pet (before radial delay): mini-player is visible
+    comp.set_hovered_pet(true);
+    assert!(!comp.is_radial_active());
+    assert!(comp.is_mini_player_visible());
+
+    // Once radial becomes active (e.g. hovered_radial or radial_bridge or delay elapsed): mini-player hides!
+    comp.hovered_radial = true;
+    assert!(comp.is_radial_active());
+    assert!(!comp.is_mini_player_visible());
+    comp.hovered_radial = false;
+    comp.radial_bridge = true;
+    assert!(comp.is_radial_active());
+    assert!(!comp.is_mini_player_visible());
+    comp.radial_bridge = false;
+    comp.set_hovered_pet(false);
+
+    // Bubble hover-pause uses unique bubble.id instead of Vec index
+    let mut b1 = BubbleState::personal("First".into());
+    b1.expires_at = Some(Instant::now() + Duration::from_secs(2));
+    let mut b2 = BubbleState::personal("Second".into());
+    b2.expires_at = Some(Instant::now() + Duration::from_secs(10));
+    comp.show_bubble(b1);
+    comp.show_bubble(b2);
+    let id_first = comp.bubbles[1].id;
+    let id_second = comp.bubbles[0].id;
+    assert_ne!(id_first, id_second);
+
+    comp.set_bubble_hovered(true);
+    // Remove bubble at index 0 while hovered (shifting indices!)
+    comp.clear_bubble_at(0);
+    assert_eq!(comp.bubbles.len(), 1);
+    assert_eq!(comp.bubbles[0].id, id_first);
+    comp.set_bubble_hovered(false);
+    assert!(comp.bubbles[0].expires_at.is_some(), "surviving bubble must still resume expiry by id");
+}
+
+#[test]
+fn strike_clears_on_expiry_runaway_works_undocked_and_poke_propagates_welcome_back() {
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    settings.dock_to_taskbar = false;
+    let mut ach = AchievementsData::default();
+    ach.stats.last_active_date = Some("2020-01-01".to_string());
+    ach.today.date = "2020-01-01".to_string();
+    let mut comp = CompanionState::new(bus, settings, ach, 1.0);
+    let area = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+    let wa = MonitorWorkArea { monitor: area, work: area };
+
+    // Expired strike_until clears automatically in tick()
+    comp.strike_until = Some(Instant::now() - Duration::from_secs(1));
+    comp.tick(wa, (500, 500), 0);
+    assert!(comp.strike_until.is_none(), "expired strike_until must clear in tick()");
+
+    // Runaway punishment flies even when dock_to_taskbar == false
+    comp.last_punish_idx = 1; // runaway
+    comp.win_x = 300;
+    comp.win_y = 400;
+    comp.trigger_punishment(wa);
+    assert!(comp.flying && comp.punishment_flight);
+    assert!(comp.fly_vx.abs() >= 300.0);
+    let start_x = comp.win_x;
+    for _ in 0..10 {
+        comp.last_tick_at = Instant::now() - Duration::from_millis(20);
+        comp.tick(wa, (500, 500), 0);
+    }
+    assert_ne!(comp.win_x, start_x, "runaway punishment must move pet even when undocked");
+
+    // record_poke propagates welcome_back secret notice
+    let mut ach2 = AchievementsData::default();
+    ach2.stats.last_active_date = Some("2025-01-01".to_string());
+    ach2.today.date = "2025-01-01".to_string();
+    let notices = achievements::record_poke(&mut ach2, "2025-01-20");
+    assert!(
+        notices.iter().any(|n| n.item_id() == "suitcase"),
+        "record_poke must propagate welcome_back secret notice"
+    );
+}
+
+#[test]
+fn smoke_timer_flow_and_png_skin_card_drop_work_end_to_end() {
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+    let area = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+    let wa = MonitorWorkArea { monitor: area, work: area };
+
+    // Trigger onboarding prompt -> Yes -> Set 5 -> Done -> Off-schedule
+    comp.handle_event(AppEvent::SmokePromptTrigger, wa);
+    assert!(comp.bubbles.iter().any(|b| b.is_smoke_prompt()));
+    assert!(comp.bubbles[0].is_persistent_prompt());
+    // Hub dismiss must preserve persistent smoke prompt
+    comp.dismiss_transient_bubbles_for_hub();
+    assert_eq!(comp.bubbles.len(), 1);
+
+    comp.handle_hit_action(HitAction::BubbleAction(0, "smoke:yes".into()));
+    assert!(comp.bubbles[0].actions.iter().any(|a| a.id == "smoke:set:5"));
+    comp.handle_hit_action(HitAction::BubbleAction(0, "smoke:set:5".into()));
+    assert!(comp.settings.smoke_timer_enabled);
+    assert_eq!(comp.settings.smoke_daily_limit, 5);
+
+    comp.show_smoke_permission_bubble();
+    comp.handle_hit_action(HitAction::BubbleAction(0, "smoke:skip".into()));
+    assert_eq!(comp.smoke_timer.data.skipped_today, 1);
+
+    comp.handle_event(AppEvent::SmokeLogOffSchedule, wa);
+    assert_eq!(comp.smoke_timer.data.smoked_today, 1);
+    assert!(comp.smoke_break_until.is_some());
+
+    // Dropping a PNG skin trading card installs & equips it and bypasses file_actions menu
+    let raw_src = include_str!("../skins/clawd.json");
+    let mut v: serde_json::Value = serde_json::from_str(raw_src).unwrap();
+    v.as_object_mut().unwrap().insert("id".into(), serde_json::json!("card-drop-test"));
+    v.as_object_mut().unwrap().insert("name".into(), serde_json::json!("Card Drop Pet"));
+    let custom_raw = v.to_string();
+    let compiled = CompiledSkin::compile(std::sync::Arc::new(
+        serde_json::from_str(&custom_raw).unwrap(),
+    ));
+    let png_bytes = viral_cards::encode_skin_trading_card_png(&custom_raw, &compiled).unwrap();
+    let card_path = storage::data_dir().unwrap().join("test_drop_card.png");
+    std::fs::write(&card_path, &png_bytes).unwrap();
+    assert!(!crate::file_actions::use_menu(&[card_path.clone()]));
+    comp.on_files_dropped(vec![card_path.clone()]);
+    assert_eq!(comp.settings.active_skin_id, "card-drop-test");
+    assert_eq!(comp.compiled_skin.skin.name, "Card Drop Pet");
+    let _ = std::fs::remove_file(&card_path);
+    let _ = storage::delete_custom_skin("card-drop-test");
 }

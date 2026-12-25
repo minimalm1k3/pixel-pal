@@ -416,6 +416,14 @@ impl Desktop {
                             self.shared.lock().unwrap().active_skin_id = id.clone();
                             settings_ui::set_active_skin(id);
                         }
+                        AppEvent::SmokeStateChanged => {
+                            let mut s = self.shared.lock().unwrap();
+                            s.smoke_timer_enabled = self.pet.settings.smoke_timer_enabled;
+                            s.smoke_prompt_answered = self.pet.settings.smoke_prompt_answered;
+                            s.smoke_daily_limit = self.pet.settings.smoke_daily_limit;
+                            s.smoke_wake_hour = self.pet.settings.smoke_wake_hour;
+                            s.smoke_sleep_hour = self.pet.settings.smoke_sleep_hour;
+                        }
                         _ => {}
                     }
                     self.pet.handle_event(other, self.area());
@@ -532,7 +540,7 @@ impl Desktop {
                     c.hovered_radial = false;
                     c.radial_bridge = false;
                     LayeredSurface::hide(2);
-                    c.bubbles.retain(|b| b.is_break);
+                    c.dismiss_transient_bubbles_for_hub();
                     c.hub_scroll = 0.;
                 }
             }
@@ -751,6 +759,7 @@ impl Desktop {
                     c.away_started_at.is_some(),
                     c.overlay_occupies_top(),
                     c.overlay_occupies_bottom(),
+                    c.overlay_bottom_screen_y(),
                 )
                 .is_ok()
             {

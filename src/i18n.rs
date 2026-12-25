@@ -34,7 +34,7 @@ pub fn pick<'a>(list: &'a [&'a str]) -> &'a str {
     list[idx]
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
     Ru,
     En,

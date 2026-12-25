@@ -1275,9 +1275,10 @@ pub fn record_typing(data: &mut AchievementsData, keys: u32, cpm: u32) -> Vec<Un
     Vec::new()
 }
 
-pub fn record_poke(data: &mut AchievementsData, date_key: &str) {
-    let _ = roll_day(data, date_key);
+pub fn record_poke(data: &mut AchievementsData, date_key: &str) -> Vec<UnlockNotice> {
+    let newly = roll_day(data, date_key);
     data.today.pokes = data.today.pokes.saturating_add(1);
+    newly
 }
 
 pub fn record_punishment(data: &mut AchievementsData, punish_id: &str) -> Vec<UnlockNotice> {

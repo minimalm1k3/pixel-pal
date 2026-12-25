@@ -211,6 +211,7 @@ impl RadialMenuState {
         away_on: bool,
         top_occupied: bool,
         bottom_occupied: bool,
+        overlay_bottom_screen_y: Option<i32>,
     ) -> Result<(), String> {
         let (pet_cx, pet_cy, pet_l, pet_t, pet_r, pet_b) = pet_bounds;
         let d = dpi.max(1.0);
@@ -305,24 +306,28 @@ impl RadialMenuState {
                 RadialSide::Left | RadialSide::Right => {
                     let dir = if self.side == RadialSide::Left { -1.0f32 } else { 1.0f32 };
                     let near_x = origin_x + dir * (pet_half_w + btn_r_base + 14.0 * d);
-                    let col_step = btn_r_base * 2.0 + 10.0 * d;
-                    let row_half = btn_r_base + 5.0 * d;
-                    // Clamp vertical center so top row stays below pet head (clears Mini-Player)
-                    // and bottom row stays above taskbar!
-                    let safe_cy = (origin_y + 6.0 * d)
-                        .clamp(min_local_y + row_half, (max_local_y - row_half).max(min_local_y + row_half));
-                    let col = i / 2; // 0 = near pet, 1 = outer column
-                    let row = i % 2; // 0 = top, 1 = bottom
-                    let tx = near_x + dir * (col as f32 * col_step);
-                    let ty = safe_cy
-                        + if i == 4 {
-                            0.
-                        } else if row == 0 {
-                            -row_half
-                        } else {
-                            row_half
-                        };
-                    (tx, ty)
+                    // Balanced 2-column staggered layout: 3 inner buttons (0, 1, 2) + 2 outer buttons (3, 4)
+                    // vertically centered so the 5th button never juts out into a 3rd column.
+                    let row_step = (btn_r_base * 2.40).ceil();
+                    let row_half = row_step * 0.5;
+                    let col_step = (btn_r_base * 2.18).ceil();
+                    let min_cy_work = min_local_y + row_step;
+                    let max_cy_work = (max_local_y - row_step).max(min_cy_work);
+                    let mut min_cy = min_cy_work;
+                    if let Some(ov_bottom_screen) = overlay_bottom_screen_y {
+                        let ov_bottom_local = (ov_bottom_screen - self.win_y) as f32;
+                        let clear_cy = ov_bottom_local + row_step + btn_r_base + 8.0 * d;
+                        min_cy = min_cy.max(clear_cy).min(max_cy_work);
+                    }
+                    let safe_cy = (origin_y + 6.0 * d).clamp(min_cy, max_cy_work);
+                    if i < 3 {
+                        let ty = safe_cy + (i as f32 - 1.0) * row_step;
+                        (near_x, ty)
+                    } else {
+                        let tx = near_x + dir * col_step;
+                        let ty = safe_cy + if i == 3 { -row_half } else { row_half };
+                        (tx, ty)
+                    }
                 }
                 RadialSide::Top | RadialSide::Bottom => {
                     let angle = (center_deg + offsets_deg[i]).to_radians();
@@ -629,4 +634,69 @@ fn rejects_stale_mouse_release() {
     menu.pressed_action = action;
     assert_eq!(menu.release(action), action);
     assert_eq!(menu.release(action), None);
+}
+
+#[test]
+fn side_layout_uses_two_columns_and_clears_persistent_overlay_above() {
+    #[cfg(windows)]
+    unsafe {
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+    }
+    let ctx = D2dContext::new().unwrap();
+    let mut surf = LayeredSurface::new(&ctx, 320, 320).unwrap();
+    let area = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+    let wa = MonitorWorkArea { monitor: area, work: area };
+    let pet_bounds = (960, 700, 900, 620, 1020, 780);
+    let overlay_bottom = 660;
+
+    for side in [RadialSide::Left, RadialSide::Right] {
+        let mut menu = RadialMenuState {
+            side,
+            side_locked: true,
+            progress: 1.0,
+            ..Default::default()
+        };
+        menu.render(
+            &ctx,
+            &mut surf,
+            pet_bounds,
+            wa,
+            1.0,
+            Lang::Ru,
+            false,
+            false,
+            false,
+            true,
+            false,
+            Some(overlay_bottom),
+        )
+        .unwrap();
+        let _ = surf.end_draw_to_dib();
+        assert_eq!(menu.hits.len(), 5);
+
+        // Distinct rounded X coordinates must be at most 2 columns (3 inner + 2 outer)
+        let mut cols: Vec<i32> = menu.hits.iter().map(|h| h.cx.round() as i32).collect();
+        cols.sort_unstable();
+        cols.dedup_by(|a, b| (*a - *b).abs() <= 2);
+        assert_eq!(cols.len(), 2, "{side:?} must lay out 5 buttons in 2 columns, got {cols:?}");
+
+        // No overlapping buttons
+        for (i, a) in menu.hits.iter().enumerate() {
+            for b in &menu.hits[..i] {
+                assert!(
+                    (a.cx - b.cx).hypot(a.cy - b.cy) >= a.radius + b.radius - 0.5,
+                    "{side:?} buttons {i} overlap"
+                );
+            }
+            // Top edge of every button must clear overlay_bottom_screen_y
+            let top_screen = menu.win_y as f32 + a.cy - 19.0;
+            assert!(
+                top_screen >= overlay_bottom as f32,
+                "{side:?} button top ({top_screen}) overlapped persistent overlay bottom ({overlay_bottom})"
+            );
+        }
+    }
 }

@@ -27,9 +27,10 @@ pub(crate) enum Action {
 pub fn use_menu(paths: &[PathBuf]) -> bool {
     !paths.is_empty()
         && !(paths.len() == 1
-            && paths[0]
+            && (paths[0]
                 .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("json")))
+                .is_some_and(|s| s.eq_ignore_ascii_case("json"))
+                || crate::skins::is_skin_card_png_path(&paths[0])))
 }
 
 pub(crate) fn options(paths: &[PathBuf], trash: bool) -> Vec<Action> {
