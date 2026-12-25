@@ -2316,6 +2316,9 @@ impl CompanionState {
                         height,
                         bgra,
                     } => self.clip_history.push_image(width, height, bgra, time_str),
+                    crate::watcher::ClipboardHistoryPayload::EncodedImage(img) => {
+                        self.clip_history.push_encoded_image(img, time_str)
+                    }
                 };
                 if changed && self.hub_open && self.hub_tab == HubTab::Clip {
                     self.needs_redraw = true;

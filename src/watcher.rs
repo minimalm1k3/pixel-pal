@@ -1,13 +1,20 @@
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+#[cfg(windows)]
+use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(windows)]
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 #[cfg(windows)]
 use windows::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE};
+#[cfg(windows)]
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, DeleteDC, GetDIBits, GetObjectW, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP, HDC, HGDIOBJ,
+};
 #[cfg(windows)]
 use windows::Win32::Media::Audio::{
     eAll, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
@@ -28,7 +35,7 @@ use windows::Win32::UI::Shell::{FOLDERID_Downloads, SHGetKnownFolderPath, KF_FLA
 #[cfg(windows)]
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, SetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 #[cfg(windows)]
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -46,21 +53,45 @@ use windows::Win32::UI::Input::{GetRawInputDeviceList, RAWINPUTDEVICELIST};
 use crate::events::{AppEvent, EventBus};
 use crate::storage::AppSettings;
 
+#[cfg(windows)]
+const CF_BITMAP: u32 = 2;
 const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
 const CF_DIBV5: u32 = 17;
 const MAX_CLIP_UTF16_UNITS: usize = 65_536;
+#[cfg(windows)]
+const MAX_CLIP_PNG_BYTES: usize = 24 * 1024 * 1024;
 
-static SELF_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
+static SELF_CLIP_SEQS: [AtomicU32; 4] = [
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+    AtomicU32::new(0),
+];
+static SELF_CLIP_IDX: AtomicUsize = AtomicUsize::new(0);
 
 /// Lets other modules mark a clipboard write as ours so the clipboard helper ignores it.
+/// Tracks the last 4 sequence numbers because `EmptyClipboard()` + `SetClipboardData()` can
+/// advance `GetClipboardSequenceNumber()` multiple times in one logical write.
 pub fn mark_self_clipboard_change(seq: u32) {
-    SELF_CLIP_SEQ.store(seq, Ordering::Relaxed);
+    if seq == 0 {
+        return;
+    }
+    if SELF_CLIP_SEQS.iter().any(|s| s.load(Ordering::Relaxed) == seq) {
+        return;
+    }
+    let slot = SELF_CLIP_IDX.fetch_add(1, Ordering::Relaxed) % SELF_CLIP_SEQS.len();
+    SELF_CLIP_SEQS[slot].store(seq, Ordering::Relaxed);
+}
+
+/// Returns `true` if `seq` matches any recently marked self-originated clipboard update.
+pub fn is_self_clipboard_seq(seq: u32) -> bool {
+    seq != 0 && SELF_CLIP_SEQS.iter().any(|s| s.load(Ordering::Relaxed) == seq)
 }
 
 /// Marks the current OS clipboard sequence number as written by Pixel Pal itself.
 pub fn mark_current_clipboard_as_self() {
-    SELF_CLIP_SEQ.store(unsafe { GetClipboardSequenceNumber() }, Ordering::Relaxed);
+    mark_self_clipboard_change(unsafe { GetClipboardSequenceNumber() });
 }
 
 /// Copy UTF-8 text to the Windows clipboard reliably without triggering our own clipboard watcher.
@@ -99,13 +130,13 @@ pub fn set_clipboard_text(text: &str) -> Result<(), String> {
             Ok(())
         })();
         // Record our sequence number BEFORE releasing the clipboard lock so the watcher
-        // thread cannot observe the new sequence number ahead of SELF_CLIP_SEQ.
+        // thread cannot observe the new sequence number ahead of SELF_CLIP_SEQS.
         if res.is_ok() {
-            SELF_CLIP_SEQ.store(GetClipboardSequenceNumber(), Ordering::Relaxed);
+            mark_self_clipboard_change(GetClipboardSequenceNumber());
         }
         let _ = CloseClipboard();
         if res.is_ok() {
-            SELF_CLIP_SEQ.store(GetClipboardSequenceNumber(), Ordering::Relaxed);
+            mark_self_clipboard_change(GetClipboardSequenceNumber());
         }
         res
     }
@@ -144,6 +175,8 @@ pub enum ClipboardHistoryPayload {
         height: u32,
         bgra: Vec<u8>,
     },
+    #[cfg_attr(not(windows), allow(dead_code))]
+    EncodedImage(crate::clip_spool::EncodedClipImage),
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -373,6 +406,8 @@ enum ClipboardSnapshot {
         height: u32,
         bgra: Option<Vec<u8>>,
     },
+    #[cfg_attr(not(windows), allow(dead_code))]
+    EncodedImage(crate::clip_spool::EncodedClipImage),
 }
 
 fn extract_masked_channel(word: u32, mask: u32) -> u8 {
@@ -599,8 +634,214 @@ fn read_dib_format_from_clipboard(format: u32) -> Option<ClipboardSnapshot> {
 }
 
 #[cfg(windows)]
+#[inline]
+fn fnv1a_step(mut h: u64, bytes: &[u8]) -> u64 {
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Streams a `"PNG"` clipboard payload row-by-row (1-row buffer <= 32 KB) to extract
+/// dimensions, incremental FNV-1a hash, and compact premultiplied BGRA thumbnail without
+/// ever allocating a full-frame BGRA buffer.
+#[cfg(windows)]
+fn encode_png_bytes_streaming(mut png_bytes: Vec<u8>) -> Option<crate::clip_spool::EncodedClipImage> {
+    if png_bytes.len() < 40 || png_bytes.len() > MAX_CLIP_PNG_BYTES {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(png_bytes.as_slice()));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let info = reader.info();
+    let w = info.width;
+    let h = info.height;
+    let (color_type, _) = reader.output_color_type();
+    if !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
+        return None;
+    }
+    if (w as u64).checked_mul(h as u64)? > 36_000_000 {
+        return None;
+    }
+    if !matches!(
+        color_type,
+        png::ColorType::Rgba
+            | png::ColorType::Rgb
+            | png::ColorType::GrayscaleAlpha
+            | png::ColorType::Grayscale
+    ) {
+        return None;
+    }
+
+    let mut thumb = crate::clip_spool::StreamingThumbBuilder::new(w, h);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = fnv1a_step(hash, &w.to_le_bytes());
+    hash = fnv1a_step(hash, &h.to_le_bytes());
+    let row_hash_step = (h / 64).max(1);
+    let mut y = 0u32;
+    while let Some(row) = reader.next_row().ok()? {
+        if y >= h {
+            break;
+        }
+        let data = row.data();
+        thumb.push_row_png(y, data, color_type);
+        if y % row_hash_step == 0 || y + 1 == h {
+            hash = fnv1a_step(hash, data);
+        }
+        y += 1;
+    }
+    if y != h {
+        return None;
+    }
+
+    let (thumb_pbgra, thumb_w, thumb_h) = thumb.finish();
+    png_bytes.shrink_to_fit();
+    Some(crate::clip_spool::EncodedClipImage {
+        width: w,
+        height: h,
+        hash,
+        png_bytes,
+        thumb_pbgra,
+        thumb_w,
+        thumb_h,
+    })
+}
+
+/// Streams a native Win32 `CF_BITMAP` (`HBITMAP`) in 64-row `GetDIBits` chunks directly into
+/// a fast RGB PNG byte vector + streaming area-box thumbnail.
+/// Never calls `GetClipboardData(CF_DIBV5 / CF_DIB)` (preventing `user32!ConvertMemHandle`
+/// from pinning a 16–33 MB synthesized DIB in process memory) and never allocates a full-frame `Vec<u8>`.
+#[cfg(windows)]
+pub fn encode_hbitmap_streaming(hbmp: HBITMAP) -> Option<crate::clip_spool::EncodedClipImage> {
+    struct OwnedDc(HDC);
+    impl Drop for OwnedDc {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                unsafe {
+                    let _ = DeleteDC(self.0);
+                }
+            }
+        }
+    }
+
+    let mut bm = BITMAP::default();
+    let got = unsafe {
+        GetObjectW(
+            HGDIOBJ(hbmp.0),
+            std::mem::size_of::<BITMAP>() as i32,
+            Some((&mut bm as *mut BITMAP).cast()),
+        )
+    };
+    if got <= 0 || bm.bmWidth <= 0 || bm.bmHeight <= 0 {
+        return None;
+    }
+    let w = bm.bmWidth as u32;
+    let h = bm.bmHeight as u32;
+    if !(16..=8192).contains(&w) || !(16..=8192).contains(&h) {
+        return None;
+    }
+    if (w as u64).checked_mul(h as u64)? > 36_000_000 {
+        return None;
+    }
+
+    let mem_dc = OwnedDc(unsafe { CreateCompatibleDC(None) });
+    if mem_dc.0.is_invalid() {
+        return None;
+    }
+
+    let wi = w as usize;
+    let chunk_rows = 64u32.min(h);
+    let mut chunk_buf = vec![0u8; (chunk_rows as usize).checked_mul(wi)?.checked_mul(4)?];
+    let mut rgb_row = vec![0u8; wi.checked_mul(3)?];
+    let mut png_bytes = Vec::new();
+    let mut thumb = crate::clip_spool::StreamingThumbBuilder::new(w, h);
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    hash = fnv1a_step(hash, &w.to_le_bytes());
+    hash = fnv1a_step(hash, &h.to_le_bytes());
+    let row_hash_step = (h / 64).max(1);
+
+    {
+        let mut enc = png::Encoder::new(&mut png_bytes, w, h);
+        enc.set_color(png::ColorType::Rgb);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        let mut writer = enc.write_header().ok()?;
+        let mut stream = writer.stream_writer_with_size(32 * 1024).ok()?;
+
+        let mut y_top = 0u32;
+        while y_top < h {
+            let cur_h = 64u32.min(h - y_top);
+            // Positive biHeight => bottom-up scanlines: top-down band [y_top .. y_top + cur_h)
+            // maps to bottom-up scanline index `start_scan = h - (y_top + cur_h)`.
+            let start_scan = h - (y_top + cur_h);
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w as i32,
+                    biHeight: h as i32,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let lines = unsafe {
+                GetDIBits(
+                    mem_dc.0,
+                    hbmp,
+                    start_scan,
+                    cur_h,
+                    Some(chunk_buf.as_mut_ptr().cast()),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                )
+            };
+            if lines != cur_h as i32 {
+                return None;
+            }
+            let row_stride = wi * 4;
+            // Reverse rows within the bottom-up chunk to emit exact top-down scanlines.
+            for r in (0..cur_h as usize).rev() {
+                let y = y_top + (cur_h - 1 - r as u32);
+                let src_row = &chunk_buf[r * row_stride..(r + 1) * row_stride];
+                for (spx, dpx) in src_row.chunks_exact(4).zip(rgb_row.chunks_exact_mut(3)) {
+                    dpx[0] = spx[2];
+                    dpx[1] = spx[1];
+                    dpx[2] = spx[0];
+                }
+                stream.write_all(&rgb_row).ok()?;
+                thumb.push_row_bgra(y, src_row, true);
+                if y % row_hash_step == 0 || y + 1 == h {
+                    hash = fnv1a_step(hash, &rgb_row);
+                }
+            }
+            y_top += cur_h;
+        }
+        stream.finish().ok()?;
+    }
+
+    drop(chunk_buf);
+    drop(rgb_row);
+    drop(mem_dc);
+    let (thumb_pbgra, thumb_w, thumb_h) = thumb.finish();
+    png_bytes.shrink_to_fit();
+    Some(crate::clip_spool::EncodedClipImage {
+        width: w,
+        height: h,
+        hash,
+        png_bytes,
+        thumb_pbgra,
+        thumb_w,
+        thumb_h,
+    })
+}
+
+#[cfg(windows)]
 fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
-    unsafe {
+    let mut deferred_png_bytes: Option<Vec<u8>> = None;
+    let snap = unsafe {
         if OpenClipboard(None).is_err() {
             return None;
         }
@@ -647,13 +888,40 @@ fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
                 }
             }
 
-            // 2. Screenshot / Bitmap image in clipboard (prefer CF_DIBV5 for alpha, fall back to CF_DIB)
-            if let Some(img) = read_dib_format_from_clipboard(CF_DIBV5) {
-                if matches!(img, ClipboardSnapshot::Image { bgra: Some(_), .. }) {
-                    return Some(img);
+            // 2. Priority 1: Registered "PNG" format — copy compact PNG bytes and stream-decode
+            //    outside the clipboard lock (ZERO CF_DIBV5 synthesis, ZERO full-frame Vec<u8>!).
+            let png_fmt = RegisterClipboardFormatW(w!("PNG"));
+            if png_fmt != 0 && IsClipboardFormatAvailable(png_fmt).is_ok() {
+                if let Ok(handle) = GetClipboardData(png_fmt) {
+                    let hmem = windows::Win32::Foundation::HGLOBAL(handle.0);
+                    let byte_size = GlobalSize(hmem);
+                    if (40..=MAX_CLIP_PNG_BYTES).contains(&byte_size) {
+                        let ptr = GlobalLock(hmem) as *const u8;
+                        if !ptr.is_null() {
+                            let slice = std::slice::from_raw_parts(ptr, byte_size);
+                            deferred_png_bytes = Some(slice.to_vec());
+                            let _ = GlobalUnlock(hmem);
+                            return None;
+                        }
+                    }
                 }
             }
+
+            // 3. Priority 2: Native CF_BITMAP (2) streamed via 64-row GetDIBits chunks directly into PNG!
+            //    Avoids user32!ConvertMemHandle synthesizing & pinning a 16–33 MB CF_DIBV5 HGLOBAL!
+            if IsClipboardFormatAvailable(CF_BITMAP).is_ok() {
+                if let Ok(handle) = GetClipboardData(CF_BITMAP) {
+                    if let Some(encoded) = encode_hbitmap_streaming(HBITMAP(handle.0)) {
+                        return Some(ClipboardSnapshot::EncodedImage(encoded));
+                    }
+                }
+            }
+
+            // 4. Priority 3: Fallback CF_DIB / CF_DIBV5 only if neither PNG nor CF_BITMAP worked.
             if let Some(img) = read_dib_format_from_clipboard(CF_DIB) {
+                return Some(img);
+            }
+            if let Some(img) = read_dib_format_from_clipboard(CF_DIBV5) {
                 return Some(img);
             }
 
@@ -661,7 +929,34 @@ fn read_clipboard_snapshot() -> Option<ClipboardSnapshot> {
         })();
         let _ = CloseClipboard();
         result
+    };
+
+    if snap.is_some() {
+        return snap;
     }
+    if let Some(png_bytes) = deferred_png_bytes {
+        if let Some(encoded) = encode_png_bytes_streaming(png_bytes) {
+            return Some(ClipboardSnapshot::EncodedImage(encoded));
+        }
+        // Malformed "PNG" format: fall back once to CF_BITMAP / CF_DIB.
+        unsafe {
+            if OpenClipboard(None).is_ok() {
+                let fallback = if IsClipboardFormatAvailable(CF_BITMAP).is_ok() {
+                    GetClipboardData(CF_BITMAP)
+                        .ok()
+                        .and_then(|h| encode_hbitmap_streaming(HBITMAP(h.0)))
+                        .map(ClipboardSnapshot::EncodedImage)
+                } else {
+                    None
+                }
+                .or_else(|| read_dib_format_from_clipboard(CF_DIB))
+                .or_else(|| read_dib_format_from_clipboard(CF_DIBV5));
+                let _ = CloseClipboard();
+                return fallback;
+            }
+        }
+    }
+    None
 }
 
 fn make_clip(
@@ -1295,6 +1590,13 @@ fn parse_clipboard_reaction(snapshot: ClipboardSnapshot) -> Option<ClipboardReac
             None,
             None,
         )),
+        ClipboardSnapshot::EncodedImage(img) => Some(make_clip(
+            "image",
+            "",
+            format!("{} × {} px", img.width, img.height),
+            None,
+            None,
+        )),
         ClipboardSnapshot::Text {
             text,
             total_chars,
@@ -1532,7 +1834,7 @@ impl BatteryMonitor {
 pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
     let _ = std::thread::Builder::new()
         .name("watcher".into())
-        .stack_size(256 * 1024)
+        .stack_size(1024 * 1024)
         .spawn(move || {
         #[cfg(windows)]
         unsafe {
@@ -1561,46 +1863,82 @@ pub fn spawn_watcher(bus: EventBus, settings: Arc<Mutex<AppSettings>>) {
             std::thread::sleep(Duration::from_millis(500));
             tick = tick.wrapping_add(1);
 
-            let (watcher_enabled, clipboard_enabled, dnd) = {
+            let (watcher_enabled, clipboard_enabled, dnd, hk_reg, hk_full) = {
                 let s = settings.lock().unwrap();
-                (s.watcher_enabled, s.clipboard_helper, s.dnd)
+                (
+                    s.watcher_enabled,
+                    s.clipboard_helper,
+                    s.dnd,
+                    s.screenshot_hotkey.clone(),
+                    s.screenshot_full_hotkey.clone(),
+                )
             };
+            #[cfg(not(windows))]
+            let _ = (&hk_reg, &hk_full);
 
             // 1. Clipboard history + optional micro-reactions (O(1) sequence check every 500ms)
             let seq = unsafe { GetClipboardSequenceNumber() };
             if seq != last_clip_seq {
                 last_clip_seq = seq;
-                if seq == SELF_CLIP_SEQ.load(Ordering::Relaxed) {
-                    // Ignore our own Copy button writes
-                } else if let Some(mut snap) = read_clipboard_snapshot() {
-                    match &mut snap {
-                        ClipboardSnapshot::Text { ref text, .. } => {
-                            let trimmed = text.trim();
-                            if !trimmed.is_empty() && detect_secret(trimmed).is_none() {
-                                bus.send(AppEvent::ClipboardHistoryAdd(
-                                    ClipboardHistoryPayload::Text(text.clone()),
-                                ));
-                            }
-                        }
-                        ClipboardSnapshot::Image {
-                            width,
-                            height,
-                            ref mut bgra,
-                        } => {
-                            if let Some(pixels) = bgra.take() {
-                                bus.send(AppEvent::ClipboardHistoryAdd(
-                                    ClipboardHistoryPayload::Image {
-                                        width: *width,
-                                        height: *height,
-                                        bgra: pixels,
-                                    },
-                                ));
-                            }
-                        }
+                if is_self_clipboard_seq(seq) {
+                    // Ignore our own Copy button writes and claimed kernel PrtSc clears
+                } else {
+                    #[cfg(windows)]
+                    if let Some(full) =
+                        crate::screenshot::try_claim_kernel_prtsc_clipboard(&hk_reg, &hk_full)
+                    {
+                        last_clip_seq = unsafe { GetClipboardSequenceNumber() };
+                        bus.send(AppEvent::TakeScreenshot { full });
+                        continue;
                     }
-                    if clipboard_enabled && !dnd {
-                        if let Some(reaction) = parse_clipboard_reaction(snap) {
-                            bus.send(AppEvent::ClipboardReaction(reaction));
+                    if let Some(mut snap) = read_clipboard_snapshot() {
+                        let reaction_snap = match &mut snap {
+                            ClipboardSnapshot::Text { ref text, .. } => {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() && detect_secret(trimmed).is_none() {
+                                    bus.send(AppEvent::ClipboardHistoryAdd(
+                                        ClipboardHistoryPayload::Text(text.clone()),
+                                    ));
+                                }
+                                Some(snap)
+                            }
+                            ClipboardSnapshot::Image {
+                                width,
+                                height,
+                                ref mut bgra,
+                            } => {
+                                if let Some(pixels) = bgra.take() {
+                                    bus.send(AppEvent::ClipboardHistoryAdd(
+                                        ClipboardHistoryPayload::Image {
+                                            width: *width,
+                                            height: *height,
+                                            bgra: pixels,
+                                        },
+                                    ));
+                                }
+                                Some(snap)
+                            }
+                            ClipboardSnapshot::EncodedImage(_) => {
+                                let ClipboardSnapshot::EncodedImage(img) = snap else {
+                                    unreachable!()
+                                };
+                                let (w, h) = (img.width, img.height);
+                                bus.send(AppEvent::ClipboardHistoryAdd(
+                                    ClipboardHistoryPayload::EncodedImage(img),
+                                ));
+                                Some(ClipboardSnapshot::Image {
+                                    width: w,
+                                    height: h,
+                                    bgra: None,
+                                })
+                            }
+                        };
+                        if clipboard_enabled && !dnd {
+                            if let Some(rs) = reaction_snap {
+                                if let Some(reaction) = parse_clipboard_reaction(rs) {
+                                    bus.send(AppEvent::ClipboardReaction(reaction));
+                                }
+                            }
                         }
                     }
                 }
@@ -1875,5 +2213,122 @@ mod dib_tests {
         let mut dib = build_header(40, 64, 64, 32, 0);
         dib.extend_from_slice(&[0u8; 100]); // far too short
         assert!(parse_dib_to_bgra(&dib).is_none());
+    }
+
+    #[test]
+    fn self_clipboard_seq_ring_tracks_multiple_consecutive_updates() {
+        let base = 777_100u32;
+        assert!(!is_self_clipboard_seq(base));
+        assert!(!is_self_clipboard_seq(base + 1));
+        mark_self_clipboard_change(base);
+        mark_self_clipboard_change(base + 1);
+        assert!(is_self_clipboard_seq(base));
+        assert!(is_self_clipboard_seq(base + 1));
+        assert!(!is_self_clipboard_seq(0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encode_hbitmap_streaming_preserves_corners_across_chunks_without_full_frame_vec() {
+        use windows::Win32::Graphics::Gdi::{CreateDIBSection, DeleteObject};
+
+        let w = 160i32;
+        let h = 150i32; // > 2 chunks of 64 rows (64 + 64 + 22)
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB section to populate known corners cleanly
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let hbmp = unsafe { CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) }
+            .expect("CreateDIBSection");
+        assert!(!bits.is_null());
+
+        // Populate 4 quadrants:
+        // top-left = Red (BGRA 0,0,255,255), top-right = Green (0,255,0,255),
+        // bottom-left = Blue (255,0,0,255), bottom-right = Yellow (0,255,255,255)
+        let slice = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, (w * h * 4) as usize) };
+        for y in 0..h {
+            for x in 0..w {
+                let off = ((y * w + x) * 4) as usize;
+                let px = match (y < h / 2, x < w / 2) {
+                    (true, true) => [0u8, 0, 255, 255],     // Red
+                    (true, false) => [0u8, 255, 0, 255],    // Green
+                    (false, true) => [255u8, 0, 0, 255],    // Blue
+                    (false, false) => [0u8, 255, 255, 255], // Yellow
+                };
+                slice[off..off + 4].copy_from_slice(&px);
+            }
+        }
+
+        let encoded = encode_hbitmap_streaming(hbmp).expect("encode_hbitmap_streaming");
+        unsafe {
+            let _ = DeleteObject(hbmp);
+        }
+
+        assert_eq!((encoded.width, encoded.height), (w as u32, h as u32));
+        assert!(encoded.thumb_w > 0 && encoded.thumb_h > 0);
+        assert!(!encoded.thumb_pbgra.is_empty());
+
+        // Check thumbnail top-left (Red) and bottom-right (Yellow)
+        let tw = encoded.thumb_w as usize;
+        let th = encoded.thumb_h as usize;
+        assert_eq!(&encoded.thumb_pbgra[0..4], &[0, 0, 255, 255], "thumb TL must be Red");
+        let t_br = ((th - 1) * tw + (tw - 1)) * 4;
+        assert_eq!(&encoded.thumb_pbgra[t_br..t_br + 4], &[0, 255, 255, 255], "thumb BR must be Yellow");
+
+        // Push into ClipSpool and decode back to BGRA
+        let mut spool = crate::clip_spool::ClipSpool::new_for_tests();
+        assert!(spool.push_encoded_image(encoded, "12:00".to_string()));
+        let (bgra, dw, dh) = spool.get_image_bgra(0).expect("get_image_bgra");
+        assert_eq!((dw, dh), (w as u32, h as u32));
+
+        let px_at = |x: usize, y: usize| -> [u8; 4] {
+            let off = (y * (w as usize) + x) * 4;
+            [bgra[off], bgra[off + 1], bgra[off + 2], bgra[off + 3]]
+        };
+        assert_eq!(px_at(0, 0), [0, 0, 255, 255], "TL must be Red");
+        assert_eq!(px_at(w as usize - 1, 0), [0, 255, 0, 255], "TR must be Green");
+        assert_eq!(px_at(0, h as usize - 1), [255, 0, 0, 255], "BL must be Blue");
+        assert_eq!(px_at(w as usize - 1, h as usize - 1), [0, 255, 255, 255], "BR must be Yellow");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn encode_png_bytes_streaming_expands_indexed_palette_png() {
+        let w = 24u32;
+        let h = 20u32;
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, w, h);
+            enc.set_color(png::ColorType::Indexed);
+            enc.set_depth(png::BitDepth::Eight);
+            // Palette entry 0 = Red (255, 0, 0), entry 1 = Green (0, 255, 0)
+            enc.set_palette(vec![255, 0, 0, 0, 255, 0]);
+            let mut writer = enc.write_header().expect("write_header");
+            let mut indices = vec![0u8; (w * h) as usize];
+            for y in (h / 2)..h {
+                for x in 0..w {
+                    indices[(y * w + x) as usize] = 1;
+                }
+            }
+            writer.write_image_data(&indices).expect("write_image_data");
+        }
+
+        let encoded = encode_png_bytes_streaming(png_bytes).expect("must accept Indexed PNG");
+        assert_eq!((encoded.width, encoded.height), (w, h));
+        assert!(encoded.thumb_w > 0 && encoded.thumb_h > 0);
+        // Top-left thumbnail pixel should be Red (BGRA 0, 0, 255, 255)
+        assert_eq!(&encoded.thumb_pbgra[0..4], &[0, 0, 255, 255]);
+        // Bottom-right thumbnail pixel should be Green (BGRA 0, 255, 0, 255)
+        let br = ((encoded.thumb_h as usize - 1) * encoded.thumb_w as usize + (encoded.thumb_w as usize - 1)) * 4;
+        assert_eq!(&encoded.thumb_pbgra[br..br + 4], &[0, 255, 0, 255]);
     }
 }

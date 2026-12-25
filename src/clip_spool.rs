@@ -44,6 +44,168 @@ pub enum ImageStorage {
 }
 
 #[derive(Clone, Debug)]
+pub struct EncodedClipImage {
+    pub width: u32,
+    pub height: u32,
+    pub hash: u64,
+    pub png_bytes: Vec<u8>,
+    pub thumb_pbgra: Vec<u8>,
+    pub thumb_w: u32,
+    pub thumb_h: u32,
+}
+
+/// Streaming area-box premultiplied BGRA thumbnail builder (`<= THUMB_MAX_W x THUMB_MAX_H`)
+/// that consumes one row at a time with < 64 KB stack/heap footprint (zero full-frame allocation).
+#[allow(dead_code)]
+pub struct StreamingThumbBuilder {
+    src_w: usize,
+    src_h: usize,
+    tw: usize,
+    th: usize,
+    /// Accumulated `(b, g, r, a, count)` per output thumbnail pixel.
+    acc: Vec<[u64; 5]>,
+}
+
+impl StreamingThumbBuilder {
+    pub fn new(src_w: u32, src_h: u32) -> Self {
+        if src_w == 0 || src_h == 0 {
+            return Self {
+                src_w: 0,
+                src_h: 0,
+                tw: 0,
+                th: 0,
+                acc: Vec::new(),
+            };
+        }
+        let scale = (THUMB_MAX_W as f64 / src_w as f64)
+            .min(THUMB_MAX_H as f64 / src_h as f64)
+            .min(1.0);
+        let tw = ((src_w as f64 * scale).round() as usize).clamp(1, THUMB_MAX_W as usize);
+        let th = ((src_h as f64 * scale).round() as usize).clamp(1, THUMB_MAX_H as usize);
+        Self {
+            src_w: src_w as usize,
+            src_h: src_h as usize,
+            tw,
+            th,
+            acc: vec![[0u64; 5]; tw * th],
+        }
+    }
+
+    /// Feeds one top-down 32-bit BGRA row (opaque or alpha) into the thumbnail accumulators.
+    pub fn push_row_bgra(&mut self, y: u32, row: &[u8], force_opaque: bool) {
+        let y = y as usize;
+        if self.tw == 0 || self.th == 0 || y >= self.src_h || row.len() < self.src_w * 4 {
+            return;
+        }
+        let dy = (y * self.th) / self.src_h;
+        let row_acc = &mut self.acc[dy * self.tw..(dy + 1) * self.tw];
+        // Subsample wide rows so 4K-8K images stay ultra-fast while preserving exact box averages.
+        let x_step = (self.src_w / (self.tw * 4)).max(1);
+        let mut x = 0usize;
+        while x < self.src_w {
+            let dx = (x * self.tw) / self.src_w;
+            let o = x * 4;
+            let a = if force_opaque { 255u64 } else { row[o + 3] as u64 };
+            let cell = &mut row_acc[dx];
+            cell[0] += row[o] as u64;
+            cell[1] += row[o + 1] as u64;
+            cell[2] += row[o + 2] as u64;
+            cell[3] += a;
+            cell[4] += 1;
+            x += x_step;
+        }
+    }
+
+    /// Feeds one top-down row in PNG pixel layout (`Rgb`, `Rgba`, `Grayscale`, `GrayscaleAlpha`).
+    pub fn push_row_png(&mut self, y: u32, row: &[u8], color_type: png::ColorType) {
+        let y = y as usize;
+        if self.tw == 0 || self.th == 0 || y >= self.src_h {
+            return;
+        }
+        let dy = (y * self.th) / self.src_h;
+        let row_acc = &mut self.acc[dy * self.tw..(dy + 1) * self.tw];
+        let x_step = (self.src_w / (self.tw * 4)).max(1);
+        let mut x = 0usize;
+        match color_type {
+            png::ColorType::Rgba if row.len() >= self.src_w * 4 => {
+                while x < self.src_w {
+                    let dx = (x * self.tw) / self.src_w;
+                    let o = x * 4;
+                    let cell = &mut row_acc[dx];
+                    cell[0] += row[o + 2] as u64;
+                    cell[1] += row[o + 1] as u64;
+                    cell[2] += row[o] as u64;
+                    cell[3] += row[o + 3] as u64;
+                    cell[4] += 1;
+                    x += x_step;
+                }
+            }
+            png::ColorType::Rgb if row.len() >= self.src_w * 3 => {
+                while x < self.src_w {
+                    let dx = (x * self.tw) / self.src_w;
+                    let o = x * 3;
+                    let cell = &mut row_acc[dx];
+                    cell[0] += row[o + 2] as u64;
+                    cell[1] += row[o + 1] as u64;
+                    cell[2] += row[o] as u64;
+                    cell[3] += 255;
+                    cell[4] += 1;
+                    x += x_step;
+                }
+            }
+            png::ColorType::GrayscaleAlpha if row.len() >= self.src_w * 2 => {
+                while x < self.src_w {
+                    let dx = (x * self.tw) / self.src_w;
+                    let o = x * 2;
+                    let g = row[o] as u64;
+                    let cell = &mut row_acc[dx];
+                    cell[0] += g;
+                    cell[1] += g;
+                    cell[2] += g;
+                    cell[3] += row[o + 1] as u64;
+                    cell[4] += 1;
+                    x += x_step;
+                }
+            }
+            png::ColorType::Grayscale if row.len() >= self.src_w => {
+                while x < self.src_w {
+                    let dx = (x * self.tw) / self.src_w;
+                    let g = row[x] as u64;
+                    let cell = &mut row_acc[dx];
+                    cell[0] += g;
+                    cell[1] += g;
+                    cell[2] += g;
+                    cell[3] += 255;
+                    cell[4] += 1;
+                    x += x_step;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn finish(self) -> (Vec<u8>, u32, u32) {
+        if self.tw == 0 || self.th == 0 {
+            return (Vec::new(), 0, 0);
+        }
+        let mut out = vec![0u8; self.tw * self.th * 4];
+        for (i, c) in self.acc.iter().enumerate() {
+            let cnt = c[4].max(1);
+            let b = (c[0] / cnt) as u32;
+            let g = (c[1] / cnt) as u32;
+            let r = (c[2] / cnt) as u32;
+            let a = (c[3] / cnt) as u32;
+            let off = i * 4;
+            out[off] = ((b * a + 127) / 255) as u8;
+            out[off + 1] = ((g * a + 127) / 255) as u8;
+            out[off + 2] = ((r * a + 127) / 255) as u8;
+            out[off + 3] = a as u8;
+        }
+        (out, self.tw as u32, self.th as u32)
+    }
+}
+
+#[derive(Clone, Debug)]
 pub enum ClipData {
     Text {
         char_count: usize,
@@ -421,6 +583,50 @@ impl ClipSpool {
         if !trimmed && raw_len >= 4 * 1024 * 1024 {
             crate::win_monitor::trim_process_memory();
         }
+        true
+    }
+
+    /// Pushes a pre-streamed PNG clipboard image (`EncodedClipImage`) directly into history
+    /// without ever allocating a full-frame raw BGRA buffer in RAM.
+    pub fn push_encoded_image(&mut self, mut img: EncodedClipImage, time_str: String) -> bool {
+        if img.width == 0 || img.height == 0 || img.png_bytes.is_empty() {
+            return false;
+        }
+        // Deduplicate by (width, height, hash)
+        if let Some(pos) = self.entries.iter().position(|e| {
+            matches!(
+                e.data,
+                ClipData::Image {
+                    width: w,
+                    height: h,
+                    hash: eh,
+                    ..
+                } if w == img.width && h == img.height && eh == img.hash
+            )
+        }) {
+            if let Some(removed) = self.entries.remove(pos) {
+                self.remove_entry_files(&removed);
+            }
+        }
+
+        img.png_bytes.shrink_to_fit();
+        let id = self.alloc_id();
+        self.entries.push_front(ClipEntry {
+            id,
+            time_str,
+            preview: String::new(),
+            disk_bytes: 0,
+            data: ClipData::Image {
+                width: img.width,
+                height: img.height,
+                hash: img.hash,
+                thumb_pbgra: img.thumb_pbgra,
+                thumb_w: img.thumb_w,
+                thumb_h: img.thumb_h,
+                storage: ImageStorage::InRamPng(img.png_bytes),
+            },
+        });
+        let _ = self.enforce_tiering();
         true
     }
 

@@ -137,6 +137,9 @@ use windows::Win32::System::Ole::{
     IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
     ReleaseStgMedium, RevokeDragDrop, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE,
 };
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE,
@@ -154,10 +157,11 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
-    VK_CONTROL, VK_ESCAPE,
+    GetCapture, GetKeyState, ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE,
+    TRACKMOUSEEVENT, VK_CONTROL, VK_ESCAPE,
 };
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 use windows::Win32::UI::Shell::{
     DragAcceptFiles, DragFinish, DragQueryFileW, Shell_NotifyIconW, HDROP, NIF_ICON, NIF_MESSAGE,
     NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
@@ -348,6 +352,7 @@ struct DeferredScreenshot {
 struct DeferredActions {
     open_panels: Vec<DeferredOpenPanel>,
     screenshot: Option<DeferredScreenshot>,
+    release_capture: bool,
 }
 
 impl DeferredActions {
@@ -356,10 +361,16 @@ impl DeferredActions {
         if other.screenshot.is_some() {
             self.screenshot = other.screenshot;
         }
+        self.release_capture |= other.release_capture;
     }
 }
 
 fn run_deferred_actions(actions: DeferredActions) {
+    if actions.release_capture {
+        unsafe {
+            let _ = ReleaseCapture();
+        }
+    }
     for p in actions.open_panels {
         settings_ui::open_or_focus(
             p.bus,
@@ -757,6 +768,7 @@ pub(super) fn run() {
         if RegisterDragDrop(main_hwnd, &drop_target).is_err() {
             DragAcceptFiles(main_hwnd, true);
         }
+        let _ = AddClipboardFormatListener(main_hwnd);
         bus.bind_hwnd(main_hwnd);
 
         let dpi = GetDpiForWindow(main_hwnd);
@@ -1501,9 +1513,9 @@ impl AppRuntime {
                             if !self.companion.is_desktop_hidden() && self.desired_remote_hidden() {
                                 self.hide_radial_immediate();
                                 if self.companion.dragging {
-                                    unsafe {
-                                        let _ = ReleaseCapture();
-                                    }
+                                    self.companion.dragging = false;
+                                    self.companion.clear_companion_click_suppress();
+                                    deferred.release_capture = true;
                                 }
                                 let pet_wa = self.companion.pet_work_area();
                                 self.companion.launch_swipe_out_to_bottom(pet_wa);
@@ -2089,6 +2101,9 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_CAPTURECHANGED | WM_CANCELMODE => {
+            if msg == WM_CAPTURECHANGED && lparam.0 == hwnd.0 as isize {
+                return LRESULT(0);
+            }
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {
@@ -2177,6 +2192,30 @@ unsafe extern "system" fn main_wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_CLIPBOARDUPDATE => {
+            let hotkeys = APP.with(|cell| {
+                let guard = cell.try_borrow().ok()?;
+                let app = guard.as_ref()?;
+                Some((
+                    app.companion.settings.screenshot_hotkey.clone(),
+                    app.companion.settings.screenshot_full_hotkey.clone(),
+                ))
+            });
+            if let Some((hk_reg, hk_full)) = hotkeys {
+                if let Some(full) = screenshot::try_claim_kernel_prtsc_clipboard(&hk_reg, &hk_full) {
+                    let mut deferred = DeferredActions::default();
+                    APP.with(|cell| {
+                        if let Ok(mut guard) = cell.try_borrow_mut() {
+                            if let Some(app) = guard.as_mut() {
+                                deferred.screenshot = app.prepare_screenshot(full);
+                            }
+                        }
+                    });
+                    run_deferred_actions(deferred);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_HOTKEY => {
             activity::shortcut_input();
             let id = wparam.0 as i32;
@@ -2217,6 +2256,7 @@ unsafe extern "system" fn main_wnd_proc(
             }
             let full = id == screenshot::HOTKEY_ID_FULL;
             if id == screenshot::HOTKEY_ID_REGION || full {
+                screenshot::note_native_screenshot_hotkey();
                 let mut deferred = DeferredActions::default();
                 APP.with(|cell| {
                     if let Ok(mut guard) = cell.try_borrow_mut() {
@@ -2394,6 +2434,7 @@ unsafe extern "system" fn main_wnd_proc(
         WM_LBUTTONDOWN => {
             let lx = loword_i16(lparam.0);
             let ly = hiword_i16(lparam.0);
+            let mut want_capture = false;
             APP.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
                     return;
@@ -2426,7 +2467,7 @@ unsafe extern "system" fn main_wnd_proc(
                         app.companion.hub_resizing = Some(dir);
                         app.companion.hub_resize_start_cursor = cur;
                         app.companion.hub_resize_start_size = (sw, sh);
-                        let _ = SetCapture(hwnd);
+                        want_capture = true;
                         app.present_main();
                         return;
                     }
@@ -2445,7 +2486,7 @@ unsafe extern "system" fn main_wnd_proc(
                         app.companion.drag_samples.clear();
                         app.companion.drag_samples.push_back((Instant::now(), cur.0, cur.1));
                         app.companion.shake_accum = 0.0;
-                        let _ = SetCapture(hwnd);
+                        want_capture = true;
                     }
                     Some(action) => {
                         if !matches!(action, HitAction::HubSettings | HitAction::HubNotifClick(_)) {
@@ -2459,6 +2500,9 @@ unsafe extern "system" fn main_wnd_proc(
                     None => {}
                 }
             });
+            if want_capture && GetCapture() != hwnd {
+                let _ = SetCapture(hwnd);
+            }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -2621,7 +2665,6 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            let _ = ReleaseCapture();
             APP.with(|cell| {
                 let Ok(mut guard) = cell.try_borrow_mut() else {
                     return;
@@ -2663,6 +2706,9 @@ unsafe extern "system" fn main_wnd_proc(
                 app.present_main();
                 app.update_hud();
             });
+            // Release capture AFTER finishing drag/poke handling: Win32 synchronously dispatches
+            // WM_CAPTURECHANGED before ReleaseCapture() returns.
+            let _ = ReleaseCapture();
             return LRESULT(0);
         }
         WM_RBUTTONDOWN => {
@@ -2772,6 +2818,7 @@ unsafe extern "system" fn main_wnd_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
+            let _ = RemoveClipboardFormatListener(hwnd);
             APP.with(|cell| {
                 if let Ok(mut guard) = cell.try_borrow_mut() {
                     if let Some(app) = guard.as_mut() {

@@ -3,22 +3,23 @@
 //! Save dialog, and Win32 RegisterHotKey global shortcuts.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use windows::core::w;
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, GetDC,
-    ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS,
-    SRCCOPY,
+    GetObjectW, ReleaseDC, SelectObject, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT,
+    DIB_RGB_COLORS, HGDIOBJ, SRCCOPY,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::Ole::CF_DIB;
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
     MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
@@ -38,6 +39,167 @@ pub const HOTKEY_ID_REGION: i32 = 1001;
 pub const HOTKEY_ID_FULL: i32 = 1002;
 
 static LAST_SAVE_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+static LAST_NATIVE_SHOT_HOTKEY_MS: AtomicU64 = AtomicU64::new(0);
+static LAST_CLAIMED_PRTSC_SEQ: AtomicU32 = AtomicU32::new(0);
+
+/// Records the tick timestamp when our own native `WM_HOTKEY` screenshot shortcut fired,
+/// so the UIPI kernel `PrtSc` clipboard detector ignores any clipboard activity within 450 ms.
+pub fn note_native_screenshot_hotkey() {
+    LAST_NATIVE_SHOT_HOTKEY_MS.store(unsafe { GetTickCount64() }, Ordering::Relaxed);
+}
+
+/// Pure signature matcher for Windows `win32kfull!xxxSnapWindow` full-virtual-screen dumps
+/// (occurs when `PrtSc` is pressed while an elevated/UIPI window such as Task Manager has focus).
+pub fn is_kernel_prtsc_clipboard_signature(
+    owner_is_null: bool,
+    formats: &[u32],
+    bmp_w: i32,
+    bmp_h: i32,
+    virt_w: i32,
+    virt_h: i32,
+) -> bool {
+    if !owner_is_null || formats.is_empty() || virt_w <= 0 || virt_h <= 0 {
+        return false;
+    }
+    // Kernel xxxSnapWindow always puts CF_BITMAP (2) first and exposes ONLY GDI bitmap/DIB formats
+    // (CF_BITMAP=2, CF_DIB=8, CF_PALETTE=9, CF_DIBV5=17) with zero app/PNG/text formats.
+    if formats[0] != 2 {
+        return false;
+    }
+    if !formats.iter().all(|&f| matches!(f, 2 | 8 | 9 | 17)) {
+        return false;
+    }
+    bmp_w == virt_w && bmp_h == virt_h
+}
+
+/// Detects and claims a UIPI-bypassed kernel `VK_SNAPSHOT` full-desktop clipboard dump
+/// (without ever calling `GetClipboardData(CF_DIB / CF_DIBV5)` so zero 16+ MB DIB synthesis
+/// happens in `user32.dll`), empties the unwanted un-cropped dump, and returns `Some(full)`.
+pub fn try_claim_kernel_prtsc_clipboard(
+    screenshot_hotkey: &str,
+    screenshot_full_hotkey: &str,
+) -> Option<bool> {
+    let reg_parsed = parse_hotkey(screenshot_hotkey);
+    let full_parsed = parse_hotkey(screenshot_full_hotkey);
+
+    let is_bare_prtsc = |p: Option<(HOT_KEY_MODIFIERS, u32)>| {
+        matches!(p, Some((m, VK_SNAPSHOT_CODE)) if m == MOD_NOREPEAT)
+    };
+    let is_ctrl_prtsc = |p: Option<(HOT_KEY_MODIFIERS, u32)>| {
+        matches!(p, Some((m, VK_SNAPSHOT_CODE)) if m == (MOD_NOREPEAT | MOD_CONTROL))
+    };
+    let is_alt_prtsc = |p: Option<(HOT_KEY_MODIFIERS, u32)>| {
+        matches!(p, Some((m, VK_SNAPSHOT_CODE)) if m.contains(MOD_ALT))
+    };
+
+    let reg_bare = is_bare_prtsc(reg_parsed);
+    let reg_ctrl = is_ctrl_prtsc(reg_parsed);
+    let full_bare = is_bare_prtsc(full_parsed);
+    let full_ctrl = is_ctrl_prtsc(full_parsed);
+    if !reg_bare && !reg_ctrl && !full_bare && !full_ctrl {
+        return None;
+    }
+
+    if crate::screenshot_ui::is_open() {
+        return None;
+    }
+
+    let now_ms = unsafe { GetTickCount64() };
+    let last_native = LAST_NATIVE_SHOT_HOTKEY_MS.load(Ordering::Relaxed);
+    if last_native != 0 && now_ms.saturating_sub(last_native) < 450 {
+        return None;
+    }
+
+    // Preserve native Alt+PrtSc active-window capture unless user explicitly bound Alt+PrtSc.
+    let alt_down = (unsafe { GetAsyncKeyState(0x12) } as u16 & 0x8000) != 0;
+    if alt_down && !is_alt_prtsc(reg_parsed) && !is_alt_prtsc(full_parsed) {
+        return None;
+    }
+
+    let ctrl_down = (unsafe { GetAsyncKeyState(0x11) } as u16 & 0x8000) != 0;
+    let target_full = if ctrl_down && full_ctrl {
+        true
+    } else if ctrl_down && reg_ctrl {
+        false
+    } else if reg_bare {
+        false
+    } else if full_bare {
+        true
+    } else {
+        return None;
+    };
+
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    if seq == 0
+        || crate::watcher::is_self_clipboard_seq(seq)
+        || LAST_CLAIMED_PRTSC_SEQ.load(Ordering::Relaxed) == seq
+    {
+        return None;
+    }
+
+    let owner_is_null = match unsafe { GetClipboardOwner() } {
+        Ok(h) => h.is_invalid(),
+        Err(_) => true,
+    };
+    if !owner_is_null {
+        return None;
+    }
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut formats = Vec::with_capacity(8);
+        let mut fmt = EnumClipboardFormats(0);
+        while fmt != 0 && formats.len() < 16 {
+            formats.push(fmt);
+            fmt = EnumClipboardFormats(fmt);
+        }
+        // Only inspect CF_BITMAP (2) via GetObjectW — NEVER call GetClipboardData(CF_DIB / CF_DIBV5)!
+        let mut matched = false;
+        if formats.first() == Some(&2) && formats.iter().all(|&f| matches!(f, 2 | 8 | 9 | 17)) {
+            if let Ok(handle) = GetClipboardData(2) {
+                let mut bm = BITMAP::default();
+                let got = GetObjectW(
+                    HGDIOBJ(handle.0),
+                    std::mem::size_of::<BITMAP>() as i32,
+                    Some((&mut bm as *mut BITMAP).cast()),
+                );
+                if got > 0 {
+                    let virt_w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+                    let virt_h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+                    matched = is_kernel_prtsc_clipboard_signature(
+                        owner_is_null,
+                        &formats,
+                        bm.bmWidth,
+                        bm.bmHeight,
+                        virt_w,
+                        virt_h,
+                    );
+                }
+            }
+        }
+
+        if !matched {
+            let _ = CloseClipboard();
+            return None;
+        }
+
+        // Atomically claim `seq` so WM_CLIPBOARDUPDATE and watcher never double-trigger.
+        if LAST_CLAIMED_PRTSC_SEQ.swap(seq, Ordering::SeqCst) == seq {
+            let _ = CloseClipboard();
+            return None;
+        }
+
+        crate::watcher::mark_self_clipboard_change(seq);
+        let _ = EmptyClipboard();
+        crate::watcher::mark_self_clipboard_change(GetClipboardSequenceNumber());
+        let _ = CloseClipboard();
+        crate::watcher::mark_self_clipboard_change(GetClipboardSequenceNumber());
+    }
+
+    Some(target_full)
+}
 
 include!("capture.rs");
 
@@ -570,6 +732,72 @@ mod tests {
         let (m4, vk4) = parse_hotkey("Alt+F10").expect("Alt+F10");
         assert_eq!(vk4, 0x79);
         assert!(m4.contains(MOD_ALT));
+    }
+
+    #[test]
+    fn kernel_prtsc_clipboard_signature_matches_only_bare_virtual_screen_bitmap() {
+        // Exact xxxSnapWindow signature: NULL owner, CF_BITMAP first, only GDI bitmap/DIB formats, virtual screen dims
+        assert!(is_kernel_prtsc_clipboard_signature(
+            true,
+            &[2, 8, 17],
+            3840,
+            1081,
+            3840,
+            1081
+        ));
+        assert!(is_kernel_prtsc_clipboard_signature(
+            true,
+            &[2, 8, 9, 17],
+            1920,
+            1080,
+            1920,
+            1080
+        ));
+
+        // Non-null owner (normal app copy) -> must NOT match
+        assert!(!is_kernel_prtsc_clipboard_signature(
+            false,
+            &[2, 8, 17],
+            3840,
+            1081,
+            3840,
+            1081
+        ));
+        // Extra "PNG" (49300) or CF_UNICODETEXT (13) format -> must NOT match
+        assert!(!is_kernel_prtsc_clipboard_signature(
+            true,
+            &[2, 8, 17, 49300],
+            3840,
+            1081,
+            3840,
+            1081
+        ));
+        assert!(!is_kernel_prtsc_clipboard_signature(
+            true,
+            &[2, 13],
+            3840,
+            1081,
+            3840,
+            1081
+        ));
+        // First format != 2 (CF_BITMAP) -> must NOT match
+        assert!(!is_kernel_prtsc_clipboard_signature(
+            true,
+            &[8, 2, 17],
+            3840,
+            1081,
+            3840,
+            1081
+        ));
+        // Window-sized Alt+PrtSc -> must NOT match
+        assert!(!is_kernel_prtsc_clipboard_signature(
+            true,
+            &[2, 8, 17],
+            900,
+            700,
+            3840,
+            1081
+        ));
     }
 }
 
