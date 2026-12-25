@@ -535,6 +535,10 @@ pub struct CompanionState {
     pub swipe_in_floor_y: Option<f32>,
     pub swipe_in_rising: bool,
     pub last_swipe_in_at: Option<Instant>,
+    pub swipe_out_active: bool,
+    pub swipe_out_exit_y: f32,
+    pub swipe_out_started_at: Option<Instant>,
+    pub pre_swipe_out_pos: Option<(i32, i32)>,
     pub(crate) parachute: Parachute,
     pub(crate) chute_layer: Option<PixelStage>,
     pub gravity_dropping: bool,
@@ -743,6 +747,10 @@ impl CompanionState {
             swipe_in_floor_y: None,
             swipe_in_rising: false,
             last_swipe_in_at: None,
+            swipe_out_active: false,
+            swipe_out_exit_y: 0.0,
+            swipe_out_started_at: None,
+            pre_swipe_out_pos: None,
             parachute: Parachute::Off,
             chute_layer: None,
             gravity_dropping: false,
@@ -1398,6 +1406,7 @@ impl CompanionState {
             && !self.user_hidden
             && !self.hidden_for_fs
             && !self.remote_hidden
+            && !self.swipe_out_active
             && !self.sleeping
             && !self.has_visible_bubbles()
             && !self.hub_open
@@ -1511,11 +1520,21 @@ impl CompanionState {
         }
     }
 
+    fn restore_pre_swipe_out_pos(&mut self) {
+        if let Some((sx, sy)) = self.pre_swipe_out_pos.take() {
+            self.win_x = sx;
+            self.win_y = sy;
+        }
+    }
+
     pub(crate) fn cancel_flight(&mut self) {
         self.flying = false;
         self.punishment_flight = false;
         self.swipe_in_floor_y = None;
         self.swipe_in_rising = false;
+        self.swipe_out_active = false;
+        self.swipe_out_started_at = None;
+        self.restore_pre_swipe_out_pos();
         self.parachute = Parachute::Off;
         self.fly_vx = 0.;
         self.fly_vy = 0.;
@@ -1526,6 +1545,9 @@ impl CompanionState {
     /// Launches the companion upward from below the bottom monitor edge with bounce physics
     /// so disconnecting the iOS PWA / External Display feels like swiping the pet back onto the PC screen.
     pub fn launch_swipe_in_from_bottom(&mut self, wa: MonitorWorkArea) {
+        if self.swipe_out_active {
+            self.cancel_flight();
+        }
         let now = Instant::now();
         if self.dragging
             || self
@@ -1536,6 +1558,7 @@ impl CompanionState {
         }
         self.last_swipe_in_at = Some(now);
         self.last_tick_at = now;
+        self.restore_pre_swipe_out_pos();
 
         let d = self.dpi_scale.max(1.0);
         let (b_min_x, b_max_x, b_min_y, _) = self.drag_bounds(wa);
@@ -1588,6 +1611,83 @@ impl CompanionState {
 
         if !self.settings.dnd {
             self.set_mood(CompanionMood::Excited, 2600);
+            self.spawn_particle("✦", ColorF::rgb(56, 189, 248));
+            self.play_sfx(SoundKind::BounceSoft);
+        }
+        self.needs_redraw = true;
+        self.hud_needs_redraw = true;
+    }
+
+    /// Launches a calibrated ~240ms downward dive out through the bottom edge of the PC monitor
+    /// when a remote display / iOS PWA connects in "auto" mode, synchronized with the PWA's
+    /// 215ms delayed top-entry drop-in animation.
+    pub fn launch_swipe_out_to_bottom(&mut self, wa: MonitorWorkArea) {
+        if self.swipe_out_active {
+            return;
+        }
+        if self.dragging {
+            self.dragging = false;
+            self.drag_moved = false;
+        }
+
+        let resting_x = self.pre_swipe_out_pos.map(|p| p.0).unwrap_or(self.win_x);
+        let resting_y = self
+            .pre_swipe_out_pos
+            .map(|p| p.1)
+            .or_else(|| self.swipe_in_floor_y.map(|y| y.round() as i32))
+            .unwrap_or(self.win_y);
+        let start_x = self.win_x as f32;
+        let start_y = self.win_y as f32;
+
+        // Clear pre_swipe_out_pos before cancel_flight so cancel_flight doesn't snap win_x/win_y
+        // away from the pet's current visual launch position.
+        self.pre_swipe_out_pos = None;
+        self.cancel_flight();
+        self.pre_swipe_out_pos = Some((resting_x, resting_y));
+
+        let now = Instant::now();
+        self.last_tick_at = now;
+        self.last_swipe_in_at = None;
+        self.swipe_out_started_at = Some(now);
+
+        let d = self.dpi_scale.max(1.0);
+        let exit_y = ((wa.monitor.y + wa.monitor.h + 24) as f32).max(start_y + 140.0 * d);
+        let dist_y = (exit_y - start_y).max(120.0 * d);
+        let duration_s = 0.24_f32;
+        let gravity = 6800.0 * d;
+        // dist_y = vy0 * T + 0.5 * g * T^2
+        let vy0 = ((dist_y - 0.5 * gravity * duration_s * duration_s) / duration_s)
+            .clamp(-320.0 * d, 3600.0 * d);
+
+        self.sleeping = false;
+        self.stuck_wall = None;
+        self.stuck_pull = 0.0;
+        self.gravity_dropping = false;
+        self.parachute = Parachute::Off;
+        self.throw_can_stick = false;
+        self.swipe_out_active = true;
+        self.swipe_out_exit_y = exit_y;
+        self.fly_x = start_x;
+        self.fly_y = start_y;
+        self.win_x = start_x.round() as i32;
+        self.win_y = start_y.round() as i32;
+        self.fly_vx = 0.0;
+        self.fly_vy = vy0;
+        self.fly_init_speed = vy0.abs().max(900.0 * d);
+        self.fly_bounces = 0;
+        self.fly_impact_until = None;
+        self.flying = true;
+
+        self.set_hovered_pet(false);
+        self.hovered_ui = false;
+        self.hovered_radial = false;
+        self.radial_bridge = false;
+        self.hover_leave_at = None;
+        self.hub_open = false;
+        self.hit_zones.clear();
+
+        if !self.settings.dnd {
+            self.set_mood(CompanionMood::Excited, 1200);
             self.spawn_particle("✦", ColorF::rgb(56, 189, 248));
             self.play_sfx(SoundKind::BounceSoft);
         }
@@ -3489,7 +3589,28 @@ impl CompanionState {
         self.parachute.fold(dt);
         self.free_parachute_buffers_if_inactive();
         if self.flying {
-            if !self.settings.dock_to_taskbar
+            if self.swipe_out_active {
+                let d = self.dpi_scale.max(1.0);
+                let phys_dt = dt.clamp(0.004, 0.04);
+                self.fly_vy = (self.fly_vy + 6800.0 * d * phys_dt).min(4800.0 * d);
+                self.fly_y += self.fly_vy * phys_dt;
+                self.win_x = self.fly_x.round() as i32;
+                self.win_y = self.fly_y.round() as i32;
+                pos_changed = true;
+                self.needs_redraw = true;
+                if self.fly_y >= self.swipe_out_exit_y
+                    || self
+                        .swipe_out_started_at
+                        .is_some_and(|t| now.duration_since(t) >= Duration::from_millis(450))
+                {
+                    self.swipe_out_active = false;
+                    self.swipe_out_started_at = None;
+                    self.flying = false;
+                    self.fly_vx = 0.0;
+                    self.fly_vy = 0.0;
+                    self.restore_pre_swipe_out_pos();
+                }
+            } else if !self.settings.dock_to_taskbar
                 && !self.punishment_flight
                 && self.swipe_in_floor_y.is_none()
             {
@@ -5599,20 +5720,22 @@ impl CompanionState {
             );
         }
 
-        // Pet hit box (tight around actual sprite body)
-        let body_l = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_left as f32 - 8.0) * px_scale;
-        let body_r = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_right as f32 + 8.0) * px_scale;
-        let body_t = ((pet_y + head_top_v * px_scale).round() - 8.0).max(0.0);
-        let body_b = (pet_y + draw_h).min(h);
-        self.hit_zones.push(HitZone {
-            rect: UiRect {
-                x: body_l.max(0.0),
-                y: body_t,
-                w: (body_r - body_l).max(40.0),
-                h: (body_b - body_t).max(40.0),
-            },
-            action: HitAction::PetBody,
-        });
+        // Pet hit box (tight around actual sprite body; suppressed during bottom swipe-out dive)
+        if !self.swipe_out_active {
+            let body_l = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_left as f32 - 8.0) * px_scale;
+            let body_r = pet_x + (STAGE_W as f32 * 0.5 + self.compiled_skin.rel_right as f32 + 8.0) * px_scale;
+            let body_t = ((pet_y + head_top_v * px_scale).round() - 8.0).max(0.0);
+            let body_b = (pet_y + draw_h).min(h);
+            self.hit_zones.push(HitZone {
+                rect: UiRect {
+                    x: body_l.max(0.0),
+                    y: body_t,
+                    w: (body_r - body_l).max(40.0),
+                    h: (body_b - body_t).max(40.0),
+                },
+                action: HitAction::PetBody,
+            });
+        }
 
         self.hub_rect = None;
 
@@ -5739,6 +5862,9 @@ impl CompanionState {
             );
         }
 
+        if self.swipe_out_active {
+            self.hit_zones.clear();
+        }
         self.needs_redraw = false;
     }
 
@@ -10287,4 +10413,100 @@ fn swipe_in_from_bottom_debounces_double_trigger_within_1500ms() {
     comp.launch_swipe_in_from_bottom(wa);
     assert_eq!(comp.fly_y, mid_y);
     assert_eq!(comp.fly_vy, mid_vy);
+}
+
+#[test]
+fn swipe_out_to_bottom_exits_below_monitor_in_240ms_and_restores_resting_pos() {
+    let monitor = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1080 };
+    let work = crate::win_monitor::MonitorRect { x: 0, y: 0, w: 1920, h: 1040 };
+    let wa = MonitorWorkArea { monitor, work };
+
+    for dock_to_taskbar in [true, false] {
+        let (bus, _rx) = EventBus::new();
+        let mut settings = AppSettings::default();
+        settings.sound_enabled = false;
+        settings.dock_to_taskbar = dock_to_taskbar;
+        let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+        let orig_x = 1240;
+        let orig_y = if dock_to_taskbar {
+            comp.taskbar_dock_y(wa)
+        } else {
+            320
+        };
+        comp.win_x = orig_x;
+        comp.win_y = orig_y;
+
+        comp.launch_swipe_out_to_bottom(wa);
+        assert!(comp.swipe_out_active, "dock={dock_to_taskbar}: swipe_out_active must be set");
+        assert!(comp.flying, "dock={dock_to_taskbar}: flying must be set");
+        assert_eq!(comp.pre_swipe_out_pos, Some((orig_x, orig_y)));
+        assert!(!comp.should_show_hud(), "HUD must hide during swipe-out dive");
+        assert!(comp.hit_zones.is_empty(), "hit_zones must be cleared during swipe-out dive");
+
+        let mut max_seen_y = comp.fly_y;
+        let mut elapsed_ms = 0u32;
+        for _ in 0..40 {
+            comp.last_tick_at = Instant::now() - Duration::from_millis(16);
+            comp.tick(wa, (100, 100), 0);
+            elapsed_ms += 16;
+            if comp.fly_y > max_seen_y {
+                max_seen_y = comp.fly_y;
+            }
+            if !comp.swipe_out_active {
+                break;
+            }
+        }
+
+        assert!(
+            max_seen_y >= (wa.monitor.y + wa.monitor.h) as f32,
+            "dock={dock_to_taskbar}: pet must dive past bottom monitor bezel (max_y={max_seen_y})"
+        );
+        assert!(
+            (220..=280).contains(&elapsed_ms),
+            "dock={dock_to_taskbar}: dive must complete in ~240ms (actual={elapsed_ms}ms)"
+        );
+        assert!(!comp.swipe_out_active);
+        assert!(!comp.flying);
+        assert!(comp.pre_swipe_out_pos.is_none());
+        assert_eq!((comp.win_x, comp.win_y), (orig_x, orig_y));
+    }
+
+    // Mid-flight swipe_in -> immediate swipe_out must preserve true resting floor Y without drifting.
+    let (bus, _rx) = EventBus::new();
+    let mut settings = AppSettings::default();
+    settings.sound_enabled = false;
+    settings.dock_to_taskbar = false;
+    let mut comp = CompanionState::new(bus, settings, AchievementsData::default(), 1.0);
+    let resting_y = 410;
+    comp.win_x = 1100;
+    comp.win_y = resting_y;
+    comp.launch_swipe_in_from_bottom(wa);
+    for _ in 0..6 {
+        comp.last_tick_at = Instant::now() - Duration::from_millis(16);
+        comp.tick(wa, (100, 100), 0);
+    }
+    assert!(comp.flying);
+    assert_ne!(comp.win_y, resting_y);
+
+    comp.launch_swipe_out_to_bottom(wa);
+    assert_eq!(comp.pre_swipe_out_pos.map(|p| p.1), Some(resting_y));
+    for _ in 0..40 {
+        comp.last_tick_at = Instant::now() - Duration::from_millis(16);
+        comp.tick(wa, (100, 100), 0);
+        if !comp.swipe_out_active {
+            break;
+        }
+    }
+    assert!(!comp.swipe_out_active);
+    assert_eq!(comp.win_y, resting_y);
+
+    // Rapid disconnect -> connect -> disconnect (< 1500ms) must clear debounce and launch swipe-in cleanly.
+    comp.launch_swipe_in_from_bottom(wa);
+    assert!(comp.flying && comp.last_swipe_in_at.is_some());
+    comp.launch_swipe_out_to_bottom(wa);
+    assert!(comp.swipe_out_active && comp.last_swipe_in_at.is_none());
+    comp.launch_swipe_in_from_bottom(wa);
+    assert!(!comp.swipe_out_active);
+    assert!(comp.flying);
+    assert_eq!(comp.swipe_in_floor_y, Some(resting_y as f32));
 }

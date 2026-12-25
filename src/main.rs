@@ -1045,12 +1045,16 @@ impl AppRuntime {
         }
     }
 
-    fn sync_remote_visibility(&mut self) {
-        let should_hide = match self.companion.settings.remote_display_mode.as_str() {
+    fn desired_remote_hidden(&self) -> bool {
+        match self.companion.settings.remote_display_mode.as_str() {
             "phone_only" => true,
             "both" => false,
             _ => self.remote.is_connected(),
-        };
+        }
+    }
+
+    fn sync_remote_visibility(&mut self) {
+        let should_hide = self.desired_remote_hidden() && !self.companion.swipe_out_active;
         if self.companion.remote_hidden != should_hide {
             self.companion.remote_hidden = should_hide;
             self.sync_visibility();
@@ -1439,7 +1443,20 @@ impl AppRuntime {
                     let wa = win_monitor::get_monitor_work_area_for_hwnd(self.main_hwnd);
                     match cmd {
                         RemoteCommand::ClientConnected { .. } => {
-                            self.sync_remote_visibility();
+                            if !self.companion.is_desktop_hidden() && self.desired_remote_hidden() {
+                                self.hide_radial_immediate();
+                                if self.companion.dragging {
+                                    unsafe {
+                                        let _ = ReleaseCapture();
+                                    }
+                                }
+                                let pet_wa = self.companion.pet_work_area();
+                                self.companion.launch_swipe_out_to_bottom(pet_wa);
+                                self.update_hud();
+                                self.adjust_timer_rate();
+                            } else {
+                                self.sync_remote_visibility();
+                            }
                             self.companion.refresh_system_volume();
                             if self.companion.settings.sys_monitor_enabled {
                                 self.sys_force_flag.store(true, Ordering::Relaxed);
@@ -1458,6 +1475,8 @@ impl AppRuntime {
                             {
                                 let pet_wa = self.companion.pet_work_area();
                                 self.companion.launch_swipe_in_from_bottom(pet_wa);
+                            } else if self.companion.swipe_out_active {
+                                self.companion.cancel_flight();
                             }
                             self.sync_remote_visibility();
                             if !was_remote_hidden && !self.companion.is_desktop_hidden() {
@@ -2214,7 +2233,8 @@ unsafe extern "system" fn main_wnd_proc(
                             settings_ui::invitation_shown();
                             let _ = storage::save_settings(&c.settings);
                         }
-                        if moved {
+                        app.sync_remote_visibility();
+                        if moved && !app.companion.swipe_out_active {
                             app.sync_shared_position();
                         }
 
@@ -2325,6 +2345,9 @@ unsafe extern "system" fn main_wnd_proc(
                 let Some(app) = guard.as_mut() else {
                     return;
                 };
+                if app.companion.swipe_out_active {
+                    return;
+                }
                 // Check topmost hit zone first
                 let hit = app
                     .companion

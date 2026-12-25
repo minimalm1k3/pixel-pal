@@ -2300,6 +2300,8 @@ button svg *,
   const optimisticCopied = new Map(); // fp -> until
   let optimisticPruneTimer = null;
   let flyOutTimer = null;
+  let dropInDelayTimer = null;
+  let dropInRaf = 0;
 
   // Forced screen rotation bypassing iOS Portrait Orientation Lock (0, 90, -90)
   let forcedRot = parseInt(localStorage.getItem(LS_ROT) || "0", 10);
@@ -3322,19 +3324,115 @@ button svg *,
     pingTimer = null;
   }
 
-  function resetPetFlyClass() {
+  function cancelPetMotion() {
     clearTimeout(flyOutTimer);
     flyOutTimer = null;
-    if (!petCanvas.classList.contains("fly-to-pc")) return;
+    clearTimeout(dropInDelayTimer);
+    dropInDelayTimer = null;
+    if (dropInRaf) {
+      cancelAnimationFrame(dropInRaf);
+      dropInRaf = 0;
+    }
+  }
+
+  function resetPetFlyClass() {
+    cancelPetMotion();
     petCanvas.style.transition = "none";
-    petCanvas.classList.remove("fly-to-pc");
+    petCanvas.classList.remove("fly-to-pc", "tap-bounce");
+    petCanvas.style.transform = "";
+    petCanvas.style.opacity = "";
     void petCanvas.offsetWidth;
     petCanvas.style.transition = "";
   }
 
+  function stagePetAboveTop() {
+    cancelPetMotion();
+    petCanvas.style.transition = "none";
+    petCanvas.classList.remove("fly-to-pc", "tap-bounce");
+    petCanvas.style.opacity = "0";
+    petCanvas.style.transform = "translateY(-145%)";
+    void petCanvas.offsetWidth;
+  }
+
+  // Synchronized top-down physics drop-in matching PC 240ms downward dive (t = 215ms handoff)
+  function startPetDropInFromTop(delayMs) {
+    stagePetAboveTop();
+    const waitMs = typeof delayMs === "number" ? Math.max(0, delayMs) : 215;
+    dropInDelayTimer = setTimeout(() => {
+      dropInDelayTimer = null;
+      let yNorm = -1.38;
+      let vyNorm = 1.75;
+      const gravityNorm = 12.0;
+      let bounces = 0;
+      let squashAmp = 0;
+      let settled = false;
+      let lastT = performance.now();
+
+      petCanvas.style.transition = "none";
+      petCanvas.style.opacity = "1";
+      petCanvas.style.transform = "translateY(-138%) scale(0.973, 1.056)";
+
+      function step(now) {
+        const dt = Math.min(0.04, Math.max(0.001, (now - lastT) / 1000));
+        lastT = now;
+
+        if (!settled) {
+          vyNorm += gravityNorm * dt;
+          yNorm += vyNorm * dt;
+
+          if (yNorm >= 0) {
+            yNorm = 0;
+            const impactVy = Math.abs(vyNorm);
+            squashAmp = Math.max(squashAmp, Math.min(0.20, impactVy * 0.042));
+            if (bounces === 0 && pwaSoundEnabled && (!remoteState || remoteState.soundMode !== "pc")) {
+              playChipSound("bounce_soft", 75);
+            }
+            bounces++;
+            if (impactVy > 1.35 && bounces <= 2) {
+              vyNorm = -impactVy * 0.42;
+            } else {
+              vyNorm = 0;
+              yNorm = 0;
+              settled = true;
+            }
+          }
+        }
+
+        if (squashAmp > 0) {
+          squashAmp *= Math.exp(-16 * dt);
+        }
+
+        let sx = 1;
+        let sy = 1;
+        if (yNorm < -0.002) {
+          const stretchY = 1 + Math.min(0.18, Math.abs(vyNorm) * 0.032);
+          sy = stretchY;
+          sx = 1 / Math.sqrt(stretchY);
+        } else if (squashAmp > 0.0005) {
+          sx = 1 + squashAmp;
+          sy = 1 - squashAmp * 0.85;
+        }
+
+        if (settled && squashAmp < 0.006) {
+          dropInRaf = 0;
+          petCanvas.style.transform = "";
+          petCanvas.style.opacity = "";
+          petCanvas.style.transition = "";
+          return;
+        }
+
+        petCanvas.style.transform =
+          "translateY(" + (yNorm * 100).toFixed(2) + "%) scale(" + sx.toFixed(4) + ", " + sy.toFixed(4) + ")";
+        dropInRaf = requestAnimationFrame(step);
+      }
+
+      dropInRaf = requestAnimationFrame(step);
+    }, waitMs);
+  }
+
   function connectSocket(pinOverride) {
     clearTimers();
-    resetPetFlyClass();
+    cancelPetMotion();
     if (ws) {
       try {
         ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
@@ -3348,6 +3446,7 @@ button svg *,
     }
 
     if (!pendingPin && !savedToken) {
+      resetPetFlyClass();
       wsStatus = "disconnected";
       showPairingCard("", false);
       renderDisplay();
@@ -3366,6 +3465,10 @@ button svg *,
     try {
       sock = new WebSocket(url);
     } catch (_) {
+      resetPetFlyClass();
+      wsStatus = "disconnected";
+      renderDisplay();
+      loadCachedSleepFrame();
       scheduleReconnect();
       return;
     }
@@ -3403,6 +3506,7 @@ button svg *,
 
       const reason = (ev && ev.reason) || "";
       if (reason === "unpaired") {
+        resetPetFlyClass();
         savedToken = "";
         pendingPin = "";
         shouldReconnect = false;
@@ -3413,6 +3517,7 @@ button svg *,
         return;
       }
       if (reason === "replaced") {
+        if (!petCanvas.classList.contains("fly-to-pc")) resetPetFlyClass();
         shouldReconnect = false;
         wsStatus = "disconnected";
         renderDisplay();
@@ -3421,6 +3526,7 @@ button svg *,
         return;
       }
       if (reason === "disabled") {
+        if (!petCanvas.classList.contains("fly-to-pc")) resetPetFlyClass();
         shouldReconnect = false;
         wsStatus = "disconnected";
         renderDisplay();
@@ -3430,6 +3536,7 @@ button svg *,
       }
 
       if (wsStatus !== "auth_err") {
+        if (!petCanvas.classList.contains("fly-to-pc")) resetPetFlyClass();
         wsStatus = "disconnected";
         renderDisplay();
         loadCachedSleepFrame();
@@ -3452,7 +3559,6 @@ button svg *,
   function handleTextMessage(msg) {
     switch (msg.type) {
       case "auth_ok":
-        resetPetFlyClass();
         savedToken = msg.token || savedToken;
         pcName = msg.pcName || pcName;
         pendingPin = "";
@@ -3467,9 +3573,11 @@ button svg *,
         pingTimer = setInterval(() => wsSend({ type: "ping" }), 12000);
         if (hubOpen) wsSend({ type: "hub_request" });
         renderDisplay();
+        startPetDropInFromTop(215);
         break;
 
       case "auth_err": {
+        resetPetFlyClass();
         const reason = msg.reason || "invalid_credentials";
         wsStatus = "auth_err";
         shouldReconnect = false;
@@ -4367,8 +4475,7 @@ button svg *,
     closeSettings();
     shouldReconnect = false;
     clearTimers();
-    clearTimeout(flyOutTimer);
-    flyOutTimer = null;
+    cancelPetMotion();
     const wasLive = wsStatus === "connected" && !!ws;
     if (unpair) {
       savedToken = "";
@@ -4393,6 +4500,10 @@ button svg *,
     };
     if (wasLive) {
       ws.onmessage = null;
+      petCanvas.style.transition = "";
+      petCanvas.style.transform = "";
+      petCanvas.style.opacity = "";
+      void petCanvas.offsetWidth;
       petCanvas.classList.add("fly-to-pc");
       flyOutTimer = setTimeout(finish, 180);
     } else {
@@ -4653,9 +4764,11 @@ button svg *,
 
   function triggerPetTap() {
     wakeDisplayBrightness();
-    petCanvas.classList.add("tap-bounce");
-    clearTimeout(tapBounceTimer);
-    tapBounceTimer = setTimeout(() => petCanvas.classList.remove("tap-bounce"), 110);
+    if (!dropInRaf && !dropInDelayTimer && !flyOutTimer) {
+      petCanvas.classList.add("tap-bounce");
+      clearTimeout(tapBounceTimer);
+      tapBounceTimer = setTimeout(() => petCanvas.classList.remove("tap-bounce"), 110);
+    }
     if (wsStatus === "connected") wsSend({ type: "pet_tap" });
   }
 
@@ -4909,7 +5022,6 @@ button svg *,
   $("pairHost").textContent = location.host;
   applyTheme();
   applyRotationLayout();
-  loadCachedSleepFrame();
   renderDisplay();
 
   setInterval(() => {
@@ -4933,6 +5045,7 @@ button svg *,
     shouldReconnect = true;
     connectSocket();
   } else {
+    loadCachedSleepFrame();
     showPairingCard("", false);
     renderDisplay();
   }
@@ -5039,6 +5152,8 @@ mod tests {
         assert!(INDEX_HTML.contains("fly-to-pc"));
         assert!(INDEX_HTML.contains("disconnectToPc"));
         assert!(INDEX_HTML.contains("resetPetFlyClass"));
+        assert!(INDEX_HTML.contains("startPetDropInFromTop(215)"));
+        assert!(INDEX_HTML.contains("function startPetDropInFromTop("));
         assert!(INDEX_HTML.contains("reason === \"disabled\""));
         assert!(!INDEX_HTML.contains(".bubble-focus #normalBottom"));
     }

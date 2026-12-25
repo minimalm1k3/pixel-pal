@@ -348,6 +348,18 @@ impl Desktop {
         let c = &mut self.pet;
         match cmd {
             ClientConnected { .. } => {
+                let wants_hide = match c.settings.remote_display_mode.as_str() {
+                    "phone_only" => true,
+                    "both" => false,
+                    _ => true,
+                };
+                if !c.is_desktop_hidden() && wants_hide {
+                    self.radial.reset();
+                    c.hovered_radial = false;
+                    c.radial_bridge = false;
+                    LayeredSurface::hide(2);
+                    c.launch_swipe_out_to_bottom(wa);
+                }
                 c.refresh_system_volume();
                 if c.settings.sys_monitor_enabled {
                     self.force.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -362,6 +374,8 @@ impl Desktop {
                 };
                 if !c.is_desktop_hidden() {
                     c.launch_swipe_in_from_bottom(wa);
+                } else if c.swipe_out_active {
+                    c.cancel_flight();
                 }
                 settings_ui::notify_remote_changed()
             }
@@ -495,6 +509,9 @@ impl Desktop {
     }
     fn hit(&self, p: (i32, i32)) -> Option<HitAction> {
         let c = &self.pet;
+        if c.swipe_out_active {
+            return None;
+        }
         c.hit_zones
             .iter()
             .rev()
@@ -635,11 +652,12 @@ impl Desktop {
             c.fullscreen = unsafe { pal_fullscreen() };
             c.hidden_for_fs = c.settings.hide_in_fullscreen && c.fullscreen;
         }
-        c.remote_hidden = match c.settings.remote_display_mode.as_str() {
-            "phone_only" => true,
-            "both" => false,
-            _ => self.remote.is_connected(),
-        };
+        c.remote_hidden = !c.swipe_out_active
+            && match c.settings.remote_display_mode.as_str() {
+                "phone_only" => true,
+                "both" => false,
+                _ => self.remote.is_connected(),
+            };
         let over = matches!(hit, Some(HitAction::PetBody));
         let ui = matches!(
             hit,
@@ -708,6 +726,12 @@ impl Desktop {
         }
         let invite = c.settings.memory.consent.is_none();
         let moved = c.tick(wa, p, win_monitor::get_idle_ms());
+        c.remote_hidden = !c.swipe_out_active
+            && match c.settings.remote_display_mode.as_str() {
+                "phone_only" => true,
+                "both" => false,
+                _ => self.remote.is_connected(),
+            };
         if invite && c.settings.memory.consent == Some(false) {
             self.shared.lock().unwrap().memory.consent = Some(false);
             settings_ui::invitation_shown();
